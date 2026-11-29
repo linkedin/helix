@@ -3,8 +3,11 @@ import {
   Directive,
   ElementRef,
   Input,
+  NgZone,
   OnDestroy,
 } from '@angular/core';
+
+const DEFAULT_MIN = 180;
 
 // How many columns to use for `count` items when at most `fit` fit on a line.
 // Rows are kept even, so 7 cards that fit 6 to a line become 4 and 3 rather
@@ -21,22 +24,33 @@ export function balancedColumns(count: number, fit: number): number {
 @Directive({ selector: '[hiBalancedGrid]' })
 export class BalancedGridDirective implements AfterViewInit, OnDestroy {
   // narrowest a child may get, in px, before a row wraps
-  @Input() hiBalancedGrid: number | '' = '';
+  @Input()
+  set hiBalancedGrid(min: number | '') {
+    this.min = Number(min) || DEFAULT_MIN;
+    this.layout();
+  }
 
+  private min = DEFAULT_MIN;
   private resize: ResizeObserver | null = null;
   private mutation: MutationObserver | null = null;
 
-  constructor(private readonly el: ElementRef<HTMLElement>) {}
+  constructor(
+    private readonly el: ElementRef<HTMLElement>,
+    private readonly zone: NgZone,
+  ) {}
 
   ngAfterViewInit() {
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resize = new ResizeObserver(() => this.layout());
-      this.resize.observe(this.el.nativeElement);
-    }
-    if (typeof MutationObserver !== 'undefined') {
-      this.mutation = new MutationObserver(() => this.layout());
-      this.mutation.observe(this.el.nativeElement, { childList: true });
-    }
+    // layout() only writes a style, so these never need change detection
+    this.zone.runOutsideAngular(() => {
+      if (typeof ResizeObserver !== 'undefined') {
+        this.resize = new ResizeObserver(() => this.layout());
+        this.resize.observe(this.el.nativeElement);
+      }
+      if (typeof MutationObserver !== 'undefined') {
+        this.mutation = new MutationObserver(() => this.layout());
+        this.mutation.observe(this.el.nativeElement, { childList: true });
+      }
+    });
     this.layout();
   }
 
@@ -47,12 +61,16 @@ export class BalancedGridDirective implements AfterViewInit, OnDestroy {
 
   layout() {
     const host = this.el.nativeElement;
-    const width = host.clientWidth;
+    const style = getComputedStyle(host);
+    // clientWidth includes padding, the columns only get the content box
+    const width =
+      host.clientWidth -
+      (parseFloat(style.paddingLeft) || 0) -
+      (parseFloat(style.paddingRight) || 0);
     const count = host.children.length;
-    if (!width || !count) return;
-    const min = Number(this.hiBalancedGrid) || 180;
-    const gap = parseFloat(getComputedStyle(host).columnGap) || 12;
-    const fit = Math.floor((width + gap) / (min + gap));
+    if (width <= 0 || !count) return;
+    const gap = parseFloat(style.columnGap) || 12;
+    const fit = Math.floor((width + gap) / (this.min + gap));
     host.style.gridTemplateColumns = `repeat(${balancedColumns(count, fit)}, minmax(0, 1fr))`;
   }
 }

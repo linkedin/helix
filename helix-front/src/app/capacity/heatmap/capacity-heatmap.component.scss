@@ -249,7 +249,12 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
 
 .cells {
   display: grid;
-  grid-template-columns: repeat(var(--hi-zone-columns, 1), minmax(0, 1fr));
+  // cells keep the one shared size; only the zone box grows around them
+  grid-template-columns: repeat(
+    var(--hi-zone-columns, 1),
+    minmax(0, var(--hi-cell-w))
+  );
+  justify-content: start;
   grid-auto-rows: var(--hi-cell-h);
   gap: 2px;
 }

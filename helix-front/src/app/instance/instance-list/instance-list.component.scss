@@ -43,8 +43,8 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--op-text);
-    box-shadow: 0 0 0 1px var(--op-ring);
+    background: var(--op-text, currentColor);
+    box-shadow: 0 0 0 1px var(--op-ring, transparent);
   }
   &[data-operation='UNKNOWN']::before {
     background: var(--op-bg);

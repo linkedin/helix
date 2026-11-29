@@ -33,10 +33,10 @@ const TONES: Record<ConvergenceStatusName, string> = {
   PAUSED: 'neutral',
 };
 
-// a report in these states will not change by reading again
 // counts read as 12,802 everywhere in the panel, headline and legend alike
 const num = (n: number) => n.toLocaleString('en-US');
 
+// a report in these states will not change by reading again
 const SETTLED_STATES = ['MONITORING_DISABLED', 'SCHEMA_UNSUPPORTED'];
 
 interface Segment {

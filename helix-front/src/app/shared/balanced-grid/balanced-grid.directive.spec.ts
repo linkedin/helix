@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { ElementRef } from '@angular/core';
 
 import {
@@ -23,16 +23,29 @@ describe('balancedColumns', () => {
 });
 
 describe('BalancedGridDirective', () => {
-  function grid(width: number, children: number, min: number | '' = 170) {
+  afterEach(() => jest.restoreAllMocks());
+
+  function grid(
+    width: number,
+    children: number,
+    min: number | '' = 170,
+    padding = 0,
+  ) {
     const host = document.createElement('div');
     host.style.display = 'grid';
     host.style.columnGap = '12px';
     for (let i = 0; i < children; i++)
       host.appendChild(document.createElement('div'));
     Object.defineProperty(host, 'clientWidth', { value: width });
-    const directive = new BalancedGridDirective(new ElementRef(host));
+    // jsdom does not resolve padding or gap, so the computed style is stubbed
+    jest.spyOn(window, 'getComputedStyle').mockReturnValue({
+      paddingLeft: `${padding}px`,
+      paddingRight: `${padding}px`,
+      columnGap: '12px',
+    } as unknown as CSSStyleDeclaration);
+    const zone: any = { runOutsideAngular: (fn: () => void) => fn() };
+    const directive = new BalancedGridDirective(new ElementRef(host), zone);
     directive.hiBalancedGrid = min;
-    directive.layout();
     return host.style.gridTemplateColumns;
   }
 
@@ -41,6 +54,30 @@ describe('BalancedGridDirective', () => {
     expect(grid(1050, 7)).toBe('repeat(4, minmax(0, 1fr))');
     expect(grid(1400, 7)).toBe('repeat(7, minmax(0, 1fr))');
     expect(grid(360, 7)).toBe('repeat(2, minmax(0, 1fr))');
+  });
+
+  it('counts the content box only, not the padding', () => {
+    // 5 cards fit one row of a 1050px box, but 100px of padding each side
+    // leaves 850px, room for 4, so they become 3 and 2
+    expect(grid(1050, 5, 170, 0)).toBe('repeat(5, minmax(0, 1fr))');
+    expect(grid(1050, 5, 170, 100)).toBe('repeat(3, minmax(0, 1fr))');
+  });
+
+  it('re-lays out when the minimum width changes', () => {
+    const host = document.createElement('div');
+    for (let i = 0; i < 7; i++) host.appendChild(document.createElement('div'));
+    Object.defineProperty(host, 'clientWidth', { value: 1050 });
+    jest.spyOn(window, 'getComputedStyle').mockReturnValue({
+      paddingLeft: '0px',
+      paddingRight: '0px',
+      columnGap: '12px',
+    } as unknown as CSSStyleDeclaration);
+    const zone: any = { runOutsideAngular: (fn: () => void) => fn() };
+    const directive = new BalancedGridDirective(new ElementRef(host), zone);
+    directive.hiBalancedGrid = 170;
+    expect(host.style.gridTemplateColumns).toBe('repeat(4, minmax(0, 1fr))');
+    directive.hiBalancedGrid = 480;
+    expect(host.style.gridTemplateColumns).toBe('repeat(2, minmax(0, 1fr))');
   });
 
   it('leaves the stylesheet columns alone until it can measure', () => {

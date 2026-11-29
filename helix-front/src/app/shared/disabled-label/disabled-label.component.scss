@@ -12,24 +12,24 @@
   --label-ring: var(--op-ring);
 }
 :host(.label-disable) {
-  --op-text: var(--hi-op-disable-text, #6b4a00);
-  --op-bg: var(--hi-op-disable-bg, #ffefb0);
-  --op-ring: var(--hi-op-disable-ring, #e3c24f);
+  --op-text: var(--hi-op-disable-text);
+  --op-bg: var(--hi-op-disable-bg);
+  --op-ring: var(--hi-op-disable-ring);
 }
 :host(.label-unknown) {
-  --op-text: var(--hi-op-unknown-text, #fff);
-  --op-bg: var(--hi-op-unknown-bg, #1b1f24);
-  --op-ring: var(--hi-op-unknown-ring, #1b1f24);
+  --op-text: var(--hi-op-unknown-text);
+  --op-bg: var(--hi-op-unknown-bg);
+  --op-ring: var(--hi-op-unknown-ring);
 }
 :host(.label-evacuate) {
-  --op-text: var(--hi-op-evacuate-text, #9a3a09);
-  --op-bg: var(--hi-op-evacuate-bg, #ffdcc7);
-  --op-ring: var(--hi-op-evacuate-ring, #f0a074);
+  --op-text: var(--hi-op-evacuate-text);
+  --op-bg: var(--hi-op-evacuate-bg);
+  --op-ring: var(--hi-op-evacuate-ring);
 }
 :host(.label-swap-in) {
-  --op-text: var(--hi-op-swap-in-text, #174ea6);
-  --op-bg: var(--hi-op-swap-in-bg, #dce8fb);
-  --op-ring: var(--hi-op-swap-in-ring, #8fb0ec);
+  --op-text: var(--hi-op-swap-in-text);
+  --op-bg: var(--hi-op-swap-in-bg);
+  --op-ring: var(--hi-op-swap-in-ring);
 }
 
 .status-disabled {

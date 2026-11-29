@@ -170,9 +170,9 @@
 
   // an operation tag takes the operation's colours, see styles.scss
   &[data-operation] {
-    background: var(--op-bg);
-    color: var(--op-text);
-    box-shadow: inset 0 0 0 1px var(--op-ring);
+    background: var(--op-bg, var(--hi-track, rgba(0, 0, 0, 0.08)));
+    color: var(--op-text, inherit);
+    box-shadow: inset 0 0 0 1px var(--op-ring, transparent);
   }
 }
 
