@@ -357,6 +357,18 @@ describe('InstanceService', () => {
   });
 
   describe('setInstanceOperation', () => {
+    it('should send the ADMIN source when asked to override', (done) => {
+      service
+        .setInstanceOperation('TestCluster', 'host1_1234', 'ENABLE', 'override', 'ADMIN')
+        .subscribe(() => done());
+
+      const req = httpMock.expectOne((r) =>
+        r.urlWithParams.includes('instanceOperation=ENABLE') &&
+        r.urlWithParams.includes('instanceOperationSource=ADMIN')
+      );
+      req.flush(null);
+    });
+
     it('should POST with correct query parameters for EVACUATE', (done) => {
       service
         .setInstanceOperation('TestCluster', 'host1_1234', 'EVACUATE', 'incident response')

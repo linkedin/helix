@@ -53,6 +53,10 @@ export class InstanceService extends HelixService {
     );
   }
 
+  public getClusterConfig(clusterName: string) {
+    return this.request(`/clusters/${clusterName}/configs`);
+  }
+
   public getSummaries(clusterName: string) {
     return this.request(
       `/clusters/${clusterName}/instances?command=getInstanceSummaries`,
@@ -196,12 +200,13 @@ export class InstanceService extends HelixService {
     clusterName: string,
     instanceName: string,
     operation: InstanceOperationState,
-    reason: string
+    reason: string,
+    source: 'USER' | 'ADMIN' = 'USER'
   ) {
     const params = new HttpParams()
       .set('command', 'setInstanceOperation')
       .set('instanceOperation', operation)
-      .set('instanceOperationSource', 'USER')
+      .set('instanceOperationSource', source)
       .set('reason', reason);
     return this.post(
       `/clusters/${clusterName}/instances/${instanceName}`,
