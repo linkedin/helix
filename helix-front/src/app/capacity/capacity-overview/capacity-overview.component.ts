@@ -32,8 +32,9 @@ export class CapacityOverviewComponent implements OnInit, OnDestroy {
   key = '';
   topStateOnly = false;
   colorBy: ColorMode = 'load';
-  byZone = true;
+  byZone = false;
   view: 'table' | 'heatmap' = 'table';
+  tableQuery = '';
   isLoading = true;
   error = '';
   updated: number | null = null;
@@ -90,6 +91,11 @@ export class CapacityOverviewComponent implements OnInit, OnDestroy {
     this.buildRows();
   }
 
+  setTableQuery(query: string) {
+    this.tableQuery = query;
+    this.buildRows();
+  }
+
   min(a: number, b: number): number {
     return Math.min(a, b);
   }
@@ -109,10 +115,18 @@ export class CapacityOverviewComponent implements OnInit, OnDestroy {
   }
 
   private buildRows() {
-    const rows = (this.snapshot?.instances || []).map((instance) => ({
-      instance,
-      ratio: capacityRatio(instance, this.key, this.topStateOnly),
-    }));
+    const q = this.tableQuery.trim().toLowerCase();
+    const rows = (this.snapshot?.instances || [])
+      .filter(
+        (i) =>
+          !q ||
+          i.name.toLowerCase().includes(q) ||
+          (i.zone || '').toLowerCase().includes(q),
+      )
+      .map((instance) => ({
+        instance,
+        ratio: capacityRatio(instance, this.key, this.topStateOnly),
+      }));
     // hottest first, unknown last
     this.rows = rows.sort(
       (a, b) =>

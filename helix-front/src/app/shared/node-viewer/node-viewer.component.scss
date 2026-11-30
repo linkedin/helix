@@ -2,7 +2,7 @@
 @import 'src/theme.scss';
 
 .node-viewer {
-  padding: 10px;
+  padding: 12px 24px 24px;
 }
 
 .primary {
@@ -16,11 +16,11 @@
 }
 
 mat-card {
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 ngx-datatable {
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .footer {

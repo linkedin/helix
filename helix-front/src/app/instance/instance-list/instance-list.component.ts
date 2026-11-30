@@ -50,6 +50,7 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   allInstances: Instance[] = [];
   instances: Instance[] = [];
   filter: InstanceFilter = 'all';
+  query = '';
   // null when the error summaries could not be read
   errors: Record<string, InstanceErrorSummary> | null = {};
   // the error scan reads ZooKeeper per instance, so it fills in after the table
@@ -210,8 +211,24 @@ export class InstanceListComponent implements OnInit, OnDestroy {
       .join(', ');
   }
 
+  get operationFilterValue(): InstanceFilter {
+    return this.operationFilters.some((o) => o.filter === this.filter)
+      ? this.filter
+      : 'all';
+  }
+
+  get activeOperationState(): string | null {
+    const found = this.operationFilters.find((o) => o.filter === this.filter);
+    return found && found.state !== 'ENABLE' ? found.state : null;
+  }
+
   setFilter(filter: InstanceFilter) {
     this.filter = filter;
+    this.applyFilter();
+  }
+
+  setQuery(query: string) {
+    this.query = query;
     this.applyFilter();
   }
 
@@ -241,8 +258,16 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   }
 
   private applyFilter() {
-    this.instances = this.allInstances.filter((instance) =>
-      this.matches(instance, this.filter),
+    const q = this.query.trim().toLowerCase();
+    this.instances = this.allInstances.filter(
+      (instance) =>
+        this.matches(instance, this.filter) &&
+        (!q ||
+          instance.name.toLowerCase().includes(q) ||
+          (instance.summary?.domain || '').toLowerCase().includes(q) ||
+          (instance.summary?.tags || []).some((t) =>
+            t.toLowerCase().includes(q),
+          )),
     );
   }
 

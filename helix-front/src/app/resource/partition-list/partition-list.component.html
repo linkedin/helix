@@ -30,24 +30,32 @@
     (refresh)="load()"
   ></hi-list-status>
   <p class="notice warning" *ngFor="let warning of warnings">{{ warning }}</p>
-  <div class="filters" *ngIf="partitions?.length">
-    <button
-      *ngFor="let f of filters"
-      type="button"
-      class="chip"
-      [class.active]="filter === f.value"
-      [attr.aria-pressed]="filter === f.value"
-      (click)="setFilter(f.value)"
-    >
-      {{ f.label }} {{ counts[f.value] ?? 'n/a' }}
-    </button>
-    <input
-      class="search"
-      type="search"
-      placeholder="Search partitions"
-      [ngModel]="search"
-      (ngModelChange)="setFilter(filter, $event)"
-    />
+  <div class="hi-toolbar" *ngIf="partitions?.length">
+    <div class="hi-segmented" role="group" aria-label="Partition filter">
+      <ng-container *ngFor="let f of filters">
+        <button
+          *ngIf="counts[f.value] !== null"
+          type="button"
+          [class.active]="filter === f.value"
+          [class.zero]="f.value !== 'all' && !counts[f.value]"
+          [attr.aria-pressed]="filter === f.value"
+          (click)="setFilter(f.value)"
+        >
+          {{ f.label }} <span class="hi-count">{{ counts[f.value] }}</span>
+        </button>
+      </ng-container>
+    </div>
+    <div class="hi-toolbar-end">
+      <label class="hi-search">
+        <input
+          type="search"
+          placeholder="Search partitions or hosts"
+          aria-label="Search partitions or hosts"
+          [ngModel]="search"
+          (ngModelChange)="setFilter(filter, $event)"
+        />
+      </label>
+    </div>
   </div>
   <ngx-datatable
     *ngIf="partitions?.length"
@@ -112,13 +120,17 @@
             [state]="replica.externalView"
             [isReady]="replica.serving"
           ></hi-state-label>
+          <span class="replica-host">{{ replica.instanceName }}</span>
           <span *ngIf="instancesPending" class="muted">...</span>
           <span *ngIf="replica.live === false" class="badge critical"
             >not live</span
           >
-          <span *ngIf="replica.operation" class="badge warning">{{
-            replica.operation
-          }}</span>
+          <span
+            *ngIf="replica.operation"
+            class="badge warning"
+            [attr.data-operation]="replica.operation"
+            >{{ replica.operation }}</span
+          >
         </span>
       </ng-template>
     </ngx-datatable-column>

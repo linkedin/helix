@@ -24,7 +24,7 @@
       {{ warning }}
     </div>
 
-    <div class="cards" [hiBalancedGrid]="190">
+    <div class="cards" [hiBalancedGrid]="180">
       <div class="card">
         <div class="value">
           {{ snapshot.summary.liveInstances }} /
@@ -36,20 +36,29 @@
         <div class="value">{{ snapshot.summary.enabledInstances }}</div>
         <div class="label">enabled</div>
       </div>
-      <div class="card" [class.bad]="snapshot.summary.instancesOverCapacity">
+      <div
+        class="card"
+        [class.bad]="snapshot.summary.instancesOverCapacity"
+        [class.quiet]="!snapshot.summary.instancesOverCapacity"
+      >
         <div class="value">{{ snapshot.summary.instancesOverCapacity }}</div>
         <div class="label">over capacity</div>
       </div>
       <div
         class="card"
         [class.warn]="snapshot.summary.instancesWithUnknownCapacity"
+        [class.quiet]="!snapshot.summary.instancesWithUnknownCapacity"
       >
         <div class="value">
           {{ snapshot.summary.instancesWithUnknownCapacity }}
         </div>
         <div class="label">unknown capacity</div>
       </div>
-      <div class="card" [class.bad]="snapshot.summary.totalErrorReplicas">
+      <div
+        class="card"
+        [class.bad]="snapshot.summary.totalErrorReplicas"
+        [class.quiet]="!snapshot.summary.totalErrorReplicas"
+      >
         <div class="value">{{ snapshot.summary.totalErrorReplicas }}</div>
         <div class="label">ERROR replicas</div>
       </div>
@@ -67,96 +76,95 @@
       </div>
     </div>
 
-    <div class="controls">
-      <span class="controls-label">View</span>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="view === 'table'"
-        (click)="view = 'table'"
-      >
-        Table
-      </button>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="view === 'heatmap'"
-        (click)="view = 'heatmap'"
-      >
-        Heat map
-      </button>
-      <span class="controls-label" *ngIf="snapshot.capacityKeys.length"
-        >Capacity key</span
-      >
-      <button
-        *ngFor="let k of snapshot.capacityKeys"
-        type="button"
-        class="chip"
-        [class.active]="key === k"
-        [attr.aria-pressed]="key === k"
-        (click)="setKey(k)"
-      >
-        {{ k }}
-      </button>
-      <span class="controls-label">Replicas</span>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="!topStateOnly"
-        (click)="setTopStateOnly(false)"
-      >
-        All
-      </button>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="topStateOnly"
-        (click)="setTopStateOnly(true)"
-      >
-        Top state only
-      </button>
-      <ng-container *ngIf="view === 'heatmap'">
-        <span class="controls-label">Color by</span>
+    <div class="hi-toolbar">
+      <div class="hi-segmented" role="group" aria-label="View">
         <button
           type="button"
-          class="chip"
-          [class.active]="colorBy === 'load'"
-          [attr.aria-pressed]="colorBy === 'load'"
-          (click)="colorBy = 'load'"
+          [class.active]="view === 'table'"
+          [attr.aria-pressed]="view === 'table'"
+          (click)="view = 'table'"
         >
-          Load
+          Table
         </button>
         <button
           type="button"
-          class="chip"
-          [class.active]="colorBy === 'median'"
-          [attr.aria-pressed]="colorBy === 'median'"
-          (click)="colorBy = 'median'"
+          [class.active]="view === 'heatmap'"
+          [attr.aria-pressed]="view === 'heatmap'"
+          (click)="view = 'heatmap'"
+        >
+          Heat map
+        </button>
+      </div>
+
+      <label class="hi-field" *ngIf="snapshot.capacityKeys.length > 1">
+        <span>Key</span>
+        <select
+          aria-label="Capacity key"
+          [value]="key"
+          (change)="setKey($any($event.target).value)"
+        >
+          <option *ngFor="let k of snapshot.capacityKeys" [value]="k">
+            {{ k }}
+          </option>
+        </select>
+      </label>
+      <span class="hi-field static" *ngIf="snapshot.capacityKeys.length === 1">
+        <span>Key</span>
+        <b>{{ key }}</b>
+      </span>
+
+      <label class="hi-field">
+        <span>Replicas</span>
+        <select
+          aria-label="Replicas"
+          [value]="topStateOnly ? 'top' : 'all'"
+          (change)="setTopStateOnly($any($event.target).value === 'top')"
+        >
+          <option value="all">All</option>
+          <option value="top">Top state only</option>
+        </select>
+      </label>
+
+      <ng-container *ngIf="view === 'heatmap'">
+        <label
+          class="hi-field"
           matTooltip="Compares each instance with the cluster median, so imbalance shows even when every instance is in the same band."
         >
-          Distance from median
-        </button>
-        <span class="controls-label">Group by</span>
-        <button
-          type="button"
-          class="chip"
-          [class.active]="byZone"
-          [attr.aria-pressed]="byZone"
-          (click)="byZone = true"
-        >
-          Fault zone
-        </button>
-        <button
-          type="button"
-          class="chip"
-          [class.active]="!byZone"
-          [attr.aria-pressed]="!byZone"
-          (click)="byZone = false"
-          matTooltip="Ranks every instance against every other, ignoring fault zones."
-        >
-          None
-        </button>
+          <span>Color</span>
+          <select
+            aria-label="Color by"
+            [value]="colorBy"
+            (change)="colorBy = $any($event.target).value"
+          >
+            <option value="load">Load</option>
+            <option value="median">Distance from median</option>
+          </select>
+        </label>
+
+        <label class="hi-field">
+          <span>Group</span>
+          <select
+            aria-label="Group by"
+            [value]="byZone ? 'zone' : 'none'"
+            (change)="byZone = $any($event.target).value === 'zone'"
+          >
+            <option value="none">None</option>
+            <option value="zone">Fault zone</option>
+          </select>
+        </label>
       </ng-container>
+
+      <div class="hi-toolbar-end" *ngIf="view === 'table'">
+        <label class="hi-search">
+          <input
+            type="search"
+            placeholder="Filter instances"
+            aria-label="Filter instances"
+            [ngModel]="tableQuery"
+            (ngModelChange)="setTableQuery($event)"
+          />
+        </label>
+      </div>
     </div>
 
     <p class="empty" *ngIf="!snapshot.capacityKeys.length">

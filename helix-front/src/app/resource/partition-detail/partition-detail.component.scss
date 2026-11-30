@@ -1,5 +1,35 @@
-hi-partition-detail {
-  .datatable-body-cell {
-    line-height: 40px !important;
+:host {
+  display: block;
+  padding: 6px 12px 10px 44px;
+}
+
+.instance-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--hi-primary-text, #0064a5);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
+
+  mat-icon {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    font-size: 15px;
+  }
+
+  &:hover {
+    background: var(--hi-tonal-bg, rgba(0, 111, 166, 0.1));
+    text-decoration: none;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--hi-focus, #0075ac);
+    outline-offset: 2px;
   }
 }

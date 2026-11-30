@@ -18,24 +18,64 @@
   </p>
 
   <ng-container *ngIf="!isLoading && !error && !notSaved">
-    <div class="toolbar">
+    <div class="hi-toolbar">
       <span class="summary">
         <strong>{{ about.title }}</strong>
         <span *ngIf="version">version {{ version }}</span>
         <span *ngIf="written">written {{ utc(written) }}</span>
       </span>
-      <label class="compare">
-        Compare with
-        <select
-          [value]="compareWith"
-          (change)="compare($any($event.target).value)"
-          aria-label="Compare with"
-        >
-          <option value="none">Nothing</option>
-          <option value="idealState">Ideal state</option>
-          <option value="externalView">External view</option>
-        </select>
-      </label>
+
+      <div class="hi-toolbar-end">
+        <ng-container *ngIf="compared">
+          <span
+            class="badge"
+            [class.ok]="!differing"
+            [class.warning]="differing"
+            >{{
+              differing
+                ? differing +
+                  ' of ' +
+                  rows.length +
+                  ' differ from the ' +
+                  otherName
+                : 'matches the ' + otherName
+            }}</span
+          >
+          <div class="hi-segmented" role="group" aria-label="Difference filter">
+            <button
+              type="button"
+              [class.active]="!onlyDiffering"
+              [attr.aria-pressed]="!onlyDiffering"
+              (click)="onlyDiffering = false"
+            >
+              All <span class="hi-count">{{ rows.length }}</span>
+            </button>
+            <button
+              type="button"
+              [class.active]="onlyDiffering"
+              [class.zero]="!differing"
+              [attr.aria-pressed]="onlyDiffering"
+              [disabled]="!differing"
+              (click)="onlyDiffering = true"
+            >
+              Differs <span class="hi-count">{{ differing }}</span>
+            </button>
+          </div>
+        </ng-container>
+
+        <label class="hi-field">
+          <span>Compare</span>
+          <select
+            [value]="compareWith"
+            (change)="compare($any($event.target).value)"
+            aria-label="Compare with"
+          >
+            <option value="none">Nothing</option>
+            <option value="idealState">Ideal state</option>
+            <option value="externalView">External view</option>
+          </select>
+        </label>
+      </div>
     </div>
 
     <p class="note" *ngIf="isComparing" data-testid="compare-loading">
@@ -74,33 +114,6 @@
         state holds the controller's assignment.
       </p>
     </ng-container>
-
-    <div class="filters" *ngIf="compared">
-      <span class="badge" [class.ok]="!differing" [class.warning]="differing">{{
-        differing
-          ? differing + ' of ' + rows.length + ' differ from the ' + otherName
-          : 'matches the ' + otherName
-      }}</span>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="!onlyDiffering"
-        [attr.aria-pressed]="!onlyDiffering"
-        (click)="onlyDiffering = false"
-      >
-        All {{ rows.length }}
-      </button>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="onlyDiffering"
-        [attr.aria-pressed]="onlyDiffering"
-        [disabled]="!differing"
-        (click)="onlyDiffering = true"
-      >
-        Differs {{ differing }}
-      </button>
-    </div>
 
     <table
       class="assignment"

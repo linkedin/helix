@@ -17,19 +17,18 @@
 }
 
 .cards {
-  // even rows, never one card on its own: see hiBalancedGrid. Cards match the
-  // Overview tab: label above the value, one type scale.
+  // even rows, never one card on its own: see hiBalancedGrid.
   display: grid;
   align-items: stretch;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 12px;
-  margin: 12px 0;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
 }
 
 .card {
   display: flex;
   flex-direction: column;
-  padding: 12px 16px 13px;
+  padding: 10px 14px 11px;
   border: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.12));
   border-radius: 7px;
   background: var(--hi-surface, transparent);
@@ -45,12 +44,15 @@
   .value {
     order: 1;
     margin-top: 2px;
-    font-size: 28px;
+    font-size: 22px;
     font-weight: 600;
-    line-height: 34px;
+    line-height: 28px;
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
     color: var(--hi-text, rgba(0, 0, 0, 0.87));
+  }
+  &.quiet .value {
+    color: var(--hi-text-secondary, rgba(0, 0, 0, 0.45));
   }
   &.bad {
     border-color: var(--hi-error-border, #e57373);
@@ -60,40 +62,6 @@
   }
   &.warn {
     border-color: var(--hi-warning-border, #ffb74d);
-  }
-}
-
-.controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin: 8px 0;
-}
-
-.controls-label {
-  margin-left: 12px;
-  font-size: 12px;
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.6));
-
-  &:first-child {
-    margin-left: 0;
-  }
-}
-
-.chip {
-  border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.18));
-  background: var(--hi-chip-bg, #fff);
-  border-radius: 14px;
-  padding: 3px 12px;
-  font-size: 12px;
-  cursor: pointer;
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
-
-  &.active {
-    background: var(--hi-chip-active-bg, rgba(0, 119, 181, 0.1));
-    border-color: var(--hi-chip-active-border, rgba(0, 119, 181, 0.5));
-    color: var(--hi-chip-active-text, #005a9d);
   }
 }
 

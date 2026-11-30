@@ -1,37 +1,10 @@
 .waged-assignment {
-  padding: 0 20px 20px;
+  padding: 0 24px 24px;
 }
 
 .notice {
   margin: 12px 0;
   color: var(--hi-text-secondary, rgba(0, 0, 0, 0.6));
-}
-
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  margin: 8px 0 12px;
-}
-
-.compare {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.6));
-
-  select {
-    padding: 4px 8px;
-    border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.23));
-    border-radius: 6px;
-    background: var(--hi-surface, #fff);
-    color: var(--hi-text, inherit);
-    font: inherit;
-    cursor: pointer;
-  }
 }
 
 .note {
@@ -65,7 +38,7 @@
 }
 
 .badge {
-  padding: 2px 8px;
+  padding: 3px 9px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
@@ -77,35 +50,6 @@
   &.warning {
     color: var(--hi-warning, #8a5a00);
     background: var(--hi-warning-bg, #fff4dc);
-  }
-}
-
-.filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.chip {
-  padding: 3px 12px;
-  border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.18));
-  border-radius: 14px;
-  background: var(--hi-chip-bg, transparent);
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-
-  &.active {
-    background: var(--hi-chip-active-bg, #e3f0fb);
-    border-color: var(--hi-chip-active-border, #1565c0);
-    color: var(--hi-chip-active-text, #0d47a1);
-  }
-  &:disabled {
-    cursor: default;
-    opacity: 0.5;
   }
 }
 

@@ -12,34 +12,40 @@
   ></hi-list-status>
 
   <ng-container *ngIf="snapshot">
-    <div class="controls">
-      <input
-        class="search"
-        type="search"
-        placeholder="Search domains or instances"
-        aria-label="Search domains or instances"
-        [ngModel]="query"
-        (ngModelChange)="setQuery($event)"
-      />
-      <button type="button" class="chip" (click)="expandAll(true)">
-        Expand all
-      </button>
-      <button type="button" class="chip" (click)="expandAll(false)">
-        Collapse all
-      </button>
-      <ng-container *ngIf="snapshot.capacityKeys.length">
-        <span class="controls-label">Capacity key</span>
-        <button
-          *ngFor="let k of snapshot.capacityKeys"
-          type="button"
-          class="chip"
-          [class.active]="key === k"
-          [attr.aria-pressed]="key === k"
-          (click)="key = k"
+    <div class="hi-toolbar">
+      <label class="hi-search">
+        <input
+          type="search"
+          placeholder="Search domains or instances"
+          aria-label="Search domains or instances"
+          [ngModel]="query"
+          (ngModelChange)="setQuery($event)"
+        />
+      </label>
+
+      <label class="hi-field" *ngIf="snapshot.capacityKeys.length > 1">
+        <span>Key</span>
+        <select
+          aria-label="Capacity key"
+          [value]="key"
+          (change)="key = $any($event.target).value"
         >
-          {{ k }}
-        </button>
-      </ng-container>
+          <option *ngFor="let k of snapshot.capacityKeys" [value]="k">
+            {{ k }}
+          </option>
+        </select>
+      </label>
+      <span class="hi-field static" *ngIf="snapshot.capacityKeys.length === 1">
+        <span>Key</span>
+        <b>{{ key }}</b>
+      </span>
+
+      <div class="hi-toolbar-end">
+        <div class="hi-segmented" role="group" aria-label="Tree expansion">
+          <button type="button" (click)="expandAll(true)">Expand all</button>
+          <button type="button" (click)="expandAll(false)">Collapse all</button>
+        </div>
+      </div>
     </div>
 
     <p class="empty" *ngIf="!snapshot.capacityKeys.length">
@@ -116,6 +122,11 @@
               *ngIf="row.node.instance as instance; else operations"
               class="tag"
               [class.off]="instance.operation !== 'ENABLE'"
+              [attr.data-operation]="
+                instance.operation && instance.operation !== 'ENABLE'
+                  ? instance.operation
+                  : null
+              "
               >{{ instance.operation || 'no config' }}</span
             >
             <ng-template #operations>

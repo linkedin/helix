@@ -118,6 +118,12 @@
   --hi-chip-active-bg: rgba(121, 184, 227, 0.18);
   --hi-chip-active-border: rgba(121, 184, 227, 0.6);
   --hi-chip-active-text: #b4d9f2;
+  --hi-seg-active-bg: #26313d;
+  --hi-seg-active-border: rgba(121, 184, 227, 0.42);
+  --hi-seg-active-text: #eaf1f7;
+  --hi-select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5L6 8l3.5-3.5' fill='none' stroke='%2397a3af' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --hi-search-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 16 16'%3E%3Ccircle cx='6.8' cy='6.8' r='4.8' fill='none' stroke='%238c99a6' stroke-width='1.5'/%3E%3Cpath d='M10.4 10.4L14 14' fill='none' stroke='%238c99a6' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
+  --hi-inset-stroke: rgba(255, 255, 255, 0.1);
   --hi-tag-off: #2a333d;
 
   --hi-bar: #4f9fd6;
@@ -175,6 +181,32 @@
 
   .mat-drawer {
     background-color: var(--hi-surface);
+  }
+
+  .mat-menu-panel {
+    background-color: var(--hi-surface-muted);
+    border: 1px solid var(--hi-border);
+    border-radius: 8px;
+  }
+
+  .mat-button-toggle-group {
+    border-color: var(--hi-border);
+
+    .mat-button-toggle {
+      background-color: var(--hi-surface);
+      color: var(--hi-text-secondary);
+      border-color: var(--hi-border);
+    }
+
+    .mat-button-toggle-checked {
+      background-color: var(--hi-chip-active-bg);
+      color: var(--hi-chip-active-text);
+    }
+  }
+
+  select option {
+    background-color: var(--hi-surface);
+    color: var(--hi-text);
   }
 
   .ngx-datatable.material {

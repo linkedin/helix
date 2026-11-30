@@ -129,22 +129,37 @@ describe('CapacityOverviewComponent', () => {
     expect(component.usedText(component.rows[0])).toBe('1200 / 2000');
   });
 
-  it('shows the table by default and switches to the heat map', () => {
+  it('shows the table by default and switches to the heat map and compact selects', () => {
     getSnapshot.mockReturnValue(of(snapshotFixture()));
     const fixture = create();
     const html: HTMLElement = fixture.nativeElement;
-    const chip = (label: string) =>
-      Array.from(html.querySelectorAll<HTMLElement>('.chip')).find(
-        (c) => c.textContent.trim() === label,
-      );
+    const viewBtn = (label: string) =>
+      Array.from(
+        html.querySelectorAll<HTMLButtonElement>('.hi-segmented button'),
+      ).find((b) => b.textContent.trim() === label);
+    const select = (aria: string) =>
+      html.querySelector(`select[aria-label="${aria}"]`) as HTMLSelectElement;
 
     expect(html.querySelector('.capacity-table')).not.toBeNull();
     expect(html.querySelector('hi-capacity-heatmap')).toBeNull();
-    chip('Heat map').click();
+    viewBtn('Heat map').click();
     fixture.detectChanges();
     expect(html.querySelector('.capacity-table')).toBeNull();
     expect(html.querySelector('hi-capacity-heatmap')).not.toBeNull();
-    chip('Table').click();
+    expect(fixture.componentInstance.byZone).toBe(false);
+    expect(select('Group by').value).toBe('none');
+
+    select('Group by').value = 'zone';
+    select('Group by').dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.byZone).toBe(true);
+
+    select('Color by').value = 'median';
+    select('Color by').dispatchEvent(new Event('change'));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.colorBy).toBe('median');
+
+    viewBtn('Table').click();
     fixture.detectChanges();
     expect(html.querySelector('.capacity-table')).not.toBeNull();
   });

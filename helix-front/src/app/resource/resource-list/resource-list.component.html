@@ -28,18 +28,31 @@
       emptyText="No resources match this filter."
       (refresh)="reload()"
     ></hi-list-status>
-    <div class="filter-bar">
-      <button
-        *ngFor="let f of filters"
-        type="button"
-        class="filter-chip"
-        [attr.data-filter]="f.filter"
-        [class.active]="filter === f.filter"
-        [attr.aria-pressed]="filter === f.filter"
-        (click)="setFilter(f.filter)"
-      >
-        {{ f.label }} ({{ count(f.filter) }})
-      </button>
+    <div class="hi-toolbar list-toolbar">
+      <div class="hi-segmented" role="group" aria-label="Resource filter">
+        <button
+          *ngFor="let f of filters"
+          type="button"
+          [attr.data-filter]="f.filter"
+          [class.active]="filter === f.filter"
+          [class.zero]="f.filter !== 'all' && !count(f.filter)"
+          [attr.aria-pressed]="filter === f.filter"
+          (click)="setFilter(f.filter)"
+        >
+          {{ f.label }} <span class="hi-count">{{ count(f.filter) }}</span>
+        </button>
+      </div>
+      <div class="hi-toolbar-end">
+        <label class="hi-search">
+          <input
+            type="search"
+            placeholder="Filter resources"
+            aria-label="Filter resources"
+            [ngModel]="query"
+            (ngModelChange)="setQuery($event)"
+          />
+        </label>
+      </div>
     </div>
   </ng-container>
   <ngx-datatable

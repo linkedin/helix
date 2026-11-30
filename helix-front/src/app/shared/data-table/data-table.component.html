@@ -51,7 +51,9 @@
     [prop]="getPropName(column)"
   >
     <ng-template ngx-datatable-cell-template let-value="value" let-row="row">
-      <span *ngIf="!column.editable" [title]="value">{{ value }}</span>
+      <span *ngIf="!column.editable" class="cell-value" [title]="value">{{
+        value
+      }}</span>
       <hi-input-inline
         #editor
         *ngIf="column.editable"

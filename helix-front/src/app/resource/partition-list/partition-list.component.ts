@@ -179,7 +179,11 @@ export class PartitionListComponent implements OnInit, OnDestroy {
     this.rows = (this.partitions || []).filter(
       (row) =>
         matchesFilter(row, this.filter) &&
-        row.name.toLowerCase().includes(search),
+        (!search ||
+          row.name.toLowerCase().includes(search) ||
+          row.replicas.some((r) =>
+            r.instanceName.toLowerCase().includes(search),
+          )),
     );
     this.offset = 0;
   }

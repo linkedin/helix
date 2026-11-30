@@ -37,6 +37,7 @@ export class ClusterDiagnosticsComponent implements OnInit, OnDestroy {
   issues: DiagnosticIssue[] | null = null;
   severity: Severity | null = null;
   category: Category | null = null;
+  query = '';
   isLoading = true;
   error = '';
   updated: number | null = null;
@@ -86,10 +87,15 @@ export class ClusterDiagnosticsComponent implements OnInit, OnDestroy {
   }
 
   get visible(): DiagnosticIssue[] {
+    const q = this.query.trim().toLowerCase();
     return (this.issues || []).filter(
       (issue) =>
         (!this.severity || issue.severity === this.severity) &&
-        (!this.category || issue.category === this.category),
+        (!this.category || issue.category === this.category) &&
+        (!q ||
+          issue.subject.toLowerCase().includes(q) ||
+          issue.title.toLowerCase().includes(q) ||
+          issue.detail.toLowerCase().includes(q)),
     );
   }
 

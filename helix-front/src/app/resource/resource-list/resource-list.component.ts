@@ -33,6 +33,7 @@ export class ResourceListComponent implements OnInit, OnDestroy {
   resources: Array<Resource | ResourceSummary>;
   allResources: ResourceSummary[] = [];
   filter: ResourceFilter = 'all';
+  query = '';
   readonly filters: ReadonlyArray<{ filter: ResourceFilter; label: string }> = [
     { filter: 'all', label: 'All' },
     { filter: 'waged', label: 'WAGED' },
@@ -145,6 +146,11 @@ export class ResourceListComponent implements OnInit, OnDestroy {
     this.applyFilter();
   }
 
+  setQuery(query: string) {
+    this.query = query;
+    this.applyFilter();
+  }
+
   count(filter: ResourceFilter): number {
     return this.allResources.filter((resource) => this.matches(resource, filter))
       .length;
@@ -166,8 +172,14 @@ export class ResourceListComponent implements OnInit, OnDestroy {
   }
 
   private applyFilter() {
-    this.resources = this.allResources.filter((resource) =>
-      this.matches(resource, this.filter),
+    const q = this.query.trim().toLowerCase();
+    this.resources = this.allResources.filter(
+      (resource) =>
+        this.matches(resource, this.filter) &&
+        (!q ||
+          resource.name.toLowerCase().includes(q) ||
+          (resource.stateModelDef || '').toLowerCase().includes(q) ||
+          (resource.instanceGroupTag || '').toLowerCase().includes(q)),
     );
   }
 
