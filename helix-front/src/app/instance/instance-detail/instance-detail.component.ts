@@ -1,7 +1,7 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Subscription } from 'rxjs';
-import { finalize } from 'rxjs/operators';
+import { finalize, switchMap } from 'rxjs/operators';
 
 import { Instance, InstanceOperationState } from '../shared/instance.model';
 import { HelperService } from '../../shared/helper.service';
@@ -118,24 +118,67 @@ export class InstanceDetailComponent implements OnInit, OnDestroy {
       )
       .then((result) => {
         if (result && result.reason && result.reason.value) {
-          this.isLoading = true;
-          this.service
-            .setInstanceOperation(
-              this.clusterName,
-              this.instance.name,
-              targetState,
-              result.reason.value
-            )
-            .subscribe(
-              () => {
-                this.helperService.showSnackBar(
-                  `Instance ${this.instance.name} state changed to ${targetState}`
-                );
-                this.loadInstance();
-              },
-              (error) => this.helperService.showError(error),
-              () => (this.isLoading = false)
+          this.applyOperation(targetState, result.reason.value, 'USER');
+        }
+      });
+  }
+
+  // helix-rest answers 200 even when a higher priority operation keeps holding the instance, for
+  // example the ADMIN one a Force leaves behind, so read it back instead of trusting the 200
+  private applyOperation(
+    targetState: InstanceOperationState,
+    reason: string,
+    source: 'USER' | 'ADMIN'
+  ) {
+    this.isLoading = true;
+    this.service
+      .setInstanceOperation(
+        this.clusterName,
+        this.instance.name,
+        targetState,
+        reason,
+        source
+      )
+      .pipe(
+        switchMap(() => this.service.get(this.clusterName, this.instanceName)),
+        finalize(() => (this.isLoading = false))
+      )
+      .subscribe(
+        (instance) => {
+          this.instance = instance;
+          this.updated = Date.now();
+          if (instance.operationState === targetState) {
+            this.helperService.showSnackBar(
+              `Instance ${instance.name} state changed to ${targetState}`
             );
+          } else if (source === 'USER') {
+            this.offerAdminOverride(targetState, reason, instance);
+          } else {
+            this.helperService.showError(
+              `Instance ${instance.name} is still ${instance.operationState} after ${targetState} was applied as ADMIN.`
+            );
+          }
+        },
+        (error) => this.helperService.showError(error)
+      );
+  }
+
+  private offerAdminOverride(
+    targetState: InstanceOperationState,
+    reason: string,
+    instance: Instance
+  ) {
+    this.helperService
+      .showConfirmation(
+        `Instance ${instance.name} accepted ${targetState} but is still ${instance.operationState}. ` +
+          'An operation from a higher priority source, such as the ADMIN one a Force leaves behind, is holding it. ' +
+          `Apply ${targetState} as ADMIN? ADMIN overrides every other operation on this instance.`,
+        `${targetState} is being overridden`,
+        `${targetState} as ADMIN`
+      )
+      .then((confirmed) => {
+        if (confirmed) {
+          this.applyOperation(targetState, reason, 'ADMIN');
         }
       });
   }

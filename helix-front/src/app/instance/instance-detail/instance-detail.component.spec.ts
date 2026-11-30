@@ -33,10 +33,11 @@ describe('InstanceDetailComponent', () => {
 
   const mockRouter = { navigate: () => {} };
 
-  const mockHelperService = {
+  const mockHelperService: any = {
     showError: () => {},
     showSnackBar: () => {},
     showConfirmation: () => Promise.resolve(false),
+    showInput: () => Promise.resolve(null),
   };
 
   function setupWithInstance(instance: Instance, mockServiceOverrides?: any) {
@@ -77,6 +78,10 @@ describe('InstanceDetailComponent', () => {
 
   afterEach(() => {
     TestBed.resetTestingModule();
+    mockHelperService.showError = () => {};
+    mockHelperService.showSnackBar = () => {};
+    mockHelperService.showConfirmation = () => Promise.resolve(false);
+    mockHelperService.showInput = () => Promise.resolve(null);
   });
 
   it('should create and load an ENABLE instance', () => {
@@ -196,6 +201,72 @@ describe('InstanceDetailComponent', () => {
     expect(responses[0].observers).toHaveLength(0);
     expect(component.instance).toBe(next);
     expect(component.instanceName).toBe('host2_1234');
+  });
+
+  describe('setting an operation', () => {
+    const disabled = () =>
+      new Instance('host1_1234', 'TestCluster', false, true, undefined, undefined, 'DISABLE');
+    const enabled = () =>
+      new Instance('host1_1234', 'TestCluster', true, true, undefined, undefined, 'ENABLE');
+    const flush = () => new Promise((resolve) => setTimeout(resolve));
+
+    it('offers ADMIN when a higher priority operation keeps the instance disabled', async () => {
+      const calls: string[] = [];
+      const messages: string[] = [];
+      let reads = 0;
+      setupWithInstance(disabled(), {
+        // the first read is the page load, the second follows the USER enable, the third the ADMIN one
+        get: () => of(++reads < 3 ? disabled() : enabled()),
+        setInstanceOperation: (_c, _i, operation, _r, source) => {
+          calls.push(`${operation}:${source}`);
+          return of(null);
+        },
+      });
+      mockHelperService.showInput = () => Promise.resolve({ reason: { value: 'restore' } });
+      mockHelperService.showConfirmation = (message) => {
+        messages.push(message);
+        return Promise.resolve(true);
+      };
+      mockHelperService.showSnackBar = (message) => messages.push(message);
+
+      component.setInstanceState('ENABLE');
+      await flush();
+      await flush();
+
+      expect(calls).toEqual(['ENABLE:USER', 'ENABLE:ADMIN']);
+      expect(messages[0]).toContain('is still DISABLE');
+      expect(messages[1]).toContain('state changed to ENABLE');
+      expect(component.instance.operationState).toBe('ENABLE');
+      expect(component.isLoading).toBe(false);
+    });
+
+    it('does not ask for ADMIN when the requested state took, or when the write fails', async () => {
+      let asked = 0;
+      let errors = 0;
+      let reads = 0;
+      setupWithInstance(disabled(), {
+        get: () => of(++reads < 2 ? disabled() : enabled()),
+      });
+      mockHelperService.showInput = () => Promise.resolve({ reason: { value: 'restore' } });
+      mockHelperService.showConfirmation = () => {
+        asked++;
+        return Promise.resolve(false);
+      };
+      mockHelperService.showError = () => errors++;
+
+      component.setInstanceState('ENABLE');
+      await flush();
+      expect(asked).toBe(0);
+
+      TestBed.resetTestingModule();
+      setupWithInstance(disabled(), {
+        setInstanceOperation: () => throwError('rejected'),
+      });
+      component.setInstanceState('ENABLE');
+      await flush();
+      expect(errors).toBe(1);
+      expect(component.isLoading).toBe(false);
+    });
   });
 
   it('finishes loading and exposes a failed instance read', () => {
