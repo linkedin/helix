@@ -927,7 +927,9 @@ public interface HelixAdmin {
 
   /**
    * Check to see if swapping between two instances can be completed. Either the swapOut or
-   * swapIn instance can be passed in.
+   * swapIn instance can be passed in. One of the two instances must be SWAP_IN. If the swap has
+   * already completed (the given instance is UNKNOWN and the other instance with its logical ID
+   * is neither UNKNOWN nor SWAP_IN), returns true.
    * @param clusterName  The cluster name
    * @param instanceName The instance that is being swapped out or swapped in
    * @return True if the swap is ready to be completed, false otherwise.
@@ -939,7 +941,9 @@ public interface HelixAdmin {
   /**
    * Check to see if swapping between two instances can be completed and return detailed
    * results including specific blockers if the swap cannot complete. Either the swapOut
-   * or swapIn instance can be passed in.
+   * or swapIn instance can be passed in. One of the two instances must be SWAP_IN. If the swap
+   * has already completed (the given instance is UNKNOWN and the other instance with its logical
+   * ID is neither UNKNOWN nor SWAP_IN), returns a successful result.
    *
    * @param clusterName  The cluster name
    * @param instanceName The instance that is being swapped out or swapped in
@@ -951,7 +955,11 @@ public interface HelixAdmin {
 
   /**
    * Check to see if swapping between two instances is ready to be completed and complete it if
-   * possible. Either the swapOut or swapIn instance can be passed in.
+   * possible. Either the swapOut or swapIn instance can be passed in. One of the two instances
+   * must be SWAP_IN, unless forceComplete is set: a forced completion with no SWAP_IN instance
+   * swaps out the given instance. If the swap has already completed (the given instance is
+   * UNKNOWN and the other instance with its logical ID is neither UNKNOWN nor SWAP_IN), returns
+   * true without changing either instance.
    *
    * @param clusterName  The cluster name
    * @param instanceName The instance that is being swapped out or swapped in
@@ -967,7 +975,11 @@ public interface HelixAdmin {
   /**
    * Check to see if swapping between two instances is ready to be completed and complete it if
    * possible, returning detailed results including blockers if the swap cannot complete.
-   * Either the swapOut or swapIn instance can be passed in.
+   * Either the swapOut or swapIn instance can be passed in. One of the two instances must be
+   * SWAP_IN, unless forceComplete is set: a forced completion with no SWAP_IN instance swaps out
+   * the given instance. If the swap has already completed (the given instance is UNKNOWN and the
+   * other instance with its logical ID is neither UNKNOWN nor SWAP_IN), returns a successful
+   * result without changing either instance.
    *
    * @param clusterName  The cluster name
    * @param instanceName The instance that is being swapped out or swapped in
