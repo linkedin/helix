@@ -53,6 +53,10 @@ export class InstanceService extends HelixService {
     );
   }
 
+  public getClusterConfig(clusterName: string) {
+    return this.request(`/clusters/${clusterName}/configs`);
+  }
+
   public getSummaries(clusterName: string) {
     return this.request(
       `/clusters/${clusterName}/instances?command=getInstanceSummaries`,
