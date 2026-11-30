@@ -52,6 +52,34 @@ describe('CapacityHeatmapComponent', () => {
     ]);
   }
 
+  it('sizes each zone to its own instances, and only a full zone grows', () => {
+    const html: HTMLElement = create().nativeElement;
+    const zone = (name: string) =>
+      html.querySelector(`[data-zone="${name}"]`) as HTMLElement;
+
+    // z1 and z2 hold one instance, z3 two, and the shared column count is 4
+    expect(zone('z1').style.getPropertyValue('--hi-zone-columns')).toBe('1');
+    expect(zone('z3').style.getPropertyValue('--hi-zone-columns')).toBe('2');
+    expect(html.querySelectorAll('.zone.full').length).toBe(0);
+  });
+
+  it('marks a zone with a full row of instances so it can grow', () => {
+    const snapshot = snapshotFixture();
+    const base = snapshot.instances[0];
+    // the shared column count is 4, so z1 with four instances is full
+    for (const name of ['n1b', 'n1c', 'n1d']) {
+      snapshot.instances.push({ ...base, name });
+    }
+    const html: HTMLElement = create(snapshot).nativeElement;
+    const zone = (name: string) =>
+      html.querySelector(`[data-zone="${name}"]`) as HTMLElement;
+
+    expect(zone('z1').style.getPropertyValue('--hi-zone-columns')).toBe('4');
+    expect(zone('z1').classList.contains('full')).toBe(true);
+    expect(zone('z2').classList.contains('full')).toBe(false);
+    expect(zone('z3').classList.contains('full')).toBe(false);
+  });
+
   it('renders zones in name order, shaded cells and legend counts', () => {
     const html: HTMLElement = create().nativeElement;
 
