@@ -1133,6 +1133,19 @@ public class HelixTaskExecutor implements MessageListener, TaskExecutor {
         return true;
       }
 
+      // Reply callbacks only live in the memory of the process that sent the request. A reply
+      // whose callback is gone (the sender restarted, or the callback already completed) can
+      // never be processed, so remove it instead of keeping it as UNPROCESSABLE forever. This
+      // also removes such replies that were left UNPROCESSABLE before.
+      if (isOrphanedReplyMessage(message)) {
+        LOG.warn(
+            "Discarding reply message {} in state {} from {}: no callback is registered for its"
+                + " correlation id {}.", message.getMsgId(), message.getMsgState(),
+            message.getMsgSrc(), message.getCorrelationId());
+        reportAndRemoveMessage(message, accessor, instanceName, ProcessedMessageState.DISCARDED);
+        return true;
+      }
+
       // don't process message that is of READ or UNPROCESSABLE state
       if (MessageState.NEW != message.getMsgState()) {
         // It happens because we don't delete message right after
@@ -1179,6 +1192,28 @@ public class HelixTaskExecutor implements MessageListener, TaskExecutor {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Check if the message is a NEW or UNPROCESSABLE reply that the registered
+   * {@link AsyncCallbackService} has no callback for. Callbacks are registered before the request
+   * is sent and are never registered again for the same correlation id, so such a reply can never
+   * be processed.
+   * @param message the message to check
+   * @return true if the message is a reply that can never be processed
+   */
+  private boolean isOrphanedReplyMessage(Message message) {
+    if (!MessageType.TASK_REPLY.name().equals(message.getMsgType())
+        || message.getCorrelationId() == null) {
+      return false;
+    }
+    MessageState msgState = message.getMsgState();
+    if (msgState != MessageState.NEW && msgState != MessageState.UNPROCESSABLE) {
+      return false;
+    }
+    MsgHandlerFactoryRegistryItem item = _hdlrFtyRegistry.get(MessageType.TASK_REPLY.name());
+    return item != null && item.factory() instanceof AsyncCallbackService
+        && !((AsyncCallbackService) item.factory()).hasCallback(message.getCorrelationId());
   }
 
   /**
