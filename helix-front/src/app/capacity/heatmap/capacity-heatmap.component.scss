@@ -522,6 +522,7 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   left: 0;
   width: 5px;
   cursor: col-resize;
+  touch-action: none;
   border-radius: 8px 0 0 8px;
   transition: background-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
 

@@ -348,6 +348,11 @@ body {
     background: var(--op-text, currentColor);
     box-shadow: 0 0 0 1px var(--op-ring, transparent);
   }
+
+  // UNKNOWN text is white, so its dot takes the chip fill (black) instead
+  &[data-operation='UNKNOWN']::before {
+    background: var(--op-bg);
+  }
 }
 
 .hi-search {

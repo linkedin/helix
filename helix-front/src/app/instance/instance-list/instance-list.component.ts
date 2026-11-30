@@ -233,9 +233,20 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   }
 
   count(filter: InstanceFilter): number {
-    return this.allInstances.filter((instance) =>
-      this.matches(instance, filter)
+    return this.allInstances.filter(
+      (instance) =>
+        this.matches(instance, filter) && this.matchesQuery(instance),
     ).length;
+  }
+
+  private matchesQuery(instance: Instance): boolean {
+    const q = this.query.trim().toLowerCase();
+    return (
+      !q ||
+      instance.name.toLowerCase().includes(q) ||
+      (instance.summary?.domain || '').toLowerCase().includes(q) ||
+      (instance.summary?.tags || []).some((t) => t.toLowerCase().includes(q))
+    );
   }
 
   private matches(instance: Instance, filter: InstanceFilter): boolean {
@@ -258,16 +269,9 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   }
 
   private applyFilter() {
-    const q = this.query.trim().toLowerCase();
     this.instances = this.allInstances.filter(
       (instance) =>
-        this.matches(instance, this.filter) &&
-        (!q ||
-          instance.name.toLowerCase().includes(q) ||
-          (instance.summary?.domain || '').toLowerCase().includes(q) ||
-          (instance.summary?.tags || []).some((t) =>
-            t.toLowerCase().includes(q),
-          )),
+        this.matches(instance, this.filter) && this.matchesQuery(instance),
     );
   }
 

@@ -32,6 +32,8 @@ const quoted = (value: string) => value.replace(/["\\]/g, '\\$&');
 const CARD = 360;
 const MIN_DETAIL_W = 280;
 const MAX_DETAIL_W = 680;
+// what Widen asks for, before the half-of-host cap
+const WIDE_DETAIL_W = 540;
 
 // above this many instances cells shrink and drop their text
 const DENSE = 800;
@@ -53,7 +55,9 @@ export class CapacityHeatmapComponent implements OnChanges, OnDestroy {
   @HostBinding('style.--hi-detail-w')
   get hostDetailWidth(): string | null {
     if (this.detailWidth) return `${this.detailWidth}px`;
-    return this.expanded ? '540px' : null;
+    return this.expanded
+      ? `${Math.min(WIDE_DETAIL_W, this.maxDetail())}px`
+      : null;
   }
 
   readonly bands = BANDS;
@@ -188,25 +192,38 @@ export class CapacityHeatmapComponent implements OnChanges, OnDestroy {
     this.detailWidth = null;
   }
 
-  startResize(event: MouseEvent) {
+  // the panel never takes more than half of the host, so the map keeps room
+  private maxDetail(): number {
+    const width = this.hostEl.nativeElement.getBoundingClientRect().width;
+    return width > 0
+      ? Math.max(MIN_DETAIL_W, Math.min(MAX_DETAIL_W, Math.round(width / 2)))
+      : MAX_DETAIL_W;
+  }
+
+  // pointer events cover mouse, pen and touch with the same handlers
+  startResize(event: PointerEvent) {
     event.preventDefault();
     this.stopDrag?.();
-    const right = this.hostEl.nativeElement.getBoundingClientRect().right;
+    (event.target as Element).setPointerCapture?.(event.pointerId);
+    const box = this.hostEl.nativeElement.getBoundingClientRect();
+    const max = this.maxDetail();
     const clamp = (x: number) =>
-      Math.max(MIN_DETAIL_W, Math.min(MAX_DETAIL_W, Math.round(right - x)));
-    const onMove = (e: MouseEvent) => {
+      Math.max(MIN_DETAIL_W, Math.min(max, Math.round(box.right - x)));
+    const onMove = (e: PointerEvent) => {
       const w = clamp(e.clientX);
       this.detailWidth = w;
       this.hostEl.nativeElement.style.setProperty('--hi-detail-w', `${w}px`);
     };
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       this.stopDrag = null;
     };
     const bind = () => {
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     };
     this.zone ? this.zone.runOutsideAngular(bind) : bind();
     this.stopDrag = onUp;

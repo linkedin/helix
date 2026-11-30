@@ -129,6 +129,27 @@ describe('CapacityOverviewComponent', () => {
     expect(component.usedText(component.rows[0])).toBe('1200 / 2000');
   });
 
+  it('filters the table by name or fault zone and says so when nothing matches', () => {
+    getSnapshot.mockReturnValue(
+      of({ ...snapshotFixture(), faultZoneType: 'mz' }),
+    );
+    const fixture = create();
+    const component = fixture.componentInstance;
+    const html: HTMLElement = fixture.nativeElement;
+
+    component.setTableQuery('mz z3');
+    fixture.detectChanges();
+    expect(component.rows.map((r) => r.instance.name)).toEqual(['n3', 'n4']);
+    expect(html.querySelector('p.empty')).toBeNull();
+
+    component.setTableQuery('nothing');
+    fixture.detectChanges();
+    expect(component.rows).toEqual([]);
+    expect(html.querySelector('p.empty').textContent).toContain(
+      'No instance matches "nothing"',
+    );
+  });
+
   it('shows the table by default and switches to the heat map and compact selects', () => {
     getSnapshot.mockReturnValue(of(snapshotFixture()));
     const fixture = create();

@@ -87,24 +87,28 @@ export class ClusterDiagnosticsComponent implements OnInit, OnDestroy {
   }
 
   get visible(): DiagnosticIssue[] {
+    return this.matching(this.severity, this.category);
+  }
+
+  count(severity: Severity | null, category: Category | null): number {
+    return this.matching(severity, category).length;
+  }
+
+  // issues matching the severity, the category and the search text
+  private matching(
+    severity: Severity | null,
+    category: Category | null,
+  ): DiagnosticIssue[] {
     const q = this.query.trim().toLowerCase();
     return (this.issues || []).filter(
       (issue) =>
-        (!this.severity || issue.severity === this.severity) &&
-        (!this.category || issue.category === this.category) &&
+        (!severity || issue.severity === severity) &&
+        (!category || issue.category === category) &&
         (!q ||
           issue.subject.toLowerCase().includes(q) ||
           issue.title.toLowerCase().includes(q) ||
           issue.detail.toLowerCase().includes(q)),
     );
-  }
-
-  count(severity: Severity | null, category: Category | null): number {
-    return (this.issues || []).filter(
-      (issue) =>
-        (!severity || issue.severity === severity) &&
-        (!category || issue.category === category),
-    ).length;
   }
 
   utc(time: number | null): string {

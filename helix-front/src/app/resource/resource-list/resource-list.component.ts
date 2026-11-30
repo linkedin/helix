@@ -152,8 +152,20 @@ export class ResourceListComponent implements OnInit, OnDestroy {
   }
 
   count(filter: ResourceFilter): number {
-    return this.allResources.filter((resource) => this.matches(resource, filter))
-      .length;
+    return this.allResources.filter(
+      (resource) =>
+        this.matches(resource, filter) && this.matchesQuery(resource),
+    ).length;
+  }
+
+  private matchesQuery(resource: ResourceSummary): boolean {
+    const q = this.query.trim().toLowerCase();
+    return (
+      !q ||
+      resource.name.toLowerCase().includes(q) ||
+      (resource.stateModelDef || '').toLowerCase().includes(q) ||
+      (resource.instanceGroupTag || '').toLowerCase().includes(q)
+    );
   }
 
   private matches(resource: ResourceSummary, filter: ResourceFilter): boolean {
@@ -172,14 +184,9 @@ export class ResourceListComponent implements OnInit, OnDestroy {
   }
 
   private applyFilter() {
-    const q = this.query.trim().toLowerCase();
     this.resources = this.allResources.filter(
       (resource) =>
-        this.matches(resource, this.filter) &&
-        (!q ||
-          resource.name.toLowerCase().includes(q) ||
-          (resource.stateModelDef || '').toLowerCase().includes(q) ||
-          (resource.instanceGroupTag || '').toLowerCase().includes(q)),
+        this.matches(resource, this.filter) && this.matchesQuery(resource),
     );
   }
 

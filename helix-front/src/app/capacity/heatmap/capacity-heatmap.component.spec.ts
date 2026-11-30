@@ -338,10 +338,30 @@ describe('CapacityHeatmapComponent', () => {
       .mockReturnValue({ right: 1200 } as DOMRect);
     html
       .querySelector('.detail-resize')
-      .dispatchEvent(new MouseEvent('mousedown', { clientX: 820 }));
-    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 720 }));
-    window.dispatchEvent(new MouseEvent('mouseup'));
+      .dispatchEvent(new MouseEvent('pointerdown', { clientX: 820 }));
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 720 }));
+    window.dispatchEvent(new MouseEvent('pointerup'));
     expect(host.style.getPropertyValue('--hi-detail-w')).toBe('480px');
+  });
+
+  it('keeps the detail panel to half of a narrow host, for drag and for Widen', () => {
+    const fixture = create();
+    const html: HTMLElement = fixture.nativeElement;
+    const host = html.querySelector('hi-capacity-heatmap') as HTMLElement;
+    jest
+      .spyOn(host, 'getBoundingClientRect')
+      .mockReturnValue({ right: 1000, width: 1000 } as DOMRect);
+
+    (html.querySelector('.detail .panel-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('500px');
+
+    html
+      .querySelector('.detail-resize')
+      .dispatchEvent(new MouseEvent('pointerdown', { clientX: 900 }));
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 100 }));
+    window.dispatchEvent(new MouseEvent('pointerup'));
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('500px');
   });
 
   it('builds 1,000 instances in 50 zones quickly, in dense cells', () => {

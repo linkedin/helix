@@ -117,12 +117,18 @@ export class CapacityOverviewComponent implements OnInit, OnDestroy {
   private buildRows() {
     const q = this.tableQuery.trim().toLowerCase();
     const rows = (this.snapshot?.instances || [])
-      .filter(
-        (i) =>
-          !q ||
+      .filter((i) => {
+        if (!q) return true;
+        const zone = i.zone || '';
+        const zoneLabel = this.snapshot?.faultZoneType
+          ? `${this.snapshot.faultZoneType} ${zone}`
+          : zone;
+        return (
           i.name.toLowerCase().includes(q) ||
-          (i.zone || '').toLowerCase().includes(q),
-      )
+          zone.toLowerCase().includes(q) ||
+          zoneLabel.toLowerCase().includes(q)
+        );
+      })
       .map((instance) => ({
         instance,
         ratio: capacityRatio(instance, this.key, this.topStateOnly),

@@ -172,6 +172,10 @@
       are shown.
     </p>
 
+    <p class="empty" *ngIf="view === 'table' && tableQuery.trim() && !rows.length">
+      No instance matches "{{ tableQuery.trim() }}".
+    </p>
+
     <hi-capacity-heatmap
       *ngIf="view === 'heatmap'"
       [snapshot]="snapshot"
