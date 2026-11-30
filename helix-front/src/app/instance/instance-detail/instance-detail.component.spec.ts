@@ -209,6 +209,14 @@ describe('InstanceDetailComponent', () => {
     const enabled = () =>
       new Instance('host1_1234', 'TestCluster', true, true, undefined, undefined, 'ENABLE');
     const flush = () => new Promise((resolve) => setTimeout(resolve));
+    const withDomain = (name: string, domain: string) =>
+      new Instance(name, 'TestCluster', true, true, undefined, undefined, 'ENABLE', {
+        domain,
+      } as any);
+    const alone = () => [
+      withDomain('host1_1234', 'zone=z1,instance=n1'),
+      withDomain('host2_1234', 'zone=z1,instance=n2'),
+    ];
 
     it('offers ADMIN when a higher priority operation keeps the instance disabled', async () => {
       const calls: string[] = [];
@@ -217,6 +225,7 @@ describe('InstanceDetailComponent', () => {
       setupWithInstance(disabled(), {
         // the first read is the page load, the second follows the USER enable, the third the ADMIN one
         get: () => of(++reads < 3 ? disabled() : enabled()),
+        getSummaries: () => of(alone()),
         setInstanceOperation: (_c, _i, operation, _r, source) => {
           calls.push(`${operation}:${source}`);
           return of(null);
@@ -238,6 +247,57 @@ describe('InstanceDetailComponent', () => {
       expect(messages[1]).toContain('state changed to ENABLE');
       expect(component.instance.operationState).toBe('ENABLE');
       expect(component.isLoading).toBe(false);
+    });
+
+    it('never offers ADMIN for an instance that shares a logical ID', async () => {
+      const calls: string[] = [];
+      const errors: string[] = [];
+      let asked = 0;
+      setupWithInstance(disabled(), {
+        getSummaries: () =>
+          of([
+            withDomain('host1_1234', 'zone=z1,instance=n1'),
+            withDomain('host2_1234', 'zone=z2,instance=n1'),
+          ]),
+        setInstanceOperation: (_c, _i, operation, _r, source) => {
+          calls.push(`${operation}:${source}`);
+          return of(null);
+        },
+      });
+      mockHelperService.showInput = () => Promise.resolve({ reason: { value: 'restore' } });
+      mockHelperService.showConfirmation = () => {
+        asked++;
+        return Promise.resolve(true);
+      };
+      mockHelperService.showError = (message) => errors.push(message);
+
+      component.setInstanceState('ENABLE');
+      await flush();
+      await flush();
+
+      expect(asked).toBe(0);
+      expect(calls).toEqual(['ENABLE:USER']);
+      expect(errors[0]).toContain('shares its logical ID (instance=n1)');
+      expect(component.isLoading).toBe(false);
+    });
+
+    it('does not offer ADMIN when sharing a logical ID cannot be checked', async () => {
+      const errors: string[] = [];
+      let asked = 0;
+      setupWithInstance(disabled(), { getSummaries: () => throwError('no summaries') });
+      mockHelperService.showInput = () => Promise.resolve({ reason: { value: 'restore' } });
+      mockHelperService.showConfirmation = () => {
+        asked++;
+        return Promise.resolve(true);
+      };
+      mockHelperService.showError = (message) => errors.push(message);
+
+      component.setInstanceState('ENABLE');
+      await flush();
+      await flush();
+
+      expect(asked).toBe(0);
+      expect(errors[0]).toContain('could not be checked');
     });
 
     it('does not ask for ADMIN when the requested state took, or when the write fails', async () => {

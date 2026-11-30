@@ -163,15 +163,57 @@ export class InstanceDetailComponent implements OnInit, OnDestroy {
       );
   }
 
+  // The last key of a DOMAIN, such as instance=host1 in zone=z1,instance=host1, is the logical ID
+  // that a swap pair shares. Helix lets at most one of two instances with one logical ID be active.
+  private logicalId(domain: string | undefined): string | null {
+    const pairs = (domain || '').split(',').filter((pair) => pair.includes('='));
+    return pairs.length ? pairs[pairs.length - 1].trim() : null;
+  }
+
+  // ADMIN overrides every other operation, so it is never offered for an instance that shares a
+  // logical ID, nor when that cannot be checked. Resolving a swap is not done from this page.
   private offerAdminOverride(
     targetState: InstanceOperationState,
     reason: string,
     instance: Instance
   ) {
+    const held = `Instance ${instance.name} accepted ${targetState} but is still ${instance.operationState}.`;
+    this.service.getSummaries(this.clusterName).subscribe(
+      (instances) => {
+        const mine = this.logicalId(
+          instances.find((i) => i.name === instance.name)?.summary?.domain
+        );
+        const shared =
+          mine !== null &&
+          instances.some(
+            (i) =>
+              i.name !== instance.name &&
+              this.logicalId(i.summary?.domain) === mine
+          );
+        if (shared) {
+          this.helperService.showError(
+            `${held} It shares its logical ID (${mine}) with another instance, so it cannot be overridden here. Finish or cancel the swap first.`
+          );
+        } else {
+          this.confirmAdminOverride(targetState, reason, instance, held);
+        }
+      },
+      () =>
+        this.helperService.showError(
+          `${held} Whether it shares a logical ID with another instance could not be checked, so it is not overridden.`
+        )
+    );
+  }
+
+  private confirmAdminOverride(
+    targetState: InstanceOperationState,
+    reason: string,
+    instance: Instance,
+    held: string
+  ) {
     this.helperService
       .showConfirmation(
-        `Instance ${instance.name} accepted ${targetState} but is still ${instance.operationState}. ` +
-          'An operation from a higher priority source, such as the ADMIN one a Force leaves behind, is holding it. ' +
+        `${held} An operation set by another source is holding it. ` +
           `Apply ${targetState} as ADMIN? ADMIN overrides every other operation on this instance.`,
         `${targetState} is being overridden`,
         `${targetState} as ADMIN`
