@@ -19,19 +19,33 @@ package org.apache.helix.controller.rebalancer.waged;
  * under the License.
  */
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 import org.apache.helix.AccessOption;
+import org.apache.helix.BucketDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.helix.HelixManagerFactory;
+import org.apache.helix.HelixProperty;
 import org.apache.helix.InstanceType;
 import org.apache.helix.common.ZkTestBase;
 import org.apache.helix.manager.zk.ZkBucketDataAccessor;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
+import org.apache.helix.zookeeper.zkclient.exception.ZkNoNodeException;
+import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -160,6 +174,77 @@ public class TestAssignmentMetadataStore extends ZkTestBase {
     // 3. check that there is
     Assert.assertEquals(getExistingVersionNumbers(BASELINE_KEY).size(), baselineVersionCount + 1);
     Assert.assertEquals(getExistingVersionNumbers(BEST_POSSIBLE_KEY).size(), bestPossibleVersionCount + 1);
+  }
+
+  /**
+   * The rebalancer threads read the cached assignments without the store's lock while other
+   * threads persist new ones. Every read must see one whole assignment, never a partly replaced
+   * one or a ConcurrentModificationException.
+   */
+  @Test
+  public void testConcurrentReadsSeeWholeAssignments() throws Exception {
+    BucketDataAccessor accessor = Mockito.mock(BucketDataAccessor.class);
+    Mockito.when(
+        accessor.compressedBucketRead(Mockito.anyString(), Mockito.eq(HelixProperty.class)))
+        .thenThrow(new ZkNoNodeException());
+    AssignmentMetadataStore store = new AssignmentMetadataStore(accessor, CLUSTER_NAME);
+    Map<String, ResourceAssignment> small = getAssignments(1);
+    Map<String, ResourceAssignment> large = getAssignments(200);
+    store.persistBaseline(small);
+    store.persistBestPossibleAssignment(small);
+
+    AtomicBoolean done = new AtomicBoolean(false);
+    CountDownLatch readerStarted = new CountDownLatch(1);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<Set<Integer>> reader = executor.submit(() -> {
+        Set<Integer> sizes = new HashSet<>();
+        readerStarted.countDown();
+        try {
+          while (!done.get()) {
+            // The same reads as AssignmentManager
+            sizes.add(new HashMap<>(store.getBaseline()).size());
+            sizes.add(store.getBestPossibleAssignment().entrySet().stream().collect(
+                Collectors.toMap(Map.Entry::getKey,
+                    entry -> new ResourceAssignment(entry.getValue().getRecord()))).size());
+          }
+        } finally {
+          done.set(true);
+        }
+        return sizes;
+      });
+      Future<?> writer = executor.submit(() -> {
+        readerStarted.await();
+        try {
+          for (int i = 0; i < 1000 && !done.get(); i++) {
+            Map<String, ResourceAssignment> next = i % 2 == 0 ? large : small;
+            store.persistBaseline(next);
+            store.asyncUpdateBestPossibleAssignmentCache(next, store.getBestPossibleVersion() + 1);
+          }
+        } finally {
+          done.set(true);
+        }
+        return null;
+      });
+      writer.get(2, TimeUnit.MINUTES);
+      Set<Integer> sizes = reader.get(2, TimeUnit.MINUTES);
+      Assert.assertTrue(new HashSet<>(Arrays.asList(small.size(), large.size())).containsAll(sizes),
+          "Read assignments of sizes " + sizes);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static Map<String, ResourceAssignment> getAssignments(int resourceCount) {
+    Map<String, ResourceAssignment> assignments = new HashMap<>();
+    for (int i = 0; i < resourceCount; i++) {
+      String resource = TEST_DB + "_" + i;
+      ResourceAssignment assignment = new ResourceAssignment(resource);
+      assignment.addReplicaMap(new Partition(resource + "_0"),
+          Collections.singletonMap("instance_" + i, "MASTER"));
+      assignments.put(resource, assignment);
+    }
+    return assignments;
   }
 
   private Map<String, ResourceAssignment> getDummyAssignment() {
