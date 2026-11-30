@@ -170,14 +170,30 @@
     }
     input,
     select {
-      border: 1px solid var(--hi-divider, #becbd5);
-      border-radius: 4px;
-      min-height: 36px;
+      border: 1px solid var(--hi-border, #becbd5);
+      border-radius: 6px;
+      min-height: 32px;
       background: var(--hi-surface, #fff);
       color: var(--hi-text, #243343);
       padding: 0 10px;
       min-width: 0;
       max-width: 100%;
+      transition: border-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
+
+      &:focus {
+        outline: none;
+        border-color: var(--hi-focus, #0075ac);
+        box-shadow: 0 0 0 1px var(--hi-focus, #0075ac);
+      }
+    }
+    select {
+      appearance: none;
+      -webkit-appearance: none;
+      padding-right: 28px;
+      background-image: var(--hi-select-chevron);
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      cursor: pointer;
     }
     input {
       flex: 1;
@@ -187,7 +203,11 @@
   .table-scroll {
     overflow: auto;
     border: 1px solid var(--hi-divider, #dbe3e9);
+    border-radius: 8px;
+  }
+  .filters + .table-scroll {
     border-top: 0;
+    border-radius: 0 0 6px 6px;
   }
   table {
     width: 100%;
@@ -209,6 +229,27 @@
     }
     td {
       line-height: 1.5;
+
+      a {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px 10px;
+        border: 1px solid var(--hi-chip-active-border, rgba(0, 119, 181, 0.35));
+        border-radius: 6px;
+        background: var(--hi-tonal-bg, #e8f2f8);
+        color: var(--hi-primary-text, #0064a5);
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        text-decoration: none;
+        transition: background-color var(--hi-motion-fast, 120ms)
+          var(--hi-ease, ease);
+
+        &:hover {
+          background: var(--hi-tonal-hover, #cce3f0);
+          text-decoration: none;
+        }
+      }
     }
     tbody tr:last-child td {
       border-bottom: 0;
@@ -325,12 +366,31 @@
 }
 
 .chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
   border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.18));
   background: var(--hi-chip-bg, #fff);
-  border-radius: 14px;
-  padding: 3px 12px;
+  border-radius: 999px;
+  padding: 4px 12px;
   font-size: 12px;
+  font-weight: 500;
   color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
+  transition:
+    background-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease),
+    border-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease),
+    color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
+
+  &:hover:not(.active):not(:disabled) {
+    background: var(--hi-hover, rgba(0, 0, 0, 0.04));
+    border-color: var(--hi-text-secondary, rgba(0, 0, 0, 0.35));
+    color: var(--hi-text, rgba(0, 0, 0, 0.87));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--hi-focus, #0075ac);
+    outline-offset: 2px;
+  }
 
   &.active {
     background: var(--hi-chip-active-bg, rgba(0, 119, 181, 0.1));

@@ -10,45 +10,8 @@
   color: var(--hi-text-secondary, rgba(0, 0, 0, 0.5));
 }
 
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px 4px;
-}
-
-.filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.18));
-  background: var(--hi-surface, #fff);
-  border-radius: 14px;
-  padding: 3px 12px;
-  font-size: 12px;
-  cursor: pointer;
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
-
-  &.active {
-    background: var(--hi-chip-active-bg, rgba(0, 119, 181, 0.1));
-    border-color: var(--hi-chip-active-border, rgba(0, 119, 181, 0.5));
-    color: var(--hi-chip-active-text, #005a9d);
-  }
-
-  // a dot in the operation's colour, so the filters read like the chips
-  &[data-operation]::before {
-    content: '';
-    flex: none;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--op-text, currentColor);
-    box-shadow: 0 0 0 1px var(--op-ring, transparent);
-  }
-  &[data-operation='UNKNOWN']::before {
-    background: var(--op-bg);
-  }
+.list-toolbar {
+  margin: 8px 12px 10px;
 }
 
 .mono {

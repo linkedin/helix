@@ -15,6 +15,11 @@
   line-height: 24px;
 }
 
+.cell-value {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .footer {
   width: 100%;
   padding: 0 20px;

@@ -2,8 +2,12 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  HostBinding,
   Input,
+  NgZone,
   OnChanges,
+  OnDestroy,
+  Optional,
   ViewChild,
 } from '@angular/core';
 
@@ -25,7 +29,11 @@ import {
 const quoted = (value: string) => value.replace(/["\\]/g, '\\$&');
 
 // widest the hover card gets, padding included
-const CARD = 280;
+const CARD = 360;
+const MIN_DETAIL_W = 280;
+const MAX_DETAIL_W = 680;
+// what Widen asks for, before the half-of-host cap
+const WIDE_DETAIL_W = 540;
 
 // above this many instances cells shrink and drop their text
 const DENSE = 800;
@@ -36,13 +44,21 @@ const DENSE = 800;
   styleUrls: ['./capacity-heatmap.component.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class CapacityHeatmapComponent implements OnChanges {
+export class CapacityHeatmapComponent implements OnChanges, OnDestroy {
   @Input() snapshot: CapacitySnapshot | null = null;
   @Input() key = '';
   @Input() topStateOnly = false;
   @Input() mode: ColorMode = 'load';
   @Input() byZone = true;
   @ViewChild('map', { static: true }) map: ElementRef<HTMLElement>;
+
+  @HostBinding('style.--hi-detail-w')
+  get hostDetailWidth(): string | null {
+    if (this.detailWidth) return `${this.detailWidth}px`;
+    return this.expanded
+      ? `${Math.min(WIDE_DETAIL_W, this.maxDetail())}px`
+      : null;
+  }
 
   readonly bands = BANDS;
   readonly loadSteps = Array.from({ length: 21 }, (_, i) => `l${i}`);
@@ -54,6 +70,9 @@ export class CapacityHeatmapComponent implements OnChanges {
   heatmap: Heatmap = buildHeatmap(null, '', false);
   zonesByLoad: HeatZone[] = [];
   dense = false;
+  expanded = false;
+  detailWidth: number | null = null;
+  markerNote = '';
   // what was typed, kept as is; query is its normalised form
   queryText = '';
   query = '';
@@ -62,9 +81,19 @@ export class CapacityHeatmapComponent implements OnChanges {
   detail: InstanceDetail | null = null;
   hover: { tile: HeatTile; x: number; y: number; below: boolean } | null = null;
   private tiles = new Map<string, HeatTile>();
+  private stopDrag: (() => void) | null = null;
+
+  constructor(
+    private hostEl: ElementRef<HTMLElement>,
+    @Optional() private zone: NgZone,
+  ) {}
 
   ngOnChanges() {
     this.build();
+  }
+
+  ngOnDestroy() {
+    this.stopDrag?.();
   }
 
   select(tile: HeatTile | null) {
@@ -143,6 +172,63 @@ export class CapacityHeatmapComponent implements OnChanges {
     return name.split(/(?<=[._])/);
   }
 
+  // bare numeric fault zones such as "7" get their domain key, e.g. "mz 7"
+  zoneText(zone: string | null | undefined): string {
+    const label = zone || 'No fault zone';
+    const type = this.snapshot?.faultZoneType;
+    return type && /^\d+$/.test(label) ? `${type} ${label}` : label;
+  }
+
+  zoneDisplay(zone: HeatZone): string {
+    return this.zoneText(zone.label);
+  }
+
+  barWidth(ratio: number | null): number {
+    return ratio == null ? 0 : Math.max(0, Math.min(100, ratio * 100));
+  }
+
+  toggleExpand() {
+    this.expanded = !this.expanded;
+    this.detailWidth = null;
+  }
+
+  // the panel never takes more than half of the host, so the map keeps room
+  private maxDetail(): number {
+    const width = this.hostEl.nativeElement.getBoundingClientRect().width;
+    return width > 0
+      ? Math.max(MIN_DETAIL_W, Math.min(MAX_DETAIL_W, Math.round(width / 2)))
+      : MAX_DETAIL_W;
+  }
+
+  // pointer events cover mouse, pen and touch with the same handlers
+  startResize(event: PointerEvent) {
+    event.preventDefault();
+    this.stopDrag?.();
+    (event.target as Element).setPointerCapture?.(event.pointerId);
+    const box = this.hostEl.nativeElement.getBoundingClientRect();
+    const max = this.maxDetail();
+    const clamp = (x: number) =>
+      Math.max(MIN_DETAIL_W, Math.min(max, Math.round(box.right - x)));
+    const onMove = (e: PointerEvent) => {
+      const w = clamp(e.clientX);
+      this.detailWidth = w;
+      this.hostEl.nativeElement.style.setProperty('--hi-detail-w', `${w}px`);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      this.stopDrag = null;
+    };
+    const bind = () => {
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+    this.zone ? this.zone.runOutsideAngular(bind) : bind();
+    this.stopDrag = onUp;
+  }
+
   // a zone is only as wide as its own instances, up to the shared column count
   zoneColumns(zone: HeatZone): number {
     return Math.max(1, Math.min(this.heatmap.columns, zone.tiles.length));
@@ -173,7 +259,15 @@ export class CapacityHeatmapComponent implements OnChanges {
     this.zonesByLoad = [...this.heatmap.zones].sort(
       (a, b) => (b.mean ?? -1) - (a.mean ?? -1),
     );
-    this.dense = (this.snapshot?.instances.length || 0) > DENSE;
+    const list = this.snapshot?.instances || [];
+    const notes: string[] = [];
+    if (list.some((i) => !i.live)) notes.push('Striped: not live');
+    if (list.some((i) => i.operation && i.operation !== 'ENABLE')) {
+      notes.push('Ringed: under an operation');
+    }
+    if (list.some((i) => i.errorReplicas > 0)) notes.push('!: ERROR replicas');
+    this.markerNote = notes.join(' · ');
+    this.dense = list.length > DENSE;
     this.tiles = new Map();
     this.heatmap.zones.forEach((zone) =>
       zone.tiles.forEach((t) => this.tiles.set(t.instance.name, t)),

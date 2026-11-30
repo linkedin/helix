@@ -4,7 +4,7 @@ import 'zone.js/dist/zone-testing';
 import { Component, NO_ERRORS_SCHEMA } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 
 import { snapshotFixture, withResources } from '../testing/snapshot.fixture';
 import { CapacityHeatmapComponent } from './capacity-heatmap.component';
@@ -279,6 +279,89 @@ describe('CapacityHeatmapComponent', () => {
     map.dispatchEvent(new Event('mouseleave'));
     fixture.detectChanges();
     expect(html.querySelector('.hover-card')).toBeNull();
+  });
+
+  it('shows full instance and numeric fault zone names and widens or stretches the detail panel', () => {
+    const base = snapshotFixture().instances[0];
+    const snapshot = {
+      ...snapshotFixture(),
+      faultZoneType: 'mz',
+      instances: [
+        {
+          ...base,
+          name: 'dc1-app10394.stg.example.com_11932',
+          zone: '15',
+          used: { CU: 930, DISK: 0 },
+        },
+        {
+          ...base,
+          name: 'dc1-app4794.stg.example.com_11932',
+          zone: '5',
+          used: { CU: 900, DISK: 0 },
+        },
+      ],
+    };
+    const fixture = create(snapshot);
+    const html: HTMLElement = fixture.nativeElement;
+    const host = html.querySelector('hi-capacity-heatmap') as HTMLElement;
+
+    expect(html.querySelector('.zone-head b').textContent).toBe('mz 5');
+    expect(html.querySelector('.zone-head .stats')).toBeNull();
+    expect(html.querySelector('.legend .note')).toBeNull();
+    const rows = Array.from(html.querySelectorAll('.detail .zone-row')).map(
+      (r) =>
+        Array.from(r.querySelectorAll('span'), (s) => s.textContent.trim())
+          .filter(Boolean)
+          .join(' '),
+    );
+    expect(rows).toContain('mz 15 93% max 93%');
+    expect(rows).toContain('dc1-app10394.stg.example.com_11932 mz 15 93%');
+
+    tile(html, 'dc1-app10394.stg.example.com_11932').dispatchEvent(
+      new Event('mouseover', { bubbles: true }),
+    );
+    fixture.detectChanges();
+    expect(html.querySelector('.hover-card b').textContent).toBe(
+      'dc1-app10394.stg.example.com_11932',
+    );
+
+    const widen = html.querySelector('.detail .panel-btn') as HTMLButtonElement;
+    widen.click();
+    fixture.detectChanges();
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('540px');
+    widen.click();
+    fixture.detectChanges();
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('');
+
+    jest
+      .spyOn(host, 'getBoundingClientRect')
+      .mockReturnValue({ right: 1200 } as DOMRect);
+    html
+      .querySelector('.detail-resize')
+      .dispatchEvent(new MouseEvent('pointerdown', { clientX: 820 }));
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 720 }));
+    window.dispatchEvent(new MouseEvent('pointerup'));
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('480px');
+  });
+
+  it('keeps the detail panel to half of a narrow host, for drag and for Widen', () => {
+    const fixture = create();
+    const html: HTMLElement = fixture.nativeElement;
+    const host = html.querySelector('hi-capacity-heatmap') as HTMLElement;
+    jest
+      .spyOn(host, 'getBoundingClientRect')
+      .mockReturnValue({ right: 1000, width: 1000 } as DOMRect);
+
+    (html.querySelector('.detail .panel-btn') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('500px');
+
+    html
+      .querySelector('.detail-resize')
+      .dispatchEvent(new MouseEvent('pointerdown', { clientX: 900 }));
+    window.dispatchEvent(new MouseEvent('pointermove', { clientX: 100 }));
+    window.dispatchEvent(new MouseEvent('pointerup'));
+    expect(host.style.getPropertyValue('--hi-detail-w')).toBe('500px');
   });
 
   it('builds 1,000 instances in 50 zones quickly, in dense cells', () => {

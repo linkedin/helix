@@ -50,6 +50,7 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   allInstances: Instance[] = [];
   instances: Instance[] = [];
   filter: InstanceFilter = 'all';
+  query = '';
   // null when the error summaries could not be read
   errors: Record<string, InstanceErrorSummary> | null = {};
   // the error scan reads ZooKeeper per instance, so it fills in after the table
@@ -210,15 +211,42 @@ export class InstanceListComponent implements OnInit, OnDestroy {
       .join(', ');
   }
 
+  get operationFilterValue(): InstanceFilter {
+    return this.operationFilters.some((o) => o.filter === this.filter)
+      ? this.filter
+      : 'all';
+  }
+
+  get activeOperationState(): string | null {
+    const found = this.operationFilters.find((o) => o.filter === this.filter);
+    return found && found.state !== 'ENABLE' ? found.state : null;
+  }
+
   setFilter(filter: InstanceFilter) {
     this.filter = filter;
     this.applyFilter();
   }
 
+  setQuery(query: string) {
+    this.query = query;
+    this.applyFilter();
+  }
+
   count(filter: InstanceFilter): number {
-    return this.allInstances.filter((instance) =>
-      this.matches(instance, filter)
+    return this.allInstances.filter(
+      (instance) =>
+        this.matches(instance, filter) && this.matchesQuery(instance),
     ).length;
+  }
+
+  private matchesQuery(instance: Instance): boolean {
+    const q = this.query.trim().toLowerCase();
+    return (
+      !q ||
+      instance.name.toLowerCase().includes(q) ||
+      (instance.summary?.domain || '').toLowerCase().includes(q) ||
+      (instance.summary?.tags || []).some((t) => t.toLowerCase().includes(q))
+    );
   }
 
   private matches(instance: Instance, filter: InstanceFilter): boolean {
@@ -241,8 +269,9 @@ export class InstanceListComponent implements OnInit, OnDestroy {
   }
 
   private applyFilter() {
-    this.instances = this.allInstances.filter((instance) =>
-      this.matches(instance, this.filter),
+    this.instances = this.allInstances.filter(
+      (instance) =>
+        this.matches(instance, this.filter) && this.matchesQuery(instance),
     );
   }
 

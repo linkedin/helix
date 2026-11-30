@@ -40,12 +40,11 @@
   </ngx-datatable-column>
   <ngx-datatable-column name="Instance" prop="instanceName">
     <ng-template let-value="value" ngx-datatable-cell-template>
-      {{ value }}
       <a
-        mat-icon-button
-        color="accent"
+        class="instance-link"
         [routerLink]="['../../..', 'instances', value, 'resources']"
       >
+        <span>{{ value }}</span>
         <mat-icon>arrow_forward</mat-icon>
       </a>
     </ng-template>

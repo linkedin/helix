@@ -12,44 +12,54 @@
   ></hi-list-status>
 
   <ng-container *ngIf="issues?.length">
-    <div class="filters">
-      <button
-        type="button"
-        class="chip"
-        [class.active]="!severity"
-        (click)="severity = null"
-      >
-        All severities {{ issues.length }}
-      </button>
-      <button
-        *ngFor="let s of severities"
-        type="button"
-        class="chip"
-        [class.active]="severity === s"
-        [attr.aria-pressed]="severity === s"
-        (click)="severity = s"
-      >
-        {{ s | titlecase }} {{ count(s, null) }}
-      </button>
-      <span class="gap"></span>
-      <button
-        type="button"
-        class="chip"
-        [class.active]="!category"
-        (click)="category = null"
-      >
-        All categories
-      </button>
-      <button
-        *ngFor="let c of categories"
-        type="button"
-        class="chip"
-        [class.active]="category === c.value"
-        [attr.aria-pressed]="category === c.value"
-        (click)="category = c.value"
-      >
-        {{ c.label }} {{ count(null, c.value) }}
-      </button>
+    <div class="hi-toolbar">
+      <div class="hi-segmented" role="group" aria-label="Severity filter">
+        <button
+          type="button"
+          [class.active]="!severity"
+          [attr.aria-pressed]="!severity"
+          (click)="severity = null"
+        >
+          All <span class="hi-count">{{ count(null, category) }}</span>
+        </button>
+        <button
+          *ngFor="let s of severities"
+          type="button"
+          [class.active]="severity === s"
+          [class.zero]="!count(s, category)"
+          [attr.aria-pressed]="severity === s"
+          (click)="severity = s"
+        >
+          {{ s | titlecase }}
+          <span class="hi-count">{{ count(s, category) }}</span>
+        </button>
+      </div>
+
+      <label class="hi-field">
+        <span>Category</span>
+        <select
+          aria-label="Category filter"
+          [value]="category || ''"
+          (change)="category = $any($event.target).value || null"
+        >
+          <option value="">All categories</option>
+          <option *ngFor="let c of categories" [value]="c.value">
+            {{ c.label }} ({{ count(severity, c.value) }})
+          </option>
+        </select>
+      </label>
+
+      <div class="hi-toolbar-end">
+        <label class="hi-search">
+          <input
+            type="search"
+            placeholder="Filter issues"
+            aria-label="Filter issues"
+            [ngModel]="query"
+            (ngModelChange)="query = $event"
+          />
+        </label>
+      </div>
     </div>
 
     <div class="table-scroll">

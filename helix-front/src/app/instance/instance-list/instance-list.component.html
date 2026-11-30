@@ -29,52 +29,69 @@
     (refresh)="load()"
   ></hi-list-status>
 
-  <div class="filter-bar">
-    <button
-      type="button"
-      class="filter-chip"
-      data-filter="all"
-      [class.active]="filter === 'all'"
-      [attr.aria-pressed]="filter === 'all'"
-      (click)="setFilter('all')"
-    >
-      All ({{ count('all') }})
-    </button>
-    <button
-      type="button"
-      class="filter-chip"
-      data-filter="membership"
-      [class.active]="filter === 'membership'"
-      [attr.aria-pressed]="filter === 'membership'"
-      (click)="setFilter('membership')"
-    >
-      Membership issues ({{ count('membership') }})
-    </button>
-    <button
-      type="button"
-      class="filter-chip"
-      data-filter="offline"
-      [class.active]="filter === 'offline'"
-      [attr.aria-pressed]="filter === 'offline'"
-      title="No live ZooKeeper session, regardless of instance operation."
-      (click)="setFilter('offline')"
-    >
-      Offline ({{ count('offline') }})
-    </button>
-    <button
-      *ngFor="let operation of operationFilters"
-      type="button"
-      class="filter-chip"
-      [attr.data-operation]="operation.state"
-      [class.active]="filter === operation.filter"
-      [attr.aria-pressed]="filter === operation.filter"
-      [title]="
-        operation.state + ' operation. Includes live and offline instances.'
-      "
-      (click)="setFilter(operation.filter)"
-    >
-      {{ operation.label }} ({{ count(operation.filter) }})
-    </button>
+  <div class="hi-toolbar list-toolbar">
+    <div class="hi-segmented" role="group" aria-label="Instance health filter">
+      <button
+        type="button"
+        data-filter="all"
+        [class.active]="filter === 'all'"
+        [attr.aria-pressed]="filter === 'all'"
+        (click)="setFilter('all')"
+      >
+        All <span class="hi-count">{{ count('all') }}</span>
+      </button>
+      <button
+        type="button"
+        data-filter="offline"
+        [class.active]="filter === 'offline'"
+        [class.zero]="!count('offline')"
+        [attr.aria-pressed]="filter === 'offline'"
+        title="No live ZooKeeper session, regardless of instance operation."
+        (click)="setFilter('offline')"
+      >
+        Offline <span class="hi-count">{{ count('offline') }}</span>
+      </button>
+      <button
+        type="button"
+        data-filter="membership"
+        [class.active]="filter === 'membership'"
+        [class.zero]="!count('membership')"
+        [attr.aria-pressed]="filter === 'membership'"
+        (click)="setFilter('membership')"
+      >
+        Membership issues
+        <span class="hi-count">{{ count('membership') }}</span>
+      </button>
+    </div>
+
+    <label class="hi-field" [attr.data-operation]="activeOperationState">
+      <span>Operation</span>
+      <select
+        aria-label="Operation filter"
+        [value]="operationFilterValue"
+        (change)="setFilter($any($event.target).value)"
+      >
+        <option value="all">All</option>
+        <option
+          *ngFor="let operation of operationFilters"
+          [value]="operation.filter"
+        >
+          {{ operation.label }} ({{ count(operation.filter) }})
+        </option>
+      </select>
+    </label>
+
+    <div class="hi-toolbar-end">
+      <label class="hi-search">
+        <input
+          type="search"
+          placeholder="Filter instances"
+          aria-label="Filter instances"
+          [ngModel]="query"
+          (ngModelChange)="setQuery($event)"
+        />
+      </label>
+    </div>
   </div>
 
   <ngx-datatable
@@ -115,7 +132,7 @@
         >
       </ng-template>
     </ngx-datatable-column>
-    <ngx-datatable-column name="Name" [width]="widths.get('Name', 240)" [minWidth]="180">
+    <ngx-datatable-column name="Name" [width]="widths.get('Name', 310)" [minWidth]="220">
       <ng-template let-row="row" ngx-datatable-cell-template>
         <section fxLayout="row" fxLayoutAlign="start center">
           <span class="name" [title]="row.name"

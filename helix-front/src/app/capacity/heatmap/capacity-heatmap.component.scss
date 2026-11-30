@@ -10,11 +10,11 @@
 // Median distance is blue below and red above, getting lighter and more
 // saturated away from the median.
 $load-light: (
-  0: #edf5ec,
-  50: #fff2c2,
-  75: #fdd17a,
-  90: #f59c55,
-  100: #d9502f,
+  0: #d6eedb,
+  50: #fde68a,
+  75: #fbbf58,
+  90: #f28544,
+  100: #d9482b,
 );
 $load-dark: (
   0: #22233a,
@@ -90,13 +90,13 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
 
 :host {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
+  grid-template-columns: minmax(0, 1fr) var(--hi-detail-w, 380px);
   gap: 0 16px;
   align-items: start;
   // One type scale: 12px for every line of text, 11px inside cells and on the scale
   font-size: 12px;
   line-height: 16px;
-  --hi-cell-w: 40px;
+  --hi-cell-w: 48px;
   --hi-cell-h: 28px;
 }
 
@@ -106,83 +106,70 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+  margin: 0 0 10px;
   color: var(--hi-text-secondary, rgba(0, 0, 0, 0.6));
 }
 
 .find {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   margin-left: auto;
-
-  input {
-    width: 200px;
-    padding: 4px 8px;
-    border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.23));
-    border-radius: 6px;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-  }
-}
-
-.legend {
-  margin: 4px 0 12px;
 }
 
 .note {
   flex-basis: 100%;
+  font-size: 11px;
+}
+
+.scale-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .scale {
-  position: relative;
   display: inline-flex;
-  width: 240px;
-  height: 10px;
-  margin: 0 8px 14px 0;
+  width: 120px;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--hi-inset-stroke, rgba(0, 0, 0, 0.08));
 
   i {
     flex: 1;
   }
 }
 
-.ticks b {
-  position: absolute;
-  top: 12px;
-  transform: translateX(-50%);
-  font-size: 11px;
-  font-weight: 400;
-  white-space: nowrap;
+.legend-item {
+  font-variant-numeric: tabular-nums;
 
-  &:first-child {
-    transform: none;
-  }
-  &:last-child {
-    transform: translateX(-100%);
+  &.zero {
+    opacity: 0.4;
   }
 }
 
 .swatch {
   display: inline-block;
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   margin-right: 5px;
-  vertical-align: -2px;
-  box-shadow: inset 0 0 0 1px var(--hi-divider, transparent);
+  border-radius: 3px;
+  vertical-align: -1px;
+  box-shadow: inset 0 0 0 1px var(--hi-inset-stroke, rgba(0, 0, 0, 0.1));
 }
 
 .map {
   position: relative;
-  // zones size to their own cells and wrap; a zone with a full row of cells
-  // also grows to share the line, so a row never ends in a wide empty box
+  // each zone hugs its own cells and wraps tightly with no empty stretch
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 
   &.dense {
-    --hi-cell-w: 20px;
+    --hi-cell-w: 22px;
     --hi-cell-h: 16px;
   }
 
@@ -190,57 +177,55 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   &.flat {
     .zone {
       flex: 1 1 100%;
+      width: 100%;
+      padding: 10px 12px;
     }
 
     .cells {
       grid-template-columns: repeat(auto-fill, minmax(var(--hi-cell-w), 1fr));
+      gap: 4px;
     }
   }
 }
 
 .zone {
   box-sizing: border-box;
-  // as wide as its columns of cells, never wider than the map; the name and
-  // stats wrap inside it, so a one-instance zone is a small box
-  flex: 0 1 auto;
-  // wide enough for its cells and for a header line such as "14 (1) avg 5% max 5%"
-  width: max(
-    calc(var(--hi-zone-columns, 1) * (var(--hi-cell-w) + 2px) + 6px),
-    var(--hi-zone-min, 150px)
-  );
+  flex: 0 0 auto;
+  width: fit-content;
   max-width: 100%;
-  padding: 4px;
-  border-radius: 6px;
-  background: var(--hi-zone, #eceff1);
-
-  &.full {
-    flex-grow: 1;
-  }
+  padding: 6px 8px 8px;
+  border: 1px solid var(--hi-divider, #dbe3e9);
+  border-radius: 8px;
+  background: var(--hi-surface, #fff);
 }
 
-// wraps the stats under the name when the zone is narrow
 .zone-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 0 6px;
-  margin-bottom: 4px;
+  gap: 4px;
+  margin-bottom: 6px;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 16px;
-  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
+  color: var(--hi-text-secondary, rgba(0, 0, 0, 0.65));
 
   b {
     color: var(--hi-text, inherit);
+    font-size: 12px;
+    font-weight: 600;
   }
   .swatch {
+    flex: none;
     margin: 0;
-    border-radius: 2px;
   }
-  // avg and max stay together, so a narrow zone breaks after its name
+  .count {
+    font-variant-numeric: tabular-nums;
+  }
   .stats {
     display: inline-flex;
-    gap: 0 6px;
+    gap: 5px;
+    margin-left: auto;
+    padding-left: 4px;
   }
   .stat {
     font-variant-numeric: tabular-nums;
@@ -249,14 +234,13 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
 
 .cells {
   display: grid;
-  // cells keep the one shared size; only the zone box grows around them
   grid-template-columns: repeat(
     var(--hi-zone-columns, 1),
     minmax(0, var(--hi-cell-w))
   );
   justify-content: start;
   grid-auto-rows: var(--hi-cell-h);
-  gap: 2px;
+  gap: 3px;
 }
 
 .tile {
@@ -267,7 +251,8 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--hi-inset-stroke, rgba(0, 0, 0, 0.08));
   font: inherit;
   font-size: 11px;
   font-weight: 600;
@@ -327,13 +312,14 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
 
 .hover-card {
   position: absolute;
-  z-index: 2;
+  z-index: 3;
   box-sizing: border-box;
   width: max-content;
-  max-width: 280px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--hi-tooltip-bg, rgba(33, 33, 33, 0.94));
+  max-width: 360px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hi-tooltip-bg, rgba(24, 30, 38, 0.96));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
   color: #fff;
   font-size: 12px;
   line-height: 16px;
@@ -360,36 +346,197 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   max-height: calc(100vh - 140px);
   overflow: auto;
   box-sizing: border-box;
-  padding: 4px 12px 10px;
-  border: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.12));
-  border-radius: 6px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--hi-divider, #dbe3e9);
+  border-radius: 8px;
+  background: var(--hi-surface, #fff);
 
   h3,
   h4 {
-    margin: 12px 0 4px;
+    margin: 14px 0 6px;
     font-size: 13px;
     font-weight: 600;
     line-height: 18px;
+    color: var(--hi-text, rgba(0, 0, 0, 0.87));
   }
+
+  .detail-head,
+  .summary-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+
+    h3,
+    h4 {
+      margin: 0;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    h3 {
+      font-size: 14px;
+      line-height: 20px;
+    }
+  }
+
+  .detail-actions {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .panel-btn,
   .close {
-    float: right;
-    margin-top: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid var(--hi-border, rgba(0, 0, 0, 0.18));
+    border-radius: 6px;
+    background: var(--hi-surface-muted, #f4f7f9);
+    color: var(--hi-text-secondary, #4c5d6d);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease),
+      border-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease),
+      color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
+
+    &:hover {
+      background: var(--hi-hover, rgba(0, 0, 0, 0.06));
+      border-color: var(--hi-text-secondary, rgba(0, 0, 0, 0.35));
+      color: var(--hi-text, rgba(0, 0, 0, 0.87));
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--hi-focus, #0075ac);
+      outline-offset: 2px;
+    }
+
+    &[aria-pressed='true'] {
+      background: var(--hi-chip-active-bg, rgba(0, 119, 181, 0.1));
+      border-color: var(--hi-chip-active-border, rgba(0, 119, 181, 0.5));
+      color: var(--hi-chip-active-text, #005a9d);
+    }
   }
+
+  .detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 8px 0 4px;
+  }
+
+  .meta-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--hi-track, rgba(0, 0, 0, 0.07));
+    color: var(--hi-text-secondary, rgba(0, 0, 0, 0.7));
+    font-size: 11px;
+    font-weight: 500;
+
+    &.live {
+      background: var(--hi-success-bg, #e6f4ea);
+      color: var(--hi-success, #1e7e34);
+    }
+    &.down {
+      background: var(--hi-error-bg, #fdebea);
+      color: var(--hi-error, #b71c1c);
+    }
+    &[data-operation] {
+      background: var(--op-bg, var(--hi-track, rgba(0, 0, 0, 0.07)));
+      color: var(--op-text, inherit);
+      box-shadow: inset 0 0 0 1px var(--op-ring, transparent);
+    }
+  }
+
+  .open {
+    display: inline-flex;
+    align-items: center;
+    margin-left: auto;
+    padding: 4px 10px;
+    border: 1px solid var(--hi-chip-active-border, rgba(0, 119, 181, 0.4));
+    border-radius: 6px;
+    background: var(--hi-tonal-bg, #e3f0f8);
+    color: var(--hi-primary-text, #0064a5);
+    font-size: 12px;
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background-color var(--hi-motion-fast, 120ms)
+      var(--hi-ease, ease);
+
+    &::after {
+      content: '\00a0\2192';
+    }
+
+    &:hover {
+      background: var(--hi-tonal-hover, #cce3f0);
+      text-decoration: none;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--hi-focus, #0075ac);
+      outline-offset: 2px;
+    }
+  }
+
   dl {
     display: grid;
     grid-template-columns: auto 1fr;
-    gap: 2px 8px;
+    gap: 4px 12px;
+    margin: 12px 0;
+    padding: 8px 0;
+    border-top: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.08));
+    border-bottom: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.08));
+  }
+  dt {
+    color: var(--hi-text-secondary, rgba(0, 0, 0, 0.6));
   }
   dd {
     margin: 0;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+
+    &.err {
+      color: var(--hi-error, #c62828);
+    }
+  }
+}
+
+.detail-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 5px;
+  cursor: col-resize;
+  touch-action: none;
+  border-radius: 8px 0 0 8px;
+  transition: background-color var(--hi-motion-fast, 120ms) var(--hi-ease, ease);
+
+  &:hover {
+    background: var(--hi-focus, #0075ac);
+    opacity: 0.45;
   }
 }
 
 .zone-row {
   width: 100%;
-  padding: 2px 4px;
+  padding: 5px 6px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -398,20 +545,37 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
 
   &:hover,
   &:focus-visible {
-    background: var(--hi-hover, rgba(0, 0, 0, 0.04));
+    background: var(--hi-hover, rgba(0, 0, 0, 0.05));
+  }
+  &:focus-visible {
+    outline: 2px solid var(--hi-focus, #0075ac);
+    outline-offset: -2px;
   }
   .name {
-    flex: 0 0 84px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-weight: 500;
+    line-height: 1.35;
   }
-  .grow {
-    flex: 1;
+  .zone-tag {
+    flex: none;
+    white-space: nowrap;
+    font-size: 11px;
   }
   .num {
+    flex: none;
+    min-width: 34px;
+    text-align: right;
     font-variant-numeric: tabular-nums;
+    font-weight: 600;
     white-space: nowrap;
+
+    &.muted {
+      min-width: 58px;
+      font-weight: 400;
+    }
   }
 }
 
@@ -419,42 +583,95 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
   color: var(--hi-text-secondary, rgba(0, 0, 0, 0.55));
 }
 
+.hint-foot {
+  margin: 10px 0 0;
+  line-height: 1.45;
+}
+
 .resource {
-  margin-top: 4px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--hi-divider, rgba(0, 0, 0, 0.06));
+
+  &:last-of-type {
+    border-bottom: 0;
+  }
 }
 
 .row {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
 
   &.current {
-    font-weight: 500;
+    font-weight: 600;
+  }
+
+  &.key {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    margin-bottom: 8px;
+  }
+
+  &.res-top {
+    align-items: baseline;
   }
 }
 
-.grow {
-  flex: 1;
+.key-name {
   min-width: 0;
-  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.key-val {
+  margin-left: auto;
   white-space: nowrap;
-  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.res-link {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--hi-primary-text, #0064a5);
+  font-weight: 500;
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.res-used {
+  flex: none;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
 }
 
 .mini {
-  flex: 0 0 60px;
-  height: 8px;
-  background: var(--hi-track, rgba(0, 0, 0, 0.08));
+  flex: 0 0 56px;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--hi-track, rgba(0, 0, 0, 0.09));
+
+  &.full-bar {
+    flex: 0 0 100%;
+  }
 
   i {
     display: block;
     height: 100%;
     max-width: 100%;
+    border-radius: 999px;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
   }
 }
 
-:host-context(.dark-theme) .open {
-  color: var(--hi-primary-text);
+@media (max-width: 1180px) {
+  :host {
+    grid-template-columns: minmax(0, 1fr) var(--hi-detail-w, 320px);
+  }
 }
 
 // narrow pages put the panel above the map so a selection stays in view
@@ -467,6 +684,10 @@ $median-dark: (-5: #5b9ae6, -2: #2f527d, 0: #2a323c, 2: #7a3434, 5: #ef6b5d);
     order: -1;
     max-height: none;
     margin-bottom: 10px;
+  }
+  .detail-resize,
+  .panel-btn {
+    display: none;
   }
   // the zone ranking goes under the map until a cell is selected
   .detail.idle {

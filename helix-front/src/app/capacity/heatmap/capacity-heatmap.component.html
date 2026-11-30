@@ -1,30 +1,29 @@
 <div class="legend">
-  <span class="scale" aria-hidden="true">
+  <span class="scale-wrap" aria-hidden="true">
     <ng-container *ngIf="mode === 'load'; else medianScale">
-      <i *ngFor="let s of loadSteps" class="shade-{{ s }}"></i>
-      <span class="ticks"
-        ><b style="left: 0">0%</b><b style="left: 50%">50%</b
-        ><b style="left: 75%">75%</b><b style="left: 100%">100%</b></span
-      >
+      <span>0%</span>
+      <span class="scale"
+        ><i *ngFor="let s of loadSteps" class="shade-{{ s }}"></i
+      ></span>
+      <span>100%</span>
     </ng-container>
     <ng-template #medianScale>
-      <i *ngFor="let s of medianSteps" class="shade-{{ s }}"></i>
-      <span class="ticks"
-        ><b style="left: 0">50% below</b
-        ><b style="left: 50%"
-          >{{ heatmap.basis }} {{ percent(heatmap.reference) }}</b
-        ><b style="left: 100%">50% above</b></span
-      >
+      <span>-50%</span>
+      <span class="scale"
+        ><i *ngFor="let s of medianSteps" class="shade-{{ s }}"></i
+      ></span>
+      <span>+50% ({{ heatmap.basis }} {{ percent(heatmap.reference) }})</span>
     </ng-template>
   </span>
   <span
     class="legend-item"
     *ngFor="let band of bands"
+    [class.zero]="!heatmap.counts[band.id]"
     [attr.data-band]="band.id"
     ><i class="swatch shade-{{ band.shade }}"></i>{{ band.label }}
     <b>{{ heatmap.counts[band.id] || 0 }}</b></span
   >
-  <label class="find">
+  <label class="find hi-search">
     <input
       type="search"
       placeholder="Find instance"
@@ -37,12 +36,10 @@
       >{{ matches.size }} found</span
     >
   </label>
-  <span class="muted" *ngIf="mode === 'median' && heatmap.basis === 'mean'"
+  <span class="muted note" *ngIf="mode === 'median' && heatmap.basis === 'mean'"
     >The median is 0%, so cells are compared with the mean.</span
   >
-  <span class="muted note"
-    >Striped: not live. Ringed: under an operation. !: ERROR replicas.</span
-  >
+  <span class="muted note" *ngIf="markerNote">{{ markerNote }}</span>
 </div>
 
 <div
@@ -69,7 +66,7 @@
     <div
       class="zone-head"
       [title]="
-        zone.label +
+        zoneDisplay(zone) +
         ', ' +
         zone.tiles.length +
         ' instances, average ' +
@@ -79,13 +76,22 @@
       "
     >
       <i class="swatch shade-{{ zone.shade }}"></i>
-      <b>{{ zone.label }}</b>
-      <span>({{ zone.tiles.length }})</span>
-      <span class="stats" *ngIf="zone.mean !== null; else noStats">
-        <span class="stat">avg {{ percent(zone.mean) }}</span>
-        <span class="stat">max {{ percent(zone.max) }}</span>
+      <b>{{ zoneDisplay(zone) }}</b>
+      <span class="count" *ngIf="zone.tiles.length >= 3"
+        >({{ zone.tiles.length }})</span
+      >
+      <span
+        class="stats"
+        *ngIf="zone.tiles.length >= 2 && (!dense || zone.tiles.length >= 6)"
+      >
+        <ng-container *ngIf="zone.mean !== null; else noStats">
+          <span class="stat">avg {{ percent(zone.mean) }}</span>
+          <span class="stat" *ngIf="zone.tiles.length >= 3 || !byZone"
+            >max {{ percent(zone.max) }}</span
+          >
+        </ng-container>
+        <ng-template #noStats><span class="stat">unknown</span></ng-template>
       </span>
-      <ng-template #noStats><span class="stat">unknown</span></ng-template>
     </div>
     <div class="cells">
       <button
@@ -118,24 +124,59 @@
     [style.left.px]="hover.x"
     [style.top.px]="hover.y"
   >
-    <b>{{ hover.tile.short }}</b>
+    <b>{{ hover.tile.instance.name }}</b>
     <span>{{ hover.tile.label }}</span>
   </div>
 </div>
 
-<aside class="detail" [class.idle]="!selected" aria-live="polite">
+<aside
+  class="detail"
+  [class.idle]="!selected"
+  [class.expanded]="expanded"
+  aria-live="polite"
+>
+  <div
+    class="detail-resize"
+    (pointerdown)="startResize($event)"
+    title="Drag left edge to resize panel"
+    aria-hidden="true"
+  ></div>
+
   <ng-container *ngIf="selected?.instance as i; else summary">
-    <button type="button" class="close" (click)="select(null)">Close</button>
-    <h3>
-      <ng-container *ngFor="let part of breakable(i.name)"
-        >{{ part }}<wbr
-      /></ng-container>
-    </h3>
-    <div class="muted">
-      {{ i.zone || 'No fault zone' }}, {{ i.live ? 'live' : 'not live' }},
-      operation {{ i.operation || 'none' }}
+    <div class="detail-head">
+      <h3>
+        <ng-container *ngFor="let part of breakable(i.name)"
+          >{{ part }}<wbr
+        /></ng-container>
+      </h3>
+      <div class="detail-actions">
+        <button
+          type="button"
+          class="panel-btn"
+          [attr.aria-pressed]="expanded"
+          [title]="expanded ? 'Reset panel width' : 'Widen panel'"
+          (click)="toggleExpand()"
+        >
+          {{ expanded ? 'Compact' : 'Widen' }}
+        </button>
+        <button type="button" class="close" (click)="select(null)">
+          Close
+        </button>
+      </div>
     </div>
-    <a class="open" [routerLink]="['../instances', i.name]">Open instance</a>
+    <div class="detail-meta">
+      <span class="meta-pill" [class.live]="i.live" [class.down]="!i.live">{{
+        i.live ? 'live' : 'not live'
+      }}</span>
+      <span class="meta-pill">{{ zoneText(i.zone) }}</span>
+      <span
+        class="meta-pill"
+        *ngIf="i.operation && i.operation !== 'ENABLE'"
+        [attr.data-operation]="i.operation"
+        >{{ i.operation }}</span
+      >
+      <a class="open" [routerLink]="['../instances', i.name]">Open instance</a>
+    </div>
 
     <h4>{{ topStateOnly ? 'Top state used' : 'Used' }} / max</h4>
     <div
@@ -143,14 +184,14 @@
       *ngFor="let k of detail.keys"
       [class.current]="k.key === key"
     >
-      <span>{{ k.key }}</span>
-      <span class="mini"
-        ><i
+      <span class="key-name">{{ k.key }}</span>
+      <span class="key-val">{{ k.text }}</span>
+      <div class="mini full-bar">
+        <i
           class="shade-{{ loadShade(k.ratio) }}"
-          [style.width.%]="k.ratio * 100"
-        ></i
-      ></span>
-      <span class="grow">{{ k.text }}</span>
+          [style.width.%]="barWidth(k.ratio)"
+        ></i>
+      </div>
     </div>
 
     <dl>
@@ -164,14 +205,16 @@
         state)
       </dd>
       <dt>ERROR replicas</dt>
-      <dd>{{ i.errorReplicas }}</dd>
+      <dd [class.err]="i.errorReplicas">{{ i.errorReplicas }}</dd>
     </dl>
 
     <h4>Top resources by {{ key }}, all replicas</h4>
     <div class="resource" *ngFor="let r of detail.resources">
-      <div class="row">
-        <span class="grow" [title]="r.name">{{ r.name }}</span>
-        <span>{{ r.used }}</span>
+      <div class="row res-top">
+        <a class="res-link" [routerLink]="['../resources', r.name]">
+          <span>{{ r.name }}</span>
+        </a>
+        <span class="res-used">{{ r.used }}</span>
       </div>
       <div class="muted">{{ r.replicas }}</div>
     </div>
@@ -179,36 +222,49 @@
   </ng-container>
 
   <ng-template #summary>
-    <h4 *ngIf="byZone">Zones, hottest first</h4>
+    <div class="summary-head" *ngIf="byZone || heatmap.hottest.length">
+      <h4>{{ byZone ? 'Zones, hottest first' : 'Hottest instances' }}</h4>
+      <button
+        type="button"
+        class="panel-btn"
+        [attr.aria-pressed]="expanded"
+        [title]="expanded ? 'Reset panel width' : 'Widen panel'"
+        (click)="toggleExpand()"
+      >
+        {{ expanded ? 'Compact' : 'Widen' }}
+      </button>
+    </div>
     <button
       type="button"
       class="row zone-row"
       *ngFor="let zone of byZone ? zonesByLoad : []"
       (click)="revealZone(zone)"
     >
-      <span class="name" [title]="zone.label">{{ zone.label }}</span>
-      <span class="mini"
-        ><i
+      <span class="name">{{ zoneDisplay(zone) }}</span>
+      <div class="mini">
+        <i
           class="shade-{{ loadShade(zone.mean) }}"
-          [style.width.%]="zone.mean * 100"
-        ></i
-      ></span>
+          [style.width.%]="barWidth(zone.mean)"
+        ></i>
+      </div>
       <span class="num">{{ percent(zone.mean) }}</span>
       <span class="num muted" *ngIf="zone.max !== null"
         >max {{ percent(zone.max) }}</span
       >
     </button>
-    <h4 *ngIf="heatmap.hottest.length">Hottest instances</h4>
+    <h4 *ngIf="byZone && heatmap.hottest.length">Hottest instances</h4>
     <button
       type="button"
-      class="row zone-row"
+      class="row zone-row instance-row"
       *ngFor="let t of heatmap.hottest"
       (click)="reveal(t)"
     >
-      <span class="name grow" [title]="t.instance.name">{{ t.short }}</span>
-      <span class="muted">{{ t.instance.zone || 'No fault zone' }}</span>
+      <span class="name">{{ t.instance.name }}</span>
+      <span class="zone-tag muted">{{ zoneText(t.instance.zone) }}</span>
       <span class="num">{{ t.text }}</span>
     </button>
-    <p class="muted">Click a cell for its usage, partitions and resources.</p>
+    <p class="muted hint-foot">
+      Click a cell for its usage, partitions and resources.
+    </p>
   </ng-template>
 </aside>
