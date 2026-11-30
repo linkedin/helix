@@ -86,12 +86,10 @@ body {
   --hi-motion: 200ms;
   --hi-ease: cubic-bezier(0.2, 0, 0, 1);
 
-  // One colour per instance operation, shared by the operation chips, the
-  // status labels and the filter dots. The word is always shown as well, so
-  // the colour is never the only signal. Dark values live in app-theme.scss.
-  --hi-op-enable-text: #14692f;
-  --hi-op-enable-bg: #dff3e4;
-  --hi-op-enable-ring: #86c79a;
+  // One colour per instance operation except ENABLE, shared by the operation
+  // chips, the status labels and the filter dots. The word is always shown as
+  // well, so the colour is never the only signal. Dark values live in
+  // app-theme.scss.
   --hi-op-disable-text: #6b4a00;
   --hi-op-disable-bg: #ffefb0;
   --hi-op-disable-ring: #e3c24f;
@@ -107,10 +105,13 @@ body {
 }
 
 // Anything tagged with an operation picks up that operation's colours
+// ENABLE is the normal state of almost every instance, so it has no colour of
+// its own: grey text on an outline. Colour is kept for the operations that
+// need a look.
 [data-operation='ENABLE'] {
-  --op-text: var(--hi-op-enable-text);
-  --op-bg: var(--hi-op-enable-bg);
-  --op-ring: var(--hi-op-enable-ring);
+  --op-text: var(--hi-text-secondary, #596979);
+  --op-bg: transparent;
+  --op-ring: var(--hi-divider, rgba(0, 0, 0, 0.18));
 }
 [data-operation='DISABLE'] {
   --op-text: var(--hi-op-disable-text);

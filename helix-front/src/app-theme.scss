@@ -139,10 +139,7 @@
   --hi-err-mark-bg: #f28b82;
   --hi-err-mark-text: #2b0f0e;
 
-  // Instance operations: tinted chips, except UNKNOWN which stays solid black
-  --hi-op-enable-text: #7fdc9c;
-  --hi-op-enable-bg: rgba(111, 207, 143, 0.16);
-  --hi-op-enable-ring: rgba(111, 207, 143, 0.45);
+  // Instance operations: tinted chips, except ENABLE (neutral) and UNKNOWN (solid black)
   --hi-op-disable-text: #f2cf63;
   --hi-op-disable-bg: rgba(242, 201, 76, 0.16);
   --hi-op-disable-ring: rgba(242, 201, 76, 0.45);
