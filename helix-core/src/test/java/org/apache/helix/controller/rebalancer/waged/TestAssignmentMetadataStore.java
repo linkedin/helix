@@ -247,8 +247,8 @@ public class TestAssignmentMetadataStore extends ZkTestBase {
       });
       int reads = reader.get(2, TimeUnit.MINUTES);
       writer.get(2, TimeUnit.MINUTES);
-      Assert.assertEquals(baselineSizes, bothSizes, "Baseline sizes read");
-      Assert.assertEquals(bestPossibleSizes, bothSizes, "Best possible sizes read");
+      Assert.assertEquals(baselineSizes, bothSizes);
+      Assert.assertEquals(bestPossibleSizes, bothSizes);
       Assert.assertTrue(reads >= minRounds && overlappingPublishes.get() >= minRounds,
           String.format("Only %d reads overlapped %d publishes before the deadline", reads,
               overlappingPublishes.get()));
@@ -274,19 +274,24 @@ public class TestAssignmentMetadataStore extends ZkTestBase {
     AssignmentMetadataStore store = new AssignmentMetadataStore(accessor, CLUSTER_NAME);
     Map<String, ResourceAssignment> heldBaseline = store.getBaseline();
     Map<String, ResourceAssignment> heldBestPossible = store.getBestPossibleAssignment();
-    Assert.assertEquals(heldBaseline, persisted);
-    Assert.assertEquals(heldBestPossible, persisted);
+    assertSameAssignments(heldBaseline, persisted);
+    assertSameAssignments(heldBestPossible, persisted);
 
     store.reset();
 
-    Assert.assertEquals(heldBaseline, persisted);
-    Assert.assertEquals(heldBestPossible, persisted);
-    Map<String, ResourceAssignment> reloadedBaseline = store.getBaseline();
-    Map<String, ResourceAssignment> reloadedBestPossible = store.getBestPossibleAssignment();
-    Assert.assertNotNull(reloadedBaseline);
-    Assert.assertNotNull(reloadedBestPossible);
-    Assert.assertEquals(reloadedBaseline, repersisted);
-    Assert.assertEquals(reloadedBestPossible, repersisted);
+    assertSameAssignments(heldBaseline, persisted);
+    assertSameAssignments(heldBestPossible, persisted);
+    assertSameAssignments(store.getBaseline(), repersisted);
+    assertSameAssignments(store.getBestPossibleAssignment(), repersisted);
+  }
+
+  // TestNG's assertEquals(Map, Map) only looks up the actual map's entries in the expected map, so
+  // it would accept an empty map.
+  private static void assertSameAssignments(Map<String, ResourceAssignment> actual,
+      Map<String, ResourceAssignment> expected) {
+    Assert.assertNotNull(actual);
+    Assert.assertEquals(actual.keySet(), expected.keySet());
+    Assert.assertTrue(actual.equals(expected), "Assignments differ for " + actual.keySet());
   }
 
   // The same encoding as AssignmentMetadataStore.combineAssignments()
