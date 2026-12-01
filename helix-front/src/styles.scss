@@ -189,8 +189,13 @@ body {
 
   .mat-button-toggle-button {
     height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
 
+  &.mat-button-toggle-group-appearance-standard
+    .mat-button-toggle-label-content,
   .mat-button-toggle-label-content {
     line-height: 34px;
     padding: 0 14px;

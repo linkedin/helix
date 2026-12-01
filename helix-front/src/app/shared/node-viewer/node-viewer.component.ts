@@ -18,6 +18,7 @@ import 'ace-builds/src-noconflict/mode-json';
 import 'ace-builds/src-noconflict/theme-chrome';
 import 'ace-builds/src-noconflict/theme-tomorrow_night';
 import { config } from 'ace-builds';
+import type { AceEditorComponent } from 'ng2-ace-editor';
 
 import { ResourceService } from '../../resource/shared/resource.service';
 import { HelperService } from '../../shared/helper.service';
@@ -83,6 +84,7 @@ export class NodeViewerComponent implements OnInit {
   rowHeight = Settings.tableRowHeight;
   sorts = [{ prop: 'name', dir: 'asc' }];
   keyword = '';
+  jsonExpanded = false;
   columns = {
     simpleConfigs: [
       {
@@ -186,6 +188,16 @@ export class NodeViewerComponent implements OnInit {
     protected helper: HelperService,
     public theme: ThemeService
   ) {}
+
+  toggleJsonSize(editor: AceEditorComponent) {
+    this.jsonExpanded = !this.jsonExpanded;
+    const ace = editor.getEditor();
+    requestAnimationFrame(() => {
+      if (ace.container.isConnected) {
+        ace.resize();
+      }
+    });
+  }
 
   ngOnInit() {
     // MODE 2: use in router
