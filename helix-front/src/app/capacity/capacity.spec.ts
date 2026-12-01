@@ -18,6 +18,7 @@ import {
 } from './shared/capacity.service';
 import { CapacityOverviewComponent } from './capacity-overview/capacity-overview.component';
 import { HelperService } from '../shared/helper.service';
+import { SearchMatchComponent } from '../shared/search-match.component';
 import { snapshotFixture } from './testing/snapshot.fixture';
 
 describe('CapacityService', () => {
@@ -77,7 +78,7 @@ describe('CapacityOverviewComponent', () => {
 
   function create() {
     TestBed.configureTestingModule({
-      declarations: [CapacityOverviewComponent],
+      declarations: [CapacityOverviewComponent, SearchMatchComponent],
       providers: [
         {
           provide: ActivatedRoute,
@@ -140,6 +141,9 @@ describe('CapacityOverviewComponent', () => {
     component.setTableQuery('mz z3');
     fixture.detectChanges();
     expect(component.rows.map((r) => r.instance.name)).toEqual(['n3', 'n4']);
+    expect(html.querySelector('tr[data-instance="n3"] mark')?.textContent).toBe(
+      'mz z3',
+    );
     expect(html.querySelector('p.empty')).toBeNull();
 
     component.setTableQuery('nothing');

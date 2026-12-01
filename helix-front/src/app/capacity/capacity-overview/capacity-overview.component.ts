@@ -114,18 +114,30 @@ export class CapacityOverviewComponent implements OnInit, OnDestroy {
     return this.topStateOnly ? instance.topStateUsed : instance.used;
   }
 
+  private zoneSearchLabel(zone: string): string {
+    const type = this.snapshot?.faultZoneType;
+    return type ? `${type} ${zone}` : zone;
+  }
+
+  matchingZoneLabel(zone: string | null | undefined): string {
+    const value = zone || '';
+    const term = this.tableQuery.trim().toLowerCase();
+    const label = this.zoneSearchLabel(value);
+    return term &&
+      !value.toLowerCase().includes(term) &&
+      label.toLowerCase().includes(term)
+      ? label.trim()
+      : value;
+  }
+
   private buildRows() {
     const q = this.tableQuery.trim().toLowerCase();
     const rows = (this.snapshot?.instances || [])
       .filter((i) => {
         if (!q) return true;
-        const zone = i.zone || '';
-        const zoneLabel = this.snapshot?.faultZoneType
-          ? `${this.snapshot.faultZoneType} ${zone}`
-          : zone;
+        const zoneLabel = this.zoneSearchLabel(i.zone || '');
         return (
           i.name.toLowerCase().includes(q) ||
-          zone.toLowerCase().includes(q) ||
           zoneLabel.toLowerCase().includes(q)
         );
       })

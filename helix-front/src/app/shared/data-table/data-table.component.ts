@@ -24,6 +24,7 @@ export class DataTableComponent implements OnInit {
   @Input() sorts = [];
   @Input() deletable = false;
   @Input() insertable = false;
+  @Input() query = '';
   // the config key a nested list or map table belongs to, so the confirmation names it
   @Input() keyName?: string;
 

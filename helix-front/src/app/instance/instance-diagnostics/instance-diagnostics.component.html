@@ -125,11 +125,30 @@
           </thead>
           <tbody>
             <tr *ngFor="let entry of visibleErrors" data-testid="error-path">
-              <td>{{ entry.resource }}</td>
-              <td>{{ entry.partition }}</td>
+              <td>
+                <hi-search-match
+                  [text]="recordedErrorSearchText(entry)"
+                  [query]="search"
+                  [end]="entry.resource.length"
+                ></hi-search-match>
+              </td>
+              <td>
+                <hi-search-match
+                  [text]="recordedErrorSearchText(entry)"
+                  [query]="search"
+                  [start]="entry.resource.length + 1"
+                  [end]="entry.resource.length + 1 + entry.partition.length"
+                ></hi-search-match>
+              </td>
               <td>
                 <span class="badge">{{ sessionLabel(entry.session) }}</span>
-                <div class="sub">{{ entry.session }}</div>
+                <div class="sub">
+                  <hi-search-match
+                    [text]="recordedErrorSearchText(entry)"
+                    [query]="search"
+                    [start]="entry.resource.length + entry.partition.length + 2"
+                  ></hi-search-match>
+                </div>
               </td>
               <td>
                 <button class="link-button" (click)="selectError(entry)">

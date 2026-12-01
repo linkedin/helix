@@ -80,8 +80,12 @@
                 class="instance-link"
                 [routerLink]="['../instances', instance.name]"
                 [attr.title]="'Open ' + instance.name"
-                ><mat-icon>dns</mat-icon>{{ instance.name }}</a
-              >
+                ><mat-icon>dns</mat-icon
+                ><hi-search-match
+                  [text]="instance.name"
+                  [query]="query"
+                ></hi-search-match
+              ></a>
               <span
                 *ngIf="!instance.registered"
                 class="tag"
@@ -101,8 +105,26 @@
                   row.open ? 'expand_more' : 'chevron_right'
                 }}</mat-icon>
               </button>
-              <span class="key" *ngIf="row.node.key">{{ row.node.key }}</span>
-              {{ row.node.label }}
+              <hi-search-match
+                *ngIf="
+                  combinedDomainMatch(row.node) as domain;
+                  else domainParts
+                "
+                [text]="domain"
+                [query]="query"
+              ></hi-search-match>
+              <ng-template #domainParts>
+                <hi-search-match
+                  class="key"
+                  *ngIf="row.node.key"
+                  [text]="row.node.key"
+                  [query]="query"
+                ></hi-search-match>
+                <hi-search-match
+                  [text]="row.node.label"
+                  [query]="query"
+                ></hi-search-match>
+              </ng-template>
             </ng-template>
           </td>
           <td>{{ row.node.instance ? '' : row.node.stats.instances }}</td>

@@ -51,13 +51,14 @@
     [prop]="getPropName(column)"
   >
     <ng-template ngx-datatable-cell-template let-value="value" let-row="row">
-      <span *ngIf="!column.editable" class="cell-value" [title]="value">{{
-        value
-      }}</span>
+      <span *ngIf="!column.editable" class="cell-value" [title]="value"
+        ><hi-search-match [text]="value" [query]="query"></hi-search-match
+      ></span>
       <hi-input-inline
         #editor
         *ngIf="column.editable"
         [value]="value"
+        [query]="query"
         label="new value"
         (update)="onEdited(row, column, $event, editor)"
       >

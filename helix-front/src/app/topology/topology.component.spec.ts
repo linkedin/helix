@@ -11,6 +11,7 @@ import { CapacityService } from '../capacity/shared/capacity.service';
 import { snapshotFixture } from '../capacity/testing/snapshot.fixture';
 import { InstanceService } from '../instance/shared/instance.service';
 import { HelperService } from '../shared/helper.service';
+import { SearchMatchComponent } from '../shared/search-match.component';
 import { TopologyComponent } from './topology.component';
 
 describe('TopologyComponent', () => {
@@ -25,7 +26,7 @@ describe('TopologyComponent', () => {
       ]),
     );
     TestBed.configureTestingModule({
-      declarations: [TopologyComponent],
+      declarations: [TopologyComponent, SearchMatchComponent],
       providers: [
         {
           provide: ActivatedRoute,
@@ -68,6 +69,12 @@ describe('TopologyComponent', () => {
 
     component.setQuery('n2');
     expect(shown()).toEqual(['/zone=z1', '/zone=z1/host=h2', 'instance:n2']);
+    expect(fixture.nativeElement.querySelector('mark')?.textContent).toBe('n2');
+    component.setQuery('ZONE=Z1');
+    shown();
+    expect(fixture.nativeElement.querySelector('mark')?.textContent).toBe(
+      'zone=z1',
+    );
     component.setQuery('');
     component.expandAll(false);
     expect(shown()).toEqual(['/zone=z1', '/zone=z3', 'none']);

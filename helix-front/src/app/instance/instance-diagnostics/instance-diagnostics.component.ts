@@ -216,6 +216,10 @@ export class InstanceDiagnosticsComponent implements OnInit, OnDestroy {
     this.ensureMessages();
   }
 
+  recordedErrorSearchText(entry: RecordedError): string {
+    return [entry.resource, entry.partition, entry.session].join(' ');
+  }
+
   applyFilters(): void {
     const search = this.search.trim().toLowerCase();
     this.filteredErrors = (this.errorIndex || [])
@@ -225,10 +229,7 @@ export class InstanceDiagnosticsComponent implements OnInit, OnDestroy {
           (!this.partitionScope || entry.partition === this.partitionScope) &&
           (!this.sessionScope || entry.session === this.sessionScope) &&
           (!search ||
-            [entry.resource, entry.partition, entry.session]
-              .join(' ')
-              .toLowerCase()
-              .includes(search)),
+            this.recordedErrorSearchText(entry).toLowerCase().includes(search)),
       )
       .sort(
         (a, b) =>

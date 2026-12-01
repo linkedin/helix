@@ -14,6 +14,7 @@ import { of } from 'rxjs';
 import { InstanceListComponent } from './instance-list.component';
 import { InstanceService } from '../shared/instance.service';
 import { HelperService } from '../../shared/helper.service';
+import { SearchMatchComponent } from '../../shared/search-match.component';
 import { Instance, InstanceOperationState } from '../shared/instance.model';
 
 const operations: InstanceOperationState[] = [
@@ -43,7 +44,7 @@ describe('InstanceListComponent Live column', () => {
       ),
     );
     TestBed.configureTestingModule({
-      declarations: [InstanceListComponent],
+      declarations: [InstanceListComponent, SearchMatchComponent],
       imports: [NgxDatatableModule, MatIconModule, MatMenuModule],
       providers: [
         {
@@ -110,7 +111,7 @@ describe('InstanceListComponent Operations column', () => {
       },
     );
     TestBed.configureTestingModule({
-      declarations: [InstanceListComponent],
+      declarations: [InstanceListComponent, SearchMatchComponent],
       imports: [
         NgxDatatableModule,
         MatIconModule,

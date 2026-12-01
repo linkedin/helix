@@ -12,6 +12,7 @@ import { snapshotFixture } from '../../capacity/testing/snapshot.fixture';
 import { Instance } from '../../instance/shared/instance.model';
 import { InstanceService } from '../../instance/shared/instance.service';
 import { ResourceService } from '../../resource/shared/resource.service';
+import { SearchMatchComponent } from '../../shared/search-match.component';
 import { ClusterDiagnosticsComponent } from './cluster-diagnostics.component';
 
 describe('ClusterDiagnosticsComponent', () => {
@@ -21,7 +22,7 @@ describe('ClusterDiagnosticsComponent', () => {
 
   function create() {
     TestBed.configureTestingModule({
-      declarations: [ClusterDiagnosticsComponent],
+      declarations: [ClusterDiagnosticsComponent, SearchMatchComponent],
       providers: [
         {
           provide: ActivatedRoute,
@@ -82,6 +83,14 @@ describe('ClusterDiagnosticsComponent', () => {
       'diagnostics',
     ]);
     expect(component.count('critical', null)).toBe(2);
+
+    component.query = 'ZOOKEEPER';
+    fixture.detectChanges();
+    expect(rows(fixture)).toEqual([expect.stringContaining('critical | n4')]);
+    expect(fixture.nativeElement.querySelector('mark')?.textContent).toBe(
+      'ZooKeeper',
+    );
+    component.query = '';
 
     component.severity = 'critical';
     component.category = 'instance';

@@ -27,6 +27,7 @@ export class InputInlineComponent
   @Output('update') change: EventEmitter<string> = new EventEmitter<string>();
 
   @Input() label = '';
+  @Input() query = '';
   @Input() min = -9999;
   @Input() max = 99999999;
   @Input() minlength = 0;

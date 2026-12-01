@@ -71,7 +71,11 @@
       (focus)="edit(value)"
       tabindex="0"
     >
-      <span *ngIf="value.length">{{ value }}</span>
+      <hi-search-match
+        *ngIf="value.length"
+        [text]="value"
+        [query]="query"
+      ></hi-search-match>
       <span *ngIf="!value.length" class="empty-value">( Empty )</span>
     </div>
   </section>

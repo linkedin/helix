@@ -149,6 +149,13 @@ export class TopologyComponent implements OnInit, OnDestroy {
     return row.node.id;
   }
 
+  combinedDomainMatch(node: TopologyNode): string {
+    const term = this.query.trim().toLowerCase();
+    if (!node.key || !term.includes('=')) return '';
+    const domain = `${node.key}=${node.label}`;
+    return domain.toLowerCase().includes(term) ? domain : '';
+  }
+
   private render() {
     this.rows = visibleRows(this.tree, this.expanded, this.query);
   }

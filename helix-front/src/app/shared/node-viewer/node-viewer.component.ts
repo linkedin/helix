@@ -82,6 +82,7 @@ export class NodeViewerComponent implements OnInit {
   headerHeight = Settings.tableHeaderHeight;
   rowHeight = Settings.tableRowHeight;
   sorts = [{ prop: 'name', dir: 'asc' }];
+  filterText = '';
   keyword = '';
   columns = {
     simpleConfigs: [
@@ -211,8 +212,9 @@ export class NodeViewerComponent implements OnInit {
     }
   }
 
-  updateFilter(event) {
-    this.keyword = event.target.value.toLowerCase().trim();
+  updateFilter(text: string) {
+    this.filterText = text;
+    this.keyword = text.toLowerCase().trim();
 
     // Whenever the filter changes, always go back to the first page
     if (this.simpleTable) {
