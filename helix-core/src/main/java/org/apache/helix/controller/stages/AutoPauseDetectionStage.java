@@ -100,9 +100,6 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       _loggedRules.clear();
       return;
     }
-    if (now < config.getSuppressUntilMs()) {
-      return;
-    }
     // A disconnected controller or an empty live set looks like a mass loss; never act on it
     if (manager == null || !manager.isConnected() || cache.getLiveInstances().isEmpty()) {
       LogUtil.logWarn(LOG, _eventId, "Skipping auto-pause evaluation: cluster data unhealthy");

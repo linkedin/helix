@@ -126,12 +126,11 @@ public class TestAutoPauseDetector {
         _detector.evaluate(cfg, later, persisted, NOW + 290_000).getEnforcedFiring());
 
     // If nothing evaluated for longer than the max gap the window restarts
-    ClusterConfig shortGap = config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS");
-    shortGap.setAutoPauseMaxGapMs(60_000L);
+    AutoPauseSnapshot muchLater = snapshot(NOW + 800_000, 0, 0, 0, 0, 50);
     AutoPauseDetector.Decision gap =
-        _detector.evaluate(AutoPauseConfig.from(shortGap), later, persisted, NOW + 1000);
+        _detector.evaluate(cfg, muchLater, persisted, NOW + 1000);
     Assert.assertNull(gap.getEnforcedFiring());
-    Assert.assertEquals(gap.getBreachSince().get("ERROR_PARTITIONS").longValue(), NOW + 300_000);
+    Assert.assertEquals(gap.getBreachSince().get("ERROR_PARTITIONS").longValue(), NOW + 800_000);
   }
 
   @Test

@@ -29,16 +29,12 @@ import org.apache.helix.model.ClusterConfig;
  */
 public class AutoPauseConfig {
   private final AutoPauseMode _mode;
-  private final long _suppressUntilMs;
-  private final long _maxGapMs;
   private final Map<String, AutoPauseTriggerConfig> _triggers;
   private final Map<String, AutoPauseRuleConfig> _rules;
 
-  public AutoPauseConfig(AutoPauseMode mode, long suppressUntilMs, long maxGapMs,
-      Map<String, AutoPauseTriggerConfig> triggers, Map<String, AutoPauseRuleConfig> rules) {
+  public AutoPauseConfig(AutoPauseMode mode, Map<String, AutoPauseTriggerConfig> triggers,
+      Map<String, AutoPauseRuleConfig> rules) {
     _mode = mode;
-    _suppressUntilMs = suppressUntilMs;
-    _maxGapMs = maxGapMs;
     _triggers = triggers;
     _rules = rules;
   }
@@ -55,22 +51,11 @@ public class AutoPauseConfig {
       rules.put(e.getKey(), AutoPauseRuleConfig.parse(e.getKey(), e.getValue()));
     }
     return new AutoPauseConfig(
-        AutoPauseMode.parse(clusterConfig.getAutoPauseMode(), AutoPauseMode.OFF),
-        clusterConfig.getAutoPauseSuppressUntilMs(), clusterConfig.getAutoPauseMaxGapMs(),
-        triggers, rules);
+        AutoPauseMode.parse(clusterConfig.getAutoPauseMode(), AutoPauseMode.OFF), triggers, rules);
   }
 
   public AutoPauseMode getMode() {
     return _mode;
-  }
-
-  public long getSuppressUntilMs() {
-    return _suppressUntilMs;
-  }
-
-  /** @return configured max evaluation gap, or a non-positive value when not set */
-  public long getMaxGapMs() {
-    return _maxGapMs;
   }
 
   public Map<String, AutoPauseTriggerConfig> getTriggers() {

@@ -124,17 +124,14 @@ public class AutoPauseDetector {
       }
     }
 
-    long maxGapMs = config.getMaxGapMs();
-    if (maxGapMs <= 0) {
-      long longest = 0;
-      for (String name : referenced) {
-        AutoPauseTriggerConfig tc = config.getTriggers().get(name);
-        if (tc != null) {
-          longest = Math.max(longest, tc.getDurationMs());
-        }
+    long longest = 0;
+    for (String name : referenced) {
+      AutoPauseTriggerConfig tc = config.getTriggers().get(name);
+      if (tc != null) {
+        longest = Math.max(longest, tc.getDurationMs());
       }
-      maxGapMs = Math.max(MIN_MAX_GAP_MS, 2 * longest);
     }
+    long maxGapMs = Math.max(MIN_MAX_GAP_MS, 2 * longest);
     // Without a recent evaluation we cannot know the condition held, so windows restart
     boolean gapExceeded = prevEvaluatedMs > 0 && now - prevEvaluatedMs > maxGapMs;
 

@@ -83,8 +83,8 @@ flowchart LR
 `AutoPauseDetectionStage` (package `org.apache.helix.controller.stages`) runs right after
 `CurrentStateComputationStage`:
 
-1. Skip if mode is OFF, a pause already exists (detector state is cleared), now is before
-   `AUTO_PAUSE_SUPPRESS_UNTIL_MS`, or controller data is unhealthy (manager disconnected or no live
+1. Skip if mode is OFF, a pause already exists (detector state is cleared), or controller data is
+   unhealthy (manager disconnected or no live
    instances), so a controller-side ZK problem never looks like a mass loss.
 2. Build an `AutoPauseSnapshot` from the cache. Partition statistics are computed only if a
    referenced trigger needs them.
@@ -118,12 +118,12 @@ Unparseable settings turn the trigger/rule OFF.
 
 Derived triggers recompute from ZK-persisted data. Persisted-window triggers store the breach start
 in `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`, written only on change plus a heartbeat while a
-window is open. If the last evaluation is older than the max gap
-(`AUTO_PAUSE_MAX_GAP_MS`, default `max(60s, 2 x longest duration)`), the breach start is discarded.
+window is open. If the last evaluation is older than a fixed max gap
+(`max(60s, 2 x longest duration)`), the breach start is discarded.
 
 ## API Changes
 
-`ClusterConfig` fields: `AUTO_PAUSE_MODE`, `AUTO_PAUSE_SUPPRESS_UNTIL_MS`, `AUTO_PAUSE_MAX_GAP_MS`,
+`ClusterConfig` fields: `AUTO_PAUSE_MODE`,
 map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs`; percent and
 count must both hold if both set) and `AUTO_PAUSE_RULE.<name>` (`mode, operator, triggers`).
 Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 3m)`.
@@ -153,8 +153,8 @@ ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
 
 ## Rollout Plan
 
-OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule. To release: set
-`AUTO_PAUSE_SUPPRESS_UNTIL_MS`, verify dependencies, then `enableCluster(true)`.
+OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule. To release: verify
+dependencies, then `enableCluster(true)`.
 
 ## Risks and Mitigations
 
@@ -163,10 +163,10 @@ OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule. To re
 | False-positive pause blocks real failover | Rules combining symptom and harm, LOG_ONLY first |
 | Controller ZK problem looks like mass loss | Data-health guard |
 | Pause write fails | Fail closed, retry |
-| Planned deploys | Instance-operation maintenance markers excluded; suppress-until |
+| Planned deploys | Instance-operation maintenance markers are excluded from the down count |
 
 ## Open Questions
 
 - Is a stale ExternalView acceptable while paused? In-flight state transitions continue.
 - Who releases the pause and what checks run first?
-- How does deploy tooling set markers or suppress-until?
+- How does deploy tooling set maintenance markers?

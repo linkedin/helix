@@ -109,12 +109,6 @@ public class ClusterConfig extends HelixProperty {
     // OFF (default) | LOG_ONLY | ENFORCE. Trigger and rule definitions are map fields named
     // AUTO_PAUSE_TRIGGER.<name> and AUTO_PAUSE_RULE.<name>.
     AUTO_PAUSE_MODE,
-    // Auto-pause detection is skipped while the controller clock is before this epoch time (ms).
-    // Set it before planned rolling deploys; it expires on its own.
-    AUTO_PAUSE_SUPPRESS_UNTIL_MS,
-    // A persisted breach window is discarded when the detector was not evaluated for longer than
-    // this (ms), e.g. no controller was leading in between.
-    AUTO_PAUSE_MAX_GAP_MS,
 
     VIEW_CLUSTER, // Set to "true" to indicate this is a view cluster
     VIEW_CLUSTER_SOURCES, // Map field, key is the name of source cluster, value is
@@ -799,30 +793,6 @@ public class ClusterConfig extends HelixProperty {
     } else {
       _record.setSimpleField(ClusterConfigProperty.AUTO_PAUSE_MODE.name(), mode);
     }
-  }
-
-  /**
-   * @return epoch ms until which auto-pause detection is suppressed, or 0 if not set
-   */
-  public long getAutoPauseSuppressUntilMs() {
-    return _record.getLongField(ClusterConfigProperty.AUTO_PAUSE_SUPPRESS_UNTIL_MS.name(), 0L);
-  }
-
-  public void setAutoPauseSuppressUntilMs(long suppressUntilMs) {
-    _record.setLongField(ClusterConfigProperty.AUTO_PAUSE_SUPPRESS_UNTIL_MS.name(),
-        suppressUntilMs);
-  }
-
-  /**
-   * @return max gap (ms) between detector evaluations for a persisted breach window to stay valid,
-   * or -1 if not set
-   */
-  public long getAutoPauseMaxGapMs() {
-    return _record.getLongField(ClusterConfigProperty.AUTO_PAUSE_MAX_GAP_MS.name(), -1L);
-  }
-
-  public void setAutoPauseMaxGapMs(long maxGapMs) {
-    _record.setLongField(ClusterConfigProperty.AUTO_PAUSE_MAX_GAP_MS.name(), maxGapMs);
   }
 
   /**
