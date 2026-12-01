@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.apache.helix.AccessOption;
@@ -44,6 +45,7 @@ import org.apache.helix.common.ZkTestBase;
 import org.apache.helix.manager.zk.ZkBucketDataAccessor;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
+import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordJacksonSerializer;
 import org.apache.helix.zookeeper.zkclient.exception.ZkNoNodeException;
 import org.mockito.Mockito;
 import org.testng.Assert;
@@ -179,10 +181,12 @@ public class TestAssignmentMetadataStore extends ZkTestBase {
   /**
    * The rebalancer threads read the cached assignments without the store's lock while other
    * threads persist new ones. Every read must see one whole assignment, never a partly replaced
-   * one or a ConcurrentModificationException.
+   * one or a ConcurrentModificationException. The threads run until the reader has seen both
+   * assignments in both caches, over enough reads and publishes to be sure they overlapped.
    */
   @Test
   public void testConcurrentReadsSeeWholeAssignments() throws Exception {
+    int minRounds = 1000;
     BucketDataAccessor accessor = Mockito.mock(BucketDataAccessor.class);
     Mockito.when(
         accessor.compressedBucketRead(Mockito.anyString(), Mockito.eq(HelixProperty.class)))
@@ -190,49 +194,107 @@ public class TestAssignmentMetadataStore extends ZkTestBase {
     AssignmentMetadataStore store = new AssignmentMetadataStore(accessor, CLUSTER_NAME);
     Map<String, ResourceAssignment> small = getAssignments(1);
     Map<String, ResourceAssignment> large = getAssignments(200);
+    Set<Integer> bothSizes = new HashSet<>(Arrays.asList(small.size(), large.size()));
     store.persistBaseline(small);
     store.persistBestPossibleAssignment(small);
 
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
     AtomicBoolean done = new AtomicBoolean(false);
-    CountDownLatch readerStarted = new CountDownLatch(1);
+    AtomicInteger publishes = new AtomicInteger();
+    CountDownLatch writerStarted = new CountDownLatch(1);
+    Set<Integer> baselineSizes = new HashSet<>();
+    Set<Integer> bestPossibleSizes = new HashSet<>();
+    AtomicInteger overlappingPublishes = new AtomicInteger();
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
-      Future<Set<Integer>> reader = executor.submit(() -> {
-        Set<Integer> sizes = new HashSet<>();
-        readerStarted.countDown();
-        try {
-          while (!done.get()) {
-            // The same reads as AssignmentManager
-            sizes.add(new HashMap<>(store.getBaseline()).size());
-            sizes.add(store.getBestPossibleAssignment().entrySet().stream().collect(
-                Collectors.toMap(Map.Entry::getKey,
-                    entry -> new ResourceAssignment(entry.getValue().getRecord()))).size());
-          }
-        } finally {
-          done.set(true);
-        }
-        return sizes;
-      });
       Future<?> writer = executor.submit(() -> {
-        readerStarted.await();
+        writerStarted.countDown();
         try {
-          for (int i = 0; i < 1000 && !done.get(); i++) {
+          for (int i = 0; !done.get() && System.nanoTime() < deadline; i++) {
             Map<String, ResourceAssignment> next = i % 2 == 0 ? large : small;
             store.persistBaseline(next);
             store.asyncUpdateBestPossibleAssignmentCache(next, store.getBestPossibleVersion() + 1);
+            publishes.incrementAndGet();
           }
         } finally {
           done.set(true);
         }
         return null;
       });
+      Future<Integer> reader = executor.submit(() -> {
+        writerStarted.await();
+        int firstPublish = publishes.get();
+        int reads = 0;
+        try {
+          while (!done.get() && System.nanoTime() < deadline) {
+            // The same reads as AssignmentManager
+            baselineSizes.add(new HashMap<>(store.getBaseline()).size());
+            bestPossibleSizes.add(store.getBestPossibleAssignment().entrySet().stream().collect(
+                Collectors.toMap(Map.Entry::getKey,
+                    entry -> new ResourceAssignment(entry.getValue().getRecord()))).size());
+            reads++;
+            overlappingPublishes.set(publishes.get() - firstPublish);
+            if (reads >= minRounds && overlappingPublishes.get() >= minRounds
+                && baselineSizes.containsAll(bothSizes)
+                && bestPossibleSizes.containsAll(bothSizes)) {
+              break;
+            }
+          }
+        } finally {
+          done.set(true);
+        }
+        return reads;
+      });
+      int reads = reader.get(2, TimeUnit.MINUTES);
       writer.get(2, TimeUnit.MINUTES);
-      Set<Integer> sizes = reader.get(2, TimeUnit.MINUTES);
-      Assert.assertTrue(new HashSet<>(Arrays.asList(small.size(), large.size())).containsAll(sizes),
-          "Read assignments of sizes " + sizes);
+      Assert.assertEquals(baselineSizes, bothSizes, "Baseline sizes read");
+      Assert.assertEquals(bestPossibleSizes, bothSizes, "Best possible sizes read");
+      Assert.assertTrue(reads >= minRounds && overlappingPublishes.get() >= minRounds,
+          String.format("Only %d reads overlapped %d publishes before the deadline", reads,
+              overlappingPublishes.get()));
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  /**
+   * reset() only drops the cached assignments: a map a caller still holds keeps its content, and
+   * the next read loads the assignment from the metadata store again.
+   */
+  @Test
+  public void testResetKeepsHeldAssignmentsAndReloads() {
+    Map<String, ResourceAssignment> persisted = getAssignments(2);
+    Map<String, ResourceAssignment> repersisted = getAssignments(3);
+    BucketDataAccessor accessor = Mockito.mock(BucketDataAccessor.class);
+    for (String path : Arrays.asList(AssignmentMetadataStore.getBaselinePath(CLUSTER_NAME),
+        AssignmentMetadataStore.getBestPossiblePath(CLUSTER_NAME))) {
+      Mockito.when(accessor.compressedBucketRead(path, HelixProperty.class))
+          .thenReturn(toProperty(persisted), toProperty(repersisted));
+    }
+    AssignmentMetadataStore store = new AssignmentMetadataStore(accessor, CLUSTER_NAME);
+    Map<String, ResourceAssignment> heldBaseline = store.getBaseline();
+    Map<String, ResourceAssignment> heldBestPossible = store.getBestPossibleAssignment();
+    Assert.assertEquals(heldBaseline, persisted);
+    Assert.assertEquals(heldBestPossible, persisted);
+
+    store.reset();
+
+    Assert.assertEquals(heldBaseline, persisted);
+    Assert.assertEquals(heldBestPossible, persisted);
+    Map<String, ResourceAssignment> reloadedBaseline = store.getBaseline();
+    Map<String, ResourceAssignment> reloadedBestPossible = store.getBestPossibleAssignment();
+    Assert.assertNotNull(reloadedBaseline);
+    Assert.assertNotNull(reloadedBestPossible);
+    Assert.assertEquals(reloadedBaseline, repersisted);
+    Assert.assertEquals(reloadedBestPossible, repersisted);
+  }
+
+  // The same encoding as AssignmentMetadataStore.combineAssignments()
+  private static HelixProperty toProperty(Map<String, ResourceAssignment> assignments) {
+    HelixProperty property = new HelixProperty("assignments");
+    assignments.forEach((resource, assignment) -> property.getRecord().setSimpleField(resource,
+        new String(new ZNRecordJacksonSerializer().serialize(assignment.getRecord()))));
+    return property;
   }
 
   private static Map<String, ResourceAssignment> getAssignments(int resourceCount) {

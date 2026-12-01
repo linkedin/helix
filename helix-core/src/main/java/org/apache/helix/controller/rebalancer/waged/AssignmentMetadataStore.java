@@ -49,8 +49,10 @@ public class AssignmentMetadataStore {
   private final BucketDataAccessor _dataAccessor;
   private final String _baselinePath;
   private final String _bestPossiblePath;
-  // Copy-on-write: a published map is never modified. Writers replace the reference under the
-  // store's lock, so the getters can hand out the current map without locking.
+  // The map structure is copy-on-write: a published map is never structurally modified. Writers
+  // replace the reference under the store's lock, so the getters can hand out the current map
+  // without locking. The ResourceAssignment values are shared with callers, not copied, so
+  // callers must treat them as read-only.
   protected volatile Map<String, ResourceAssignment> _globalBaseline;
   protected volatile Map<String, ResourceAssignment> _bestPossibleAssignment;
   protected volatile int _bestPossibleVersion = 0;
@@ -90,7 +92,9 @@ public class AssignmentMetadataStore {
 
   /**
    * @return the cached baseline assignment, read from the metadata store if not cached yet. The
-   *         returned map is a snapshot that later persists do not change, and must not be modified.
+   *         returned map is unmodifiable and later persists or {@link #reset()} do not change its
+   *         structure. Its ResourceAssignment values are shared, not copied, so treat them as
+   *         read-only.
    */
   public Map<String, ResourceAssignment> getBaseline() {
     // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
@@ -120,8 +124,9 @@ public class AssignmentMetadataStore {
 
   /**
    * @return the cached best possible assignment, read from the metadata store if not cached yet.
-   *         The returned map is a snapshot that later persists do not change, and must not be
-   *         modified.
+   *         The returned map is unmodifiable and later persists or {@link #reset()} do not change
+   *         its structure. Its ResourceAssignment values are shared, not copied, so treat them as
+   *         read-only.
    */
   public Map<String, ResourceAssignment> getBestPossibleAssignment() {
     // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
@@ -232,7 +237,7 @@ public class AssignmentMetadataStore {
 
   /**
    * Drops the cached assignments so that the next read loads them from the metadata store. The
-   * maps handed out before stay unchanged.
+   * maps handed out before are not cleared.
    */
   protected synchronized void reset() {
     _bestPossibleAssignment = null;
