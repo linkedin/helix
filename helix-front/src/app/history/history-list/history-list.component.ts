@@ -1,8 +1,6 @@
 import { Component, OnInit, ViewEncapsulation } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 
-import * as _ from 'lodash';
-
 import { Settings } from '../../core/settings';
 import { HistoryService } from '../shared/history.service';
 import { History } from '../shared/history.model';
@@ -33,9 +31,6 @@ export class HistoryListComponent implements OnInit {
 
   private clusterName: string;
   private instanceName: string;
-
-  // to let ngx-datatable helper funcs have 'this' context
-  bindFunc = _.bind;
 
   constructor(
     private route: ActivatedRoute,
@@ -108,19 +103,20 @@ export class HistoryListComponent implements OnInit {
       : '';
   }
 
-  getControllerCellClass({ value }): any {
+  // Changing a column callback makes ngx-datatable recreate its cells.
+  readonly getControllerCellClass = ({ value }: { value: string }) => {
     return {
       current: value == this.rows[this.rows.length - 1].controller,
     };
-  }
+  };
 
-  getEventCellClass({ value }): any {
+  readonly getEventCellClass = ({ value }: { value: string }) => {
     return { offline: value === 'Offline' };
-  }
+  };
 
-  getSessionCellClass({ value }): any {
+  readonly getSessionCellClass = ({ value }: { value: string }) => {
     return {
       current: value && value == this.currentSession,
     };
-  }
+  };
 }
