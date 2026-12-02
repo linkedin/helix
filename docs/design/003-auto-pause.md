@@ -19,14 +19,23 @@
 
 ## Summary
 
-When a shared dependency (Kafka, DNS, ...) fails, participants lose sessions or hang in state
-transitions. The controller then reacts to the symptom (mass node loss) and can make things worse,
-for example promoting replicas that cannot serve. This design adds an opt-in, per-cluster detector
-in the controller that pauses the controller (no further state transitions are dispatched) when
-configured rules show such a failure. It is generic: customers choose signals, thresholds and
-mode in `ClusterConfig`; default is OFF.
+Helix reacts to participant failures by rebalancing: it detects lost sessions or failed transitions
+and dispatches further state transitions. This works for isolated failures, but when the cause is a
+dependency shared by many participants, the controller's automatic reaction can amplify the
+incident instead of containing it.
+
+This design adds an opt-in, per-cluster auto pause mechanism. It evaluates configurable rules over
+controller-visible signals (for example the fraction of instances offline, stuck transitions,
+partitions in ERROR, partitions without a top state). When a rule fires, the controller pauses
+before dispatching further state transitions, so operators can investigate first.
+
+The mechanism is generic: signals, thresholds and mode (OFF / LOG_ONLY / ENFORCE) are defined in
+`ClusterConfig`, and custom triggers can be plugged in. It is OFF by default and never overrides an
+existing operator pause or freeze.
 
 ## Problem Statement
+
+A shared external dependency becoming unavailable is one example:
 
 ```
 T0: Dependency outage begins
