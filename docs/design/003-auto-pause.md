@@ -1,14 +1,5 @@
 # Controller Auto Pause on Dependency Failures
 
-| Field       | Value                                      |
-|-------------|--------------------------------------------|
-| **Authors** | ngangwar                                   |
-| **Status**  | Implementing                               |
-| **Created** | 2026-01-01                                 |
-| **Updated** | 2026-01-01                                 |
-| **Modules** | helix-core                                 |
-| **JIRA**    | DEPEND-115736                              |
-
 ---
 
 ## Table of Contents
@@ -23,8 +14,6 @@
 - [Implementation Plan](#implementation-plan)
 - [Testing Strategy](#testing-strategy)
 - [Rollout Plan](#rollout-plan)
-- [Risks and Mitigations](#risks-and-mitigations)
-- [Open Questions](#open-questions)
 
 ---
 
@@ -155,18 +144,3 @@ ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
 
 OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule. To release: verify
 dependencies, then `enableCluster(true)`.
-
-## Risks and Mitigations
-
-| Risk | Mitigation |
-|---|---|
-| False-positive pause blocks real failover | Rules combining symptom and harm, LOG_ONLY first |
-| Controller ZK problem looks like mass loss | Data-health guard |
-| Pause write fails | Fail closed, retry |
-| Planned deploys | Instance-operation maintenance markers are excluded from the down count |
-
-## Open Questions
-
-- Is a stale ExternalView acceptable while paused? In-flight state transitions continue.
-- Who releases the pause and what checks run first?
-- How does deploy tooling set maintenance markers?
