@@ -60,6 +60,10 @@ public final class BuiltInAutoPauseTriggers {
     return String.format(Locale.ROOT, "%.2f%% (%d/%d)", percent(observed, total), observed, total);
   }
 
+  static long minRemaining(long remaining, long current) {
+    return current < 0 ? remaining : Math.min(current, remaining);
+  }
+
   /** Percent of instances that have been offline for at least durationMs. */
   public static class DownInstances implements AutoPauseTrigger {
     @Override
@@ -70,6 +74,19 @@ public final class BuiltInAutoPauseTriggers {
     @Override
     public boolean usesPersistedWindow() {
       return false;
+    }
+
+    @Override
+    public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
+      long min = -1L;
+      for (long since : s.getDownInstanceSinceMs().values()) {
+        long age = s.getNowMs() - since;
+        // An offline time equal to now means it is unknown, so it never matures
+        if (age > 0 && age < c.getDurationMs()) {
+          min = minRemaining(c.getDurationMs() - age, min);
+        }
+      }
+      return min;
     }
 
     @Override
@@ -125,6 +142,18 @@ public final class BuiltInAutoPauseTriggers {
     @Override
     public boolean usesPersistedWindow() {
       return false;
+    }
+
+    @Override
+    public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
+      long min = -1L;
+      for (long createTime : s.getOldestPendingTransitionMs().values()) {
+        long age = s.getNowMs() - createTime;
+        if (age < c.getDurationMs()) {
+          min = minRemaining(c.getDurationMs() - age, min);
+        }
+      }
+      return min;
     }
 
     @Override

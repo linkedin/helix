@@ -60,6 +60,16 @@ public interface AutoPauseTrigger {
   }
 
   /**
+   * For triggers that do not use a persisted window: the time until the condition could first
+   * hold if only time passes, so the detector can schedule a follow-up evaluation. Changes in
+   * the cluster itself (e.g. an instance going down) already trigger a pipeline run.
+   * @return the remaining time in ms, or a negative value if no follow-up is needed
+   */
+  default long remainingUntilMatureMs(AutoPauseSnapshot snapshot, AutoPauseTriggerConfig config) {
+    return -1L;
+  }
+
+  /**
    * @return whether the condition currently holds. For triggers that do not use a persisted
    * window the configured durationMs is already applied.
    */

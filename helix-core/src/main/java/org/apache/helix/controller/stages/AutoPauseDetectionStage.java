@@ -155,7 +155,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
     if (decision.getNextEvalDelayMs() >= 0) {
       RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
-          decision.getNextEvalDelayMs());
+          decision.getNextEvalDelayMs(), false);
     }
   }
 

@@ -149,6 +149,12 @@ public class AutoPauseDetector {
       observed.put(name, result.getObserved());
       if (!trigger.usesPersistedWindow()) {
         breached.put(name, result.isBreached());
+        if (!result.isBreached()) {
+          long remaining = trigger.remainingUntilMatureMs(snapshot, tc);
+          if (remaining >= 0) {
+            minRemainingMs = Math.min(minRemainingMs, remaining);
+          }
+        }
         continue;
       }
       if (!result.isBreached()) {
@@ -201,9 +207,8 @@ public class AutoPauseDetector {
     }
     decision._stateChanged = changed;
 
-    boolean pending = minRemainingMs != Long.MAX_VALUE || !snapshot.getDownInstanceSinceMs()
-        .isEmpty() || !snapshot.getOldestPendingTransitionMs().isEmpty();
-    if (pending && decision._firings.isEmpty()) {
+    // Only poll while a referenced trigger is waiting for its duration to elapse
+    if (minRemainingMs != Long.MAX_VALUE && decision._firings.isEmpty()) {
       decision._nextEvalDelayMs = Math.max(1000L, Math.min(minRemainingMs, POLL_INTERVAL_MS));
     }
     return decision;

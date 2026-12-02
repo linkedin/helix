@@ -92,6 +92,29 @@ public class TestAutoPauseDetector {
   }
 
   @Test
+  public void testNoPollingForInstancesThatCannotMature() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "DOWN_INSTANCES"));
+    // Unknown offline time (since == now), e.g. disabled instances, never matures
+    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 15, NOW, 0, 0, 0), new HashMap<>(), 0)
+        .getNextEvalDelayMs() < 0);
+    // Already past the duration but below the threshold: events drive any change
+    Assert.assertTrue(_detector
+        .evaluate(cfg, snapshot(NOW, 5, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0)
+        .getNextEvalDelayMs() < 0);
+  }
+
+  @Test
+  public void testNoPollingForUnreferencedTriggers() {
+    // Only ERROR_PARTITIONS is referenced, so down and stuck data must not cause polling
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS"));
+    Assert.assertTrue(_detector
+        .evaluate(cfg, snapshot(NOW, 15, NOW - 30_000, 6, NOW - 30_000, 0), new HashMap<>(), 0)
+        .getNextEvalDelayMs() < 0);
+  }
+
+  @Test
   public void testModeIsMostConservative() {
     AutoPauseConfig logOnlyRule =
         AutoPauseConfig.from(config("ENFORCE", "LOG_ONLY", "ANY", "DOWN_INSTANCES"));
