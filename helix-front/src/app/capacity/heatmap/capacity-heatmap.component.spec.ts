@@ -33,7 +33,11 @@ describe('CapacityHeatmapComponent', () => {
 
   function create(snapshot = snapshotFixture()) {
     TestBed.configureTestingModule({
-      declarations: [HostComponent, CapacityHeatmapComponent, SearchMatchComponent],
+      declarations: [
+        HostComponent,
+        CapacityHeatmapComponent,
+        SearchMatchComponent,
+      ],
       schemas: [NO_ERRORS_SCHEMA],
     });
     const fixture = TestBed.createComponent(HostComponent);
