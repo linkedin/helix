@@ -79,7 +79,7 @@ Concrete problems with that workflow:
   - Local cluster: a real controller and ZooKeeper, with simulated participants.
 - **Scenario file** with:
   - initial overrides;
-  - events at rounds or at virtual times;
+  - events at rounds, with virtual time moved by `advanceClock` events;
   - variants that run the same scenario under different settings.
 - **Exit criteria**: `maxRounds`, `until` (with `stableFor` and `minRounds`), `failIf`, wall-clock `timeout`, and `maxSimTime`. Each run gets a PASS, FAIL or ERROR verdict and a matching exit code.
 - **Report** in Markdown (default), self-contained HTML, or xlsx, with predefined stats per round and the final result. The raw data is kept so a report can be re-rendered without re-running.
