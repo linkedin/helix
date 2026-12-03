@@ -85,7 +85,7 @@
     <ngx-datatable-column
       name="Controller"
       *ngIf="isController"
-      [cellClass]="bindFunc(getControllerCellClass, this)"
+      [cellClass]="getControllerCellClass"
     >
     </ngx-datatable-column>
     <ngx-datatable-column
@@ -94,13 +94,13 @@
       *ngIf="!isController"
       [width]="110"
       [canAutoResize]="false"
-      [cellClass]="bindFunc(getEventCellClass, this)"
+      [cellClass]="getEventCellClass"
     >
     </ngx-datatable-column>
     <ngx-datatable-column
       name="Session"
       *ngIf="!isController"
-      [cellClass]="bindFunc(getSessionCellClass, this)"
+      [cellClass]="getSessionCellClass"
     >
     </ngx-datatable-column>
   </ngx-datatable>
