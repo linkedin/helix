@@ -36,6 +36,8 @@ import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.engine.dryrun.DryRunEngine;
 import org.apache.helix.sim.report.RunData;
 import org.apache.helix.sim.scenario.ClusterConfigOverrides;
+import org.apache.helix.sim.scenario.EventSpec;
+import org.apache.helix.sim.scenario.Events;
 import org.apache.helix.sim.scenario.Scenario;
 import org.apache.helix.sim.scenario.ScenarioLoader;
 import org.apache.helix.sim.source.SpecSource;
@@ -202,5 +204,64 @@ public class TestScenarioRun {
         "topStateScoringAlpha", null));
     Assert.assertNull(state.getClusterConfig().getTopStateScoringKeys());
     Assert.assertEquals(state.getClusterConfig().getTopStateScoringAlpha(), -1.0);
+  }
+
+  @Test
+  public void testSelectorMapsAndAddedPartitions() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_EVENTS", 8, false,
+        TestClusters.map("name", "semi", "partitions", 4, "replicas", 3, "rebalancer", "semi-auto"),
+        TestClusters.map("name", "custom", "partitions", 4, "replicas", 2, "stateModel", "OnlineOffline",
+            "rebalancer", "customized")));
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new org.apache.helix.sim.engine.EngineSettings());
+      Events.Context ctx = new Events.Context(engine, 1, null);
+      // A map with only a zone or a pattern picks those instances, not all of them.
+      List<String> zone = Events.select(TestClusters.map("zone", "z01"), ctx, i -> true);
+      Assert.assertFalse(zone.isEmpty());
+      Assert.assertTrue(zone.size() < 8, zone.toString());
+      for (String instance : zone) {
+        Assert.assertEquals(engine.state().getInstanceConfig(instance).getDomainAsMap().get("zone"), "z01");
+      }
+      Assert.assertEquals(Events.select(TestClusters.map("pattern", "node_[01]"), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
+      try {
+        Events.select(TestClusters.map("count", 2), ctx, i -> true);
+        Assert.fail("a count without a pick selected instances");
+      } catch (IllegalArgumentException expected) {
+        Assert.assertTrue(expected.getMessage().contains("needs a pick"), expected.getMessage());
+      }
+
+      // New partitions of operator-placed resources get preference lists and state maps.
+      for (String resource : new String[]{"semi", "custom"}) {
+        EventSpec grow = new EventSpec();
+        grow.kind = "partitions";
+        grow.args = TestClusters.map("resource", resource, "count", 6);
+        Events.apply(grow, ctx);
+      }
+      engine.runRound(1);
+      Map<String, Map<String, Map<String, String>>> served = engine.state().getServedLayout();
+      Assert.assertEquals(served.get("semi").size(), 6, served.get("semi").toString());
+      Assert.assertEquals(served.get("custom").size(), 6, served.get("custom").toString());
+      Assert.assertEquals(served.get("semi").get("semi_5").values().stream().filter("MASTER"::equals).count(), 1L);
+      Assert.assertEquals(served.get("semi").get("semi_5").size(), 3);
+      Assert.assertEquals(served.get("custom").get("custom_5").size(), 2);
+    }
+  }
+
+  @Test
+  public void testEventsAfterMaxRoundsAreRejected() throws Exception {
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n",
+        "name: late-event",
+        "variants: {prod: {}}",
+        "events: [{at: 9, advanceClock: 1h}]",
+        "exit: {maxRounds: 8}")));
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-late")),
+        new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), DryRunEngine::new, "CU");
+    try {
+      runner.run(SpecSource.build(TestClusters.spec("TEST_LATE", 6, 1, 6, false)), 1);
+      Assert.fail("an event after maxRounds was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains("the event at round 9"), expected.getMessage());
+    }
   }
 }

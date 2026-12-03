@@ -79,6 +79,16 @@ public class Runner {
   }
 
   public List<VariantResult> run(ClusterState base, int parallelism) throws Exception {
+    if (_scenario.search == null) {
+      // A run stops at maxRounds: events or a minimum after it would silently never happen.
+      int last = _scenario.lastEventRound();
+      Integer minRounds = _scenario.exit.minRounds;
+      if (last > _scenario.exit.maxRounds || (minRounds != null && minRounds > _scenario.exit.maxRounds)) {
+        throw new IllegalArgumentException("exit.maxRounds " + _scenario.exit.maxRounds + " ends the run before "
+            + (last > _scenario.exit.maxRounds ? "the event at round " + last : "minRounds " + minRounds)
+            + "; raise maxRounds");
+      }
+    }
     List<VariantResult> results = new ArrayList<>();
     List<Scenario.Variant> variants = new ArrayList<>(_scenario.variants.values());
     if (parallelism <= 1 || variants.size() == 1) {

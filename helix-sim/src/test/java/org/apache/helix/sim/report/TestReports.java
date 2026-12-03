@@ -79,6 +79,7 @@ public class TestReports {
       variant.put("status", result.verdict.status.name());
       variant.put("round", result.verdict.round);
       variant.put("reason", result.verdict.reason);
+      variant.put("rounds", result.rounds);
       variant.put("settings", result.settings);
       variant.put("start", result.start);
       variant.put("end", result.end);
@@ -100,6 +101,13 @@ public class TestReports {
     Assert.assertTrue(md.contains("| prod | PASS |"), md);
     Assert.assertTrue(md.contains("## Rounds: ts-x4"), md);
     Assert.assertTrue(md.contains("kill hottest-top:1 (round 1)"), md);
+    // The hottest-instances tables show the end: 8 instances serve after the kill (9 at the start).
+    String[] hottest = md.split("Hottest serving instances at the end", -1);
+    Assert.assertEquals(hottest.length, 3, md);
+    for (int i = 1; i < hottest.length; i++) {
+      long rows = Arrays.stream(hottest[i].split("\n\n", 3)[1].split("\n")).filter(l -> l.startsWith("| node")).count();
+      Assert.assertEquals(rows, 8L, hottest[i]);
+    }
     String html = new String(Files.readAllBytes(dir.resolve("report.html")), StandardCharsets.UTF_8);
     Assert.assertTrue(html.contains("<svg"), "HTML report should contain charts");
     Assert.assertFalse(html.contains("<script"), "HTML report must not run scripts");

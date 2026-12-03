@@ -88,6 +88,26 @@ public class TestStatsCollector {
   }
 
   @Test
+  public void testMovesWithSeveralTopStates() throws Exception {
+    // semi is OnlineOffline: every replica is a top state. semi_0 was ONLINE on n2 and n3; now on n2 and n0.
+    ClusterState state = TestClusters.tiny("TEST_MULTI_TOP");
+    Map<String, Map<String, Map<String, String>>> previous = layout();
+    TestClusters.place(previous, "semi", "semi_0", "n3", "ONLINE");
+    Map<String, Map<String, Map<String, String>>> current = layout();
+    TestClusters.place(current, "semi", "semi_0", "n0", "ONLINE");
+    state.replaceCurrentStates(current);
+    Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+    StatsCollector collector = new StatsCollector(state, "CU");
+    Map<String, Object> stats = collector.stats(served, previous, null, collector.nodes(served));
+    // n2 keeps its top state, n0 gains one it did not hold; db is unchanged (3 kept top states).
+    Assert.assertEquals(stats.get("moves.replicas"), 1L);
+    Assert.assertEquals(stats.get("moves.topState"), 1L);
+    Assert.assertEquals(stats.get("moves.toNonHolder"), 1L);
+    Assert.assertEquals(stats.get("moves.roleSwap"), 0L);
+    Assert.assertEquals(stats.get("moves.kept"), 4L);
+  }
+
+  @Test
   public void testDownInstanceIsNotServing() throws Exception {
     ClusterState state = TestClusters.tiny("TEST_DOWN");
     state.remove(ClusterState.liveInstancePath("n0"));

@@ -271,7 +271,20 @@ public final class Events {
     }
     if (spec instanceof Map) {
       Map<String, Object> map = (Map<String, Object>) spec;
-      pick = String.valueOf(map.getOrDefault("pick", map.containsKey("names") ? "names" : "all"));
+      if (map.get("pick") != null) {
+        pick = map.get("pick").toString();
+      } else if (map.containsKey("names")) {
+        pick = "names";
+      } else if (map.containsKey("zone")) {
+        pick = "zone";
+      } else if (map.containsKey("pattern")) {
+        pick = "re";
+      } else if (map.containsKey("count") || map.containsKey("key")) {
+        throw new IllegalArgumentException("A selector with count or key needs a pick, for example "
+            + "{pick: hottest-top, count: 2}");
+      } else {
+        pick = "all";
+      }
       count = map.get("count") == null ? 1 : ((Number) map.get("count")).intValue();
       key = map.get("key") == null ? key : map.get("key").toString();
       if (map.get("names") != null) {
@@ -518,8 +531,14 @@ public final class Events {
     int count = ((Number) map.get("count")).intValue();
     int current = idealState.getPartitionSet().size();
     if (count > current) {
-      for (int p = current; p < count; p++) {
-        idealState.setPreferenceList(resource + "_" + p, new ArrayList<>());
+      IdealState.RebalanceMode mode = idealState.getRebalanceMode();
+      if (mode == IdealState.RebalanceMode.SEMI_AUTO || mode == IdealState.RebalanceMode.CUSTOMIZED) {
+        // The operator places these: give the new partitions preference lists or state maps.
+        SpecSource.placeExplicitly(state, idealState, current, count);
+      } else {
+        for (int p = current; p < count; p++) {
+          idealState.setPreferenceList(resource + "_" + p, new ArrayList<>());
+        }
       }
     } else {
       List<String> names = new ArrayList<>(idealState.getPartitionSet());

@@ -121,6 +121,39 @@ public class TestDryRunEngine {
       Assert.assertTrue(result.failures.isEmpty(), result.failures.toString());
       Assert.assertEquals((long) result.passes.get("cold"), 1L);
       Assert.assertEquals(engine.state().getBaseline(), engine.state().getBestPossible());
+      // The pass scored with the given base weight (EVENNESS 1 leaves it as is).
+      Assert.assertEquals(softConstraintWeight(engine, "TopStateMaxCapacityUsageInstanceConstraint"), 12f);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static float softConstraintWeight(DryRunEngine engine, String constraint) throws Exception {
+    Object algorithm = engine.algorithm().delegate();
+    java.lang.reflect.Field field = algorithm.getClass().getDeclaredField("_softConstraints");
+    field.setAccessible(true);
+    for (Map.Entry<Object, Float> entry : ((Map<Object, Float>) field.get(algorithm)).entrySet()) {
+      if (entry.getKey().getClass().getSimpleName().equals(constraint)) {
+        return entry.getValue();
+      }
+    }
+    throw new AssertionError("No soft constraint " + constraint);
+  }
+
+  @Test
+  public void testOtherResourcesWithUnknownStateModelsAreTolerated() throws Exception {
+    // As the controller does: only WAGED resources must be complete; others are skipped while broken.
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_UNKNOWN_MODEL", 6, false,
+        TestClusters.map("name", "semi", "partitions", 4, "replicas", 3, "rebalancer", "semi-auto"),
+        TestClusters.map("name", "crush", "partitions", 4, "replicas", 3, "rebalancer", "delayed-auto")));
+    IdealState semi = state.getIdealStates().get("semi");
+    semi.setStateModelDefRef("NoSuchModel");
+    state.put(ClusterState.idealStatePath("semi"), semi.getRecord());
+    Assert.assertTrue(org.apache.helix.sim.cluster.ClusterNormalizer.validate(state).isEmpty(),
+        org.apache.helix.sim.cluster.ClusterNormalizer.validate(state).toString());
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      engine.runRound(1);
+      Assert.assertEquals(engine.state().getServedLayout().get("crush").size(), 4);
     }
   }
 

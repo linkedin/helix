@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.engine.Engine;
 import org.apache.helix.sim.engine.EngineSettings;
@@ -122,6 +123,21 @@ public class LocalClusterEngine implements Engine {
     }
   }
 
+  /**
+   * Waits until a controller session other than {@code previous} leads, then for one settle window, so
+   * that the new controller's first pipeline is not mistaken for a quiet cluster.
+   */
+  private void awaitNewLeader(long previous, long deadline) throws InterruptedException {
+    while (System.currentTimeMillis() < deadline) {
+      long leader = _cluster.leaderSession();
+      if (leader != 0 && leader != previous) {
+        Thread.sleep(_settings.settleQuietMillis);
+        return;
+      }
+      Thread.sleep(200);
+    }
+  }
+
   private static Map<String, String> sessions(ClusterState state) {
     Map<String, String> sessions = new HashMap<>();
     state.getLiveInstances().forEach((name, live) -> sessions.put(name, live.getEphemeralOwner()));
@@ -174,9 +190,11 @@ public class LocalClusterEngine implements Engine {
     applyConfiguration();
     applyLiveness(result);
     if (_restartPending) {
+      long previousLeader = _cluster.leaderSession();
       _cluster.startController(_settings.constraintWeights);
       _restartPending = false;
       result.notes.add("controller restarted");
+      awaitNewLeader(previousLeader, System.currentTimeMillis() + _settings.roundTimeoutMillis);
     }
     result.computeMillis = System.currentTimeMillis() - start;
     long settleStart = System.currentTimeMillis();
@@ -220,12 +238,21 @@ public class LocalClusterEngine implements Engine {
           LocalCluster.compressDelays(scratch, _cluster.compression());
           record = scratch.get(entry.getKey());
         }
+        if (previous == null && entry.getKey().startsWith(ClusterState.CONFIGS_PARTICIPANT + "/")
+            && _cluster.read(entry.getKey()) == null) {
+          // A new instance: create its INSTANCES subtree as an operator would, so a participant can join.
+          _cluster.addInstance(new InstanceConfig(record));
+        }
         _cluster.write(entry.getKey(), record);
         _written.put(entry.getKey(), new ZNRecord(entry.getValue()));
       }
     }
     for (String path : new ArrayList<>(_written.keySet())) {
       if (!desired.containsKey(path)) {
+        if (path.startsWith(ClusterState.CONFIGS_PARTICIPANT + "/")) {
+          // Stop a removed instance's participant before its config goes away.
+          _cluster.stopParticipant(path.substring(path.lastIndexOf('/') + 1));
+        }
         _cluster.remove(path);
         _written.remove(path);
       }

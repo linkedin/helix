@@ -21,6 +21,8 @@ package org.apache.helix.sim.engine.local;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -56,8 +58,9 @@ import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Layouts;
 import org.apache.helix.sim.engine.StateOps;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
-import org.apache.helix.zookeeper.zkclient.ZkServer;
 import org.apache.zookeeper.data.Stat;
+import org.apache.zookeeper.server.NIOServerCnxnFactory;
+import org.apache.zookeeper.server.ZooKeeperServer;
 
 /**
  * A real Helix cluster on this machine: an embedded ZooKeeper, the production controller in a child
@@ -66,7 +69,8 @@ import org.apache.zookeeper.data.Stat;
  */
 public class LocalCluster implements AutoCloseable {
   private final Path _work;
-  private final ZkServer _zk;
+  private final ZooKeeperServer _zk;
+  private final NIOServerCnxnFactory _zkConnections;
   private final String _zkAddress;
   private final ZkBaseDataAccessor<ZNRecord> _accessor;
   private final ZKHelixAdmin _admin;
@@ -83,10 +87,18 @@ public class LocalCluster implements AutoCloseable {
     deleteRecursively(work.resolve("zk"));
     Files.createDirectories(work);
     int zkPort = port > 0 ? port : freePort();
-    _zk = new ZkServer(work.resolve("zk/data").toString(), work.resolve("zk/log").toString(), zkClient -> {
-    }, zkPort);
-    _zk.start();
-    _zkAddress = "localhost:" + zkPort;
+    File data = work.resolve("zk/data").toFile();
+    File log = work.resolve("zk/log").toFile();
+    data.mkdirs();
+    log.mkdirs();
+    // Bind to the loopback address only: the copy holds real host names and configs, and ZooKeeper
+    // has no authentication here. (ZkServer binds every interface.)
+    InetAddress loopback = InetAddress.getLoopbackAddress();
+    _zk = new ZooKeeperServer(data, log, 2000);
+    _zkConnections = new NIOServerCnxnFactory();
+    _zkConnections.configure(new InetSocketAddress(loopback, zkPort), 0);
+    _zkConnections.startup(_zk);
+    _zkAddress = loopback.getHostAddress() + ":" + zkPort;
     _accessor = new ZkBaseDataAccessor<>(_zkAddress);
     _admin = new ZKHelixAdmin(_zkAddress);
   }
@@ -104,7 +116,7 @@ public class LocalCluster implements AutoCloseable {
   }
 
   private static int freePort() throws IOException {
-    try (ServerSocket socket = new ServerSocket(0)) {
+    try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
       return socket.getLocalPort();
     }
   }
@@ -185,43 +197,19 @@ public class LocalCluster implements AutoCloseable {
   }
 
   /**
-   * Moves the timestamps the delay window reads (disable times, offline times, the last on-demand
-   * rebalance) from the capture's clock to this machine's clock, so that at the start the same
-   * fraction of each (compressed) delay window has passed as had passed at capture time. Applies with
-   * any compression factor, including 1.
+   * Moves the timestamps the controller compares with its clock (enable and instance operation times,
+   * maintenance expiries, offline times, the last on-demand rebalance) from the capture's clock to this
+   * machine's clock, so that at the start the same fraction of each (compressed) window has passed, or
+   * is left, as at capture time. Applies with any compression factor, including 1.
    */
   public static void rebaseTimestamps(ClusterState state, long compression) {
     long k = Math.max(1, compression);
     long now = System.currentTimeMillis();
     Long captured = state.getManifest().capturedAtMillis;
     long reference = captured != null && captured > 0 ? captured : now;
-    for (String instance : state.getInstanceNames()) {
-      rebase(state.get(ClusterState.instanceConfigPath(instance)), "HELIX_ENABLED_TIMESTAMP", reference, now, k);
-      ZNRecord history = state.get(ClusterState.historyPath(instance));
-      if (history != null) {
-        rebase(history, "LAST_OFFLINE_TIME", reference, now, k);
-      }
-    }
-    ZNRecord cluster = state.get(ClusterState.clusterConfigPath(state.getClusterName()));
-    if (cluster != null) {
-      rebase(cluster, "LAST_ON_DEMAND_REBALANCE_TIMESTAMP", reference, now, k);
-    }
-  }
-
-  private static void rebase(ZNRecord record, String field, long reference, long now, long compression) {
-    String value = record.getSimpleField(field);
-    if (value == null) {
-      return;
-    }
-    try {
-      long time = Long.parseLong(value.trim());
-      if (time > 0) {
-        long elapsed = Math.max(0, reference - time);
-        record.setSimpleField(field, String.valueOf(now - elapsed / compression));
-      }
-    } catch (NumberFormatException ignored) {
-      // Leave unparsable values alone.
-    }
+    // Past times (offline, enabled) and future ones (maintenance expiries) keep their distance from the
+    // capture time, divided by the compression.
+    StateOps.mapTimestamps(state, time -> now + (time - reference) / k);
   }
 
   public void write(String relativePath, ZNRecord record) {
@@ -230,6 +218,17 @@ public class LocalCluster implements AutoCloseable {
 
   public void remove(String relativePath) {
     _accessor.remove("/" + _cluster + "/" + relativePath, AccessOption.PERSISTENT);
+  }
+
+  /** Adds an instance the way an operator does, so that a participant can join it. */
+  public void addInstance(InstanceConfig config) {
+    _admin.addInstance(_cluster, config);
+  }
+
+  /** @return the session of the leading controller, or 0 when no controller leads */
+  public long leaderSession() {
+    Stat stat = _accessor.getStat("/" + _cluster + "/CONTROLLER/LEADER", 0);
+    return stat == null ? 0 : stat.getEphemeralOwner();
   }
 
   /** Starts the controller process with the given base constraint weights. */
@@ -402,7 +401,13 @@ public class LocalCluster implements AutoCloseable {
     }
     _admin.close();
     _accessor.close();
-    _zk.shutdown();
+    _zkConnections.shutdown();
+    try {
+      _zkConnections.join();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    _zk.shutdown(true);
   }
 
   static void deleteRecursively(Path path) throws IOException {

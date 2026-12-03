@@ -153,6 +153,11 @@ public class DryRunEngine implements Engine {
     return _state;
   }
 
+  /** The WAGED algorithm the rounds use, for tests. */
+  SwappableAlgorithm algorithm() {
+    return _algorithm;
+  }
+
   @Override
   public long now() {
     return System.currentTimeMillis() + _shift;

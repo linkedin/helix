@@ -131,8 +131,8 @@ assignments, and it is what events change between rounds.
 
 | Source | Command | Gives | Missing |
 |---|---|---|---|
-| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`; current states with `--current-states` | WAGED baseline and best possible: the first round starts from the served layout, as the controller does when they are absent |
-| Pensieve | `pensieve-script` (pull, run where the backups are), then `setup --from pensieve --dump DIR` | Everything, including the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets) at a point in time | Nothing for placement questions |
+| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`; current states with `--current-states` | WAGED baseline and best possible (helix-rest serves them under `/clusters/{c}/wagedAssignment`, but the source does not read them yet): the first round starts from the served layout, as the controller does when they are absent. Maintenance state |
+| Pensieve | `pensieve-script` (pull, run where the backups are), then `setup --from pensieve --dump DIR` | Configs, ideal states, external views, live instances, the controller's `HELIX_VERSION` and the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets) at a point in time; participant history and current states when the script runs with `INCLUDE_INSTANCES=1` | Without `INCLUDE_INSTANCES=1`, participant history (offline times, flagged in the manifest). Maintenance state |
 | Folder | `setup --from folder --path PATH` | A cluster folder, a Pensieve dump folder, or a legacy single-file snapshot | Whatever the folder lacks |
 | Spec | `setup --from spec --spec FILE` | A generated cluster: node groups and zones; resources with a `rebalancer` (`waged`, `delayed-auto`, `auto`, `semi-auto`, `customized`, `user-defined`) and optional `strategy` (`auto`, `crush`, `crush-ed`, `multi-round-crush` or a class); weight distributions for WAGED resources (`constant`, `uniform`, `normal`, `lognormal`, a list, outliers); configs; liveness. Capacity settings are needed only for WAGED resources | Nothing; initial placement is `cold-start` (one controller round), `random` or `none` |
 
@@ -351,7 +351,8 @@ interactive login for Pensieve pulls, and publishes reports only when asked.
 | Randomized | `random {kind, count}`, seeded |
 
 **Selectors:** names or a list, `all`, `hottest-top:N`, `hottest-all:N`, `random:N`, `zone:<z>`,
-`re:<regex>`, `previously-disabled`, `previously-killed`, and the removal orders (`mz-balanced:N`, ...).
+`re:<regex>`, `previously-disabled`, `previously-killed`, the removal orders (`mz-balanced:N`, ...), or a
+map `{pick, count, key, zone, names, pattern}` (without `pick`, `names`, `zone` or `pattern` decides).
 
 **Cluster config overrides** (scenario `clusterConfig`, a variant's `clusterConfig`, or the
 `clusterConfig` event): `rebalancePreference` (`EVENNESS`, `LESS_MOVEMENT`, `TOP_STATE_EVENNESS`, ...),
@@ -425,7 +426,7 @@ reason instead of running.
 
 - Dry-run rounds take milliseconds on small clusters, about 5 s for a full pipeline round on a 245-node,
   19k-partition cluster, and about 20 s on a cluster with about 115k replicas.
-- 13 `rca` probes on the 245-node cluster take about 40 s with `-j 4`. A four-variant scale-down search
+- 12 `rca` probes on the 245-node cluster take about 40 s with `-j 4`. A four-variant scale-down search
   on a 230-instance cluster takes about 75 s.
 - Large clusters need heap: `JAVA_OPTS=-Xmx8g`. Each parallel variant holds its own copy, so `-j` costs
   memory; keep it at 2 to 4 for the largest clusters.

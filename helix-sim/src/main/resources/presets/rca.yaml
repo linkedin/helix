@@ -29,8 +29,6 @@ variants:
     clusterConfig: {preferredScoringKeys: ["${focusKey}"]}
   mc-off:
     constraintWeights: {MaxCapacityUsage: 0}
-  yardstick-mc-off:
-    constraintWeights: {MaxCapacityUsage: 0}
   yardstick-focus-mc-off:
     constraintWeights: {MaxCapacityUsage: 0}
     clusterConfig: {preferredScoringKeys: ["${focusKey}"]}

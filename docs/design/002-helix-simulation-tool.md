@@ -121,7 +121,7 @@ Concrete problems with that workflow:
   - instances with `online`/`disabled` lists;
   - per-instance configs, history and current states;
   - resources with ideal states, external views and configs.
-  - It does **not** expose WAGED `ASSIGNMENT_METADATA` (BASELINE, BEST_POSSIBLE).
+  - Decoded WAGED assignments are readable through `/clusters/{cluster}/wagedAssignment/baseline` and `/bestPossible` (added to dev in #222). The REST source does not use them yet (see Not built yet).
 - The investigation prototype (untracked test code) has the core logic this tool productizes: `WagedLocalSimulationSupport`, `TestWagedSnapshotLeverSweep`, `WagedFixVariants` and `WagedDecisionTrace`.
 
 **Related analysis** (kept outside this change): a WAGED top-state assignment explainer, an evenness
@@ -153,7 +153,7 @@ flowchart LR
     SETUP[helix-sim setup] --> CF[(Cluster folder)]
     CF --> RUN[helix-sim run]
     SCN[Scenario YAML] --> RUN
-    RUN --> DRY[Dry-run engine<br/>in-process WAGED]
+    RUN --> DRY[Dry-run engine<br/>in-process controller stages]
     RUN --> LOCAL[Local cluster engine<br/>embedded ZK, real controller,<br/>simulated participants]
     DRY --> OUT[(run.json, rounds.jsonl,<br/>nodes CSV)]
     LOCAL --> OUT
@@ -171,8 +171,8 @@ flowchart LR
 | `inspect <cluster-dir>` | Static stats card, no simulation |
 | `run <cluster-dir> --scenario <file> --mode dry-run\|local [-j N] [-o <run-dir>]` | Run rounds until the exit criteria are met. Exit code 0 PASS, 1 FAIL, 2 ERROR. |
 | `report <run-dir> --format md,html,xlsx` | Render or re-render the report from the raw data |
-| `up <cluster-dir> [--rest]` | Start a real local cluster and keep it running for inspection with helix-rest or helix-front |
-| `trace <cluster-dir> --replica <resource>/<partition>/<state>` | Per-candidate scores for one placement: x, sigmoid and every constraint |
+| `up <cluster-dir> [--rest]` | Start a real local cluster and keep it running for inspection with helix-rest or helix-front (`--rest` not built yet: `up` prints the command to start helix-rest) |
+| `trace <cluster-dir> --replica <resource>/<partition>/<state>` | Per-candidate scores for one placement: x, sigmoid and every constraint (not built yet) |
 
 The default workspace is `~/.helix-sim/`, outside any repository, because captured data contains real host and cluster names.
 
@@ -182,7 +182,7 @@ Every source writes the same layout. It mirrors the ZooKeeper paths, with one ZN
 
 | Path | Content | Sources |
 |---|---|---|
-| `manifest.json` | Format version, cluster name, source, capture time, controller `HELIX_VERSION`, fidelity flags, sha256 per file | all |
+| `manifest.json` | Format version, cluster name, source, capture time, controller `HELIX_VERSION`, fidelity flags, counts | all |
 | `CONFIGS/CLUSTER/<cluster>.json` | ClusterConfig | all |
 | `CONFIGS/PARTICIPANT/<instance>.json` | InstanceConfig | all |
 | `CONFIGS/RESOURCE/<resource>.json` | ResourceConfig (partition weights) | all |
@@ -190,8 +190,8 @@ Every source writes the same layout. It mirrors the ZooKeeper paths, with one ZN
 | `STATEMODELDEFS/<model>.json` | StateModelDefinition | all (spec: built-in models) |
 | `LIVEINSTANCES/<instance>.json` | LiveInstance (session ids synthesized when missing) | all |
 | `EXTERNALVIEW/<resource>.json` | Served layout | rest, pensieve, folder |
-| `INSTANCES/<instance>/HISTORY.json` | ParticipantHistory (offline times) | rest, pensieve, folder |
-| `INSTANCES/<instance>/CURRENTSTATES/<resource>.json` | CurrentState, with the session level collapsed | rest, pensieve, folder (optional) |
+| `INSTANCES/<instance>/HISTORY.json` | ParticipantHistory (offline times) | rest, pensieve (pulled with `INCLUDE_INSTANCES=1`), folder |
+| `INSTANCES/<instance>/CURRENTSTATES/<resource>.json` | CurrentState, with the session level collapsed | rest (`--current-states`), pensieve (`INCLUDE_INSTANCES=1`), folder (optional) |
 | `ASSIGNMENT_METADATA/BASELINE.json`, `BEST_POSSIBLE.json` | Decoded WAGED assignments | pensieve, folder. Absent for rest: the controller fallback (current state) applies, with flag `assignmentMetadata=seeded-from-current-state`. |
 
 ### Sources (`helix-sim setup`)
@@ -223,18 +223,22 @@ instances:
 resources:
   - {count: 10, prefix: db, partitions: 256, replicas: 3, stateModel: MasterSlave,
      weights: {CU: "lognormal(40, 1.0)", DISK: "uniform(100, 4000)"}}
-  - {name: hot, partitions: 16, replicas: 3, weights: {CU: 4000}}
+  - {name: hot, partitions: 16, replicas: 3, weights: {CU: 4000}, outliers: {count: 2, factor: 20, key: CU}}
+  - {name: crush, partitions: 64, replicas: 3, rebalancer: delayed-auto, strategy: crush-ed}
+  - {name: semi, partitions: 16, replicas: 3, rebalancer: semi-auto}
 liveness: {down: 0, disabled: 0}
-initialPlacement: cold-start        # cold-start (dry-run WAGED) | random | skewed
+initialPlacement: cold-start        # cold-start (one controller round) | random | none
 seed: 7
 ```
 
-Weight distributions: `constant`, `uniform`, `normal`, `lognormal`, an explicit list, and `outliers(count, factor)` for a few very heavy partitions.
+`rebalancer` per resource: `waged` (default), `delayed-auto` or `auto` (with an optional `strategy`), `semi-auto` or `customized` (preference lists or state maps generated across zones), `user-defined` (with `class`). Capacity settings and weights are needed only for WAGED resources.
+
+Weight distributions: `constant`, `uniform`, `normal`, `lognormal` and an explicit list. A resource's `outliers` block makes a few partitions heavier by a factor.
 
 Transforms, available for every source:
-- `--anonymize`: stable hashing of host, resource and cluster names;
-- `--set <path>=<value>`: config overrides;
-- `--scale <f>`: proportional down-sampling, flagged in the manifest because it changes lumpiness.
+- `--set <key>=<value>`: cluster config overrides;
+- `--anonymize` (not built yet): stable hashing of host, resource and cluster names;
+- `--scale <f>` (not built yet): proportional down-sampling, flagged in the manifest because it changes lumpiness.
 
 ### Scenario file
 
@@ -258,14 +262,14 @@ events:
   - every: 2
     from: 6
     times: 5
-    restart: {pick: random, count: 1, seed: 7}
+    restart: {pick: random, count: 1}   # seeded by the scenario's (or the variant's) seed
 exit:
   until: "skew.top.CU <= 1.10"
   stableFor: 2
   failIf: "violations.capacity > 0"
   maxRounds: 30
   timeout: 20m
-report: {formats: [md, html], stats: default, perNode: [start, end]}
+report: {formats: [md, html], stats: [skew.top.CU, moves.topState], perNode: [start, end]}
 ```
 
 **Events**
@@ -274,11 +278,11 @@ report: {formats: [md, html], stats: default, perNode: [start, end]}
 |---|---|---|---|
 | `disable` / `enable` | nodes or selector | InstanceConfig flag and timestamp | `HelixAdmin` |
 | `setOperation` | `EVACUATE`, `SWAP_IN`, `UNKNOWN`, `ENABLE` | InstanceConfig | `HelixAdmin` |
-| `kill` / `revive` / `restart` | nodes or selector, optional duration | remove or add the LiveInstance; record the offline time | stop or start the participant |
+| `kill` / `revive` / `restart` | nodes or selector | remove or add the LiveInstance; record the offline time | stop or start the participant |
 | `addNode` / `removeNode` | spec or names | InstanceConfig and liveness | `HelixAdmin`, then start the participant |
 | `capacity` | nodes, map | InstanceConfig | `ConfigAccessor` |
 | `addResource` / `removeResource` / `partitions` / `replicas` | resource spec | IdealState and ResourceConfig | `HelixAdmin` |
-| `weights` | resource or partition, factor or map, or `fromFolder` | ResourceConfig | `ConfigAccessor` |
+| `weights` | resource or partitions, a key, and a factor or a value | ResourceConfig | `ConfigAccessor` |
 | `clusterConfig` | any ClusterConfig field (preferences, `preferredScoringKeys`, delay, ...) | ClusterConfig | `ConfigAccessor` |
 | `constraintWeights` | per soft constraint | algorithm rebuilt with explicit weights | controller restarted with a regenerated `soft-constraint-weight.properties`, as in production |
 | `maintenance` | on / off | maintenance signal | `HelixAdmin` |
@@ -286,29 +290,29 @@ report: {formats: [md, html], stats: default, perNode: [start, end]}
 | `random` | seeded choice of any event above | yes | yes |
 
 **Selectors**:
-- explicit names;
-- `hottest-top` / `hottest-all` (by the focus key);
+- explicit names, `all`, `re:<regex>`;
+- `hottest-top` / `hottest-all` (by the focus key; by replica and leader counts on a cluster without capacity keys);
 - `random` (seeded);
 - `zone:<z>`;
-- `previously-disabled`.
+- `previously-disabled`, `previously-killed`;
+- the removal orders (`mz-balanced:N` and the others listed under Scale-down search);
+- a map `{pick, count, key, zone, names, pattern}`. Without `pick`, `names`, `zone` or `pattern` says what
+  to select; `count` and `key` need a `pick`.
 
 **Pass override (dry run only)**: `pass: auto | partial | global | cold`. It forces a pass type, which is how the investigation's probes (anchors off, TopState x4, CU keys and so on) become one-round variants of a `rca` preset.
 
 **Presets** ship as scenario files:
-- `rca`: probes, cold starts, floor, then the A / A+Y / A+S category;
-- `levers`;
-- `rehome`;
-- `genesis` (weight drift);
-- `converge`.
+- for any rebalancer: `replay`, `rehome`, `converge`, `restart-all`;
+- WAGED only (they say `requires: waged`): `rca` (root-cause probes and cold starts), `levers` (WAGED weights and settings), `scale-down` and `scale-down-worst-case`.
 
 ### Rounds and time in each mode
 
 | | Dry run | Local cluster |
 |---|---|---|
-| One round | Apply the events due, run the real stages once, then set the served layout to the best possible (instant transitions). WAGED itself decides global, partial or emergency from the changes. | Apply the events due through ZK and the admin APIs, then wait until settled: the verifier passes and no messages are pending, or `roundTimeout` expires. |
-| Time | Virtual clock. `advanceClock Δ` subtracts Δ from recorded offline times, disable timestamps and the last on-demand rebalance time, which is what `DelayedRebalanceUtil` compares with the wall clock. | Compressed wall clock. Time-based configs (delay, rebalance timer) are divided by a factor k (default 3600, so 1 h becomes 1 s), recorded in the manifest. |
-| Transitions | Instant | Simulated participants: configurable latency and failure rate |
-| Fidelity | Placement plus WAGED orchestration (change detection, delay window, state mapping) | Also messages, throttling, intermediate states, P2P relay and missing top state |
+| One round | Apply the events due, run the real stages once, then set the served layout to the best possible (instant transitions). Each resource's rebalancer reacts as in the controller; WAGED itself decides global, partial or emergency from the changes. Rebalancers that hand over in steps (add a replica, move the top state, drop the old one) take a few rounds to settle. | Apply the events due through ZK and the admin APIs, then wait until settled: no messages pending and nothing changed for the settle window, or `roundTimeout` expires. |
+| Time | Virtual clock. `advanceClock Δ` subtracts Δ from recorded offline times, disable timestamps and the last on-demand rebalance time, which is what `DelayedRebalanceUtil` compares with the wall clock. | Compressed wall clock. Time-based configs (delay, rebalance timer) are divided by a factor k (`timeCompression`, default 3600, so 1 h becomes 1 s). |
+| Transitions | Instant | Simulated participants: configurable latency |
+| Fidelity | Placement by every rebalancer, plus WAGED orchestration (change detection, delay window, state mapping) | Also messages, throttling, intermediate states, P2P relay and missing top state |
 | Determinism | Byte-identical output | Best effort (timing) |
 
 ```mermaid
@@ -331,18 +335,18 @@ sequenceDiagram
 
 ### Engines
 
-**Dry-run engine** (`engine/dryrun`), which mirrors `getAssignmentForWagedFullAutoImpl`:
-1. Load the cluster folder into an in-memory `BaseDataAccessor<ZNRecord>`.
+**Dry-run engine** (`engine/dryrun`), which mirrors `getAssignmentForWagedFullAutoImpl` for every resource:
+1. Load the cluster folder into an in-memory `BaseDataAccessor<ZNRecord>`. Every resource except task framework resources is loaded.
 2. Wrap it in a `ZKHelixDataAccessor` and refresh a real `ResourceControllerDataProvider`.
-3. Run `ResourceComputationStage`, `CurrentStateComputationStage` and `BestPossibleStateCalcStage` with a `SimWagedRebalancer`. It subclasses `WagedRebalancer` through the protected constructor, and uses:
+3. Run `ResourceComputationStage`, `CurrentStateComputationStage` and `BestPossibleStateCalcStage`. The stage picks each resource's rebalancer as the controller does (DelayedAuto, Auto, SemiAuto, Customized, a user-defined class). WAGED resources get a `SimWagedRebalancer`: it subclasses `WagedRebalancer` through the protected constructor, and uses:
    - an in-memory `AssignmentMetadataStore`, seeded from `ASSIGNMENT_METADATA`;
    - an algorithm built with explicit weights through the new factory seam;
    - synchronous global rebalance.
-4. Write the best possible back as current states for the next round.
+4. Write the best possible back as current states for the next round. A resource the stage could not compute keeps its replicas, as in production.
 
 Variants run in parallel threads with no shared mutable state.
 
-A pass runner (direct `ClusterModelProvider` pass plus the algorithm) serves forced pass types and `trace`, reusing the logic of `WagedDecisionTrace`.
+Forced WAGED passes (`pass: partial | global | cold`) build the cluster model directly with `ClusterModelProvider` and run the algorithm; other resources keep their replicas.
 
 **Local cluster engine** (`engine/local`):
 1. Start an embedded `ZkServer` on 127.0.0.1 at a free port.
@@ -350,11 +354,11 @@ A pass runner (direct `ClusterModelProvider` pass plus the algorithm) serves for
 3. Start the controller with `HelixControllerMain.startHelixController` in a child JVM. Its classpath carries the generated `soft-constraint-weight.properties`, the production mechanism for weights; a weight change restarts it, as in production.
 4. Start the participant simulator:
    - Real `HelixManager` participants with a simulated state model that accepts any transition after a configurable latency, for clusters of up to 100 instances. This keeps the full participant-side fidelity, including P2P relay.
-   - A single-process simulator above that size. It owns the LiveInstance nodes, watches `MESSAGES` and writes `CURRENTSTATES`. P2P messaging is turned off in the copy and flagged.
-5. Detect a settled round with `BestPossibleExternalViewVerifier` plus "no pending messages".
+   - A single-process simulator above that size (not built yet). It owns the LiveInstance nodes, watches `MESSAGES` and writes `CURRENTSTATES`. P2P messaging is turned off in the copy and flagged.
+5. Detect a settled round: no pending messages, and the served layout and assignment versions unchanged for the settle window.
 6. Read stats from `EXTERNALVIEW`, `CURRENTSTATES` and `ASSIGNMENT_METADATA`.
 
-`helix-sim up` stops after step 4 and prints the ZooKeeper address. With `--rest` it also starts a local helix-rest pointed at it.
+`helix-sim up` stops after step 4 and prints the ZooKeeper address. With `--rest` (not built yet) it would also start a local helix-rest pointed at it.
 
 ### Exit criteria
 
@@ -369,6 +373,9 @@ A pass runner (direct `ClusterModelProvider` pass plus the algorithm) serves for
 | `roundTimeout` | Local mode: maximum wait for a round to settle | 5m |
 | `maxSimTime` | Virtual-time limit | none |
 
+`stableFor` must be at least 1. A scenario with an event or `minRounds` after `maxRounds` is rejected
+before it runs.
+
 Verdicts, one per variant:
 - **PASS (round r)**: `until` held for `stableFor` consecutive rounds ending at r, and r ≥ `minRounds`.
   - Without `until` but with `stableFor`: no replica or top state moved for `stableFor` rounds.
@@ -376,7 +383,7 @@ Verdicts, one per variant:
 - **FAIL** with a reason:
   - `maxRounds`, `timeout`, `maxSimTime` or `roundTimeout`;
   - `failIf@r`;
-  - `rebalanceFailure:<type>@r`. A WAGED failure such as `CAPACITY_DEFICIT` is a simulation outcome, not a tool error.
+  - `rebalanceFailure: <failure>` (unless `failOnRebalanceFailure: false`). A WAGED failure such as `CAPACITY_DEFICIT` is a simulation outcome, not a tool error.
 - **ERROR**: a tool or infrastructure problem, such as invalid input or a ZooKeeper failure. Partial results are kept.
 
 Condition grammar: a small parser in the tool (no `eval`).
@@ -390,11 +397,11 @@ stat := name ('.' name)*            e.g. skew.top.CU, moves.replicas
 
 ### Stats catalog
 
-All stats are computed with production `AssignableNode` and `AssignableReplica`, so they share WAGED's weight and capacity resolution. They are measured over the serving node set (enabled, live and assignable, including empty nodes). The top state comes from the state model definition.
+Stats are measured over the serving node set (enabled, live and assignable, including empty nodes); the top state comes from each resource's state model definition. Counts, movement and health cover every simulated resource. Capacity-weighted loads cover WAGED resources, with weights and capacities resolved by WAGED's own code (`WagedValidationUtil`): per partition, then the resource `DEFAULT`, then the cluster default, on `INSTANCE_CAPACITY_KEYS` only.
 
 | Stat | Meaning |
 |---|---|
-| `skew.top.<KEY>`, `skew.all.<KEY>` | Max/mean of top-state (or all-replica) load on KEY |
+| `skew.top.<KEY>`, `skew.all.<KEY>` | Max/mean of top-state (or all-replica) utilization on KEY |
 | `maxUtil.top.<KEY>`, `maxUtil.all.<KEY>` | Highest node load ÷ that node's capacity, % |
 | `util.all.<KEY>`, `util.top.<KEY>` | Cluster load ÷ cluster capacity, % |
 | `exposure.<KEY>` | `util.top.<KEY>` ÷ `util.top.<focusKey>`. Above 1, KEY sets the TopState target. |
@@ -404,9 +411,8 @@ All stats are computed with production `AssignableNode` and `AssignableReplica`,
 | `drift.baseline` | Fraction of replicas whose node or state differs from the baseline |
 | `yardstick.targetKey`, `yardstick.misrated` | The key that sets the TopState target, and how many nodes below the mean on the focus key are rated at or above target |
 | `floor.top.<KEY>` | Pigeonhole lower bound on `skew.top.<KEY>` |
-| `violations.capacity`, `unplaced`, `missingTopState` | Health |
-| `time.roundMs`, `time.settleMs` (local) | Timing |
-| `messages.sent`, `transitions.failed` (local) | Orchestration |
+| `violations.capacity`, `missingTopState`, `underReplicated`, `rebalanceFailures`, `maintenance` | Health |
+| `passes.global`, `passes.partial`, `round`, `simTime.hours`, `time.roundMs` | Passes and time |
 
 The cluster card (capacity vs required and util % per key, max host %, skew for all replicas and for top-state replicas) is shown at the start and the end.
 
@@ -436,7 +442,7 @@ A scenario with a `search` block answers "how many instances can be removed befo
   - WAGED's partial pass treats instances that are down but within their delay window as active, so it can give them replacements that cannot come up. When an evacuation stalls on those, the probe advances the virtual clock past the delay window once and records it.
   - An evacuation that still stops making progress, or exceeds `maxEvacuationRounds`, counts as `evacuationStuck`.
   - `removeNodes.as: delete` instead deletes them and runs one round: the same placement answer, faster.
-- **Judged on WAGED's assignment** (its best possible state), because the served layout of a single round still holds the old copies of moved replicas and omits replicas on instances that are down within the delay window. Default `feasibleIf`: `rebalanceFailures == 0 and unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0`, where `.added` is relative to the probe that removes nothing.
+- **Judged on WAGED's assignment** (its best possible state), because the served layout of a single round still holds the old copies of moved replicas and omits replicas on instances that are down within the delay window. Default `feasibleIf`: `rebalanceFailures == 0 and evacuationStuck == 0 and unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0`, where `.added` is relative to the probe that removes nothing.
 - **Why unplaced replicas matter.** WAGED sizes each partition's replica set by the number of active fault zones (`StateModelDefinition.getStateCountMap(activeFaultZoneCount, replicas)`). With fewer zones than replicas it places fewer replicas instead of failing, so a removal that empties a zone can pass every capacity check. A failed rebalance falls back to the last good assignment, whose replicas on removed instances also count as unplaced.
 - **Search.** Binary by default: probe 0; then the capacity bound (the most instances whose removal keeps the capacity of every assignable instance, as WAGED's baseline counts it, at or above what all replicas require) and the bound plus one; then bisect. It assumes feasibility is monotonic in k. `linear` steps from 0 to the first failure.
 - **Removal orders.** `mz-balanced` takes the next instance from the zone that stays least utilized without it (load over remaining capacity on the tightest key; with equal instances, the zone with the most instances left), smallest first. `mz-tightest` is its opposite: the zone that is most utilized without the instance, largest and busiest first, which piles removals into the tightest zone. `mz-flatten` takes the next instance from the zone with the most capacity left, so the largest zones shrink first: the best case for surviving a zone loss when the scale-down can choose its instances, and its `removedPerZone` is the plan. `mz-single` empties the largest zone first. Then `least-loaded`, `most-loaded`, `random` (per-variant `seed`) and `name`. The orders are also event selectors (`removeNode: mz-balanced:3`).
@@ -469,7 +475,7 @@ Guardrails:
 
 ## Implementation status
 
-Built on 2026-10-08 as module `helix-sim` (CLI, both engines, all four sources, reports, presets,
+Built on 2026-10-08 as module `helix-waged-sim` (CLI, both engines, all four sources, reports, presets,
 skill) plus the helix-core seam. The scale-down search was added on 2026-10-09. Its worst-case orders,
 zone-outage check and evacuation-based probes followed on 2026-10-11. On 2026-11-30 the branch was
 brought up to date with dev (1.6.79): minimum active replicas are read from the IdealState, and the
@@ -477,14 +483,14 @@ per-cluster `TOP_STATE_EVENNESS`, top-state scoring keys and alpha are supported
 `levers` preset. On 2026-12-03 the tool was renamed `helix-sim` (Helix simulation tool) and opened to
 every rebalancer: DelayedAuto, Auto, SemiAuto, Customized and user-defined resources run through the
 production stages next to WAGED ones, generated specs can use any of them, and WAGED-only presets say
-`requires: waged`. 64 of the 65 module tests pass and one is skipped unless a real Pensieve pull is
+`requires: waged`. 73 of the 74 module tests pass and one is skipped unless a real Pensieve pull is
 given; the seam has its own test in helix-core. An overview for users is in
 [helix-sim/ARCHITECTURE.md](../../helix-sim/ARCHITECTURE.md).
 
 **Validated:**
 - **RCA parity.** The `rca` preset reproduces the published probe values exactly on the two captured
   production snapshots tried (180 and 245 nodes): replay, anchors off, TopState x4, CU keys, CU keys +
-  TopState x4, the cold starts and the yardstick effects. 13 probes on a 245-node, 19k-partition cluster take
+  TopState x4, the cold starts and the yardstick effects. 12 probes on a 245-node, 19k-partition cluster take
   about 40 seconds with `-j 4`; a full-pipeline round takes about 5 seconds.
 - **Sources.** A real Pensieve pull imports to the same stats as the legacy snapshot of the same capture.
   REST and Pensieve imports are also covered by tests on generated data (an HTTP stub; generated dumps).
@@ -515,13 +521,15 @@ given; the seam has its own test in helix-core. An overview for users is in
 - The tool's own log turns WAGED's failure logs off (every failure is in the results). The local
   controller gets its own log configuration that keeps them, because local mode reads rebalance
   failures from the controller's log.
-- Local mode waits until the controller leads and has written an external view for every WAGED
-  resource before the first settle, so a slow controller start is not taken for a quiet cluster.
+- Local mode waits until the controller leads and has written an external view for every simulated
+  resource that has one before the first settle, so a slow controller start is not taken for a quiet cluster.
 
 **Not built yet:**
 - The single-process participant simulator for clusters over about 100 instances. Local mode uses real
   participants for every instance.
 - `trace`, `--anonymize`, `--scale`, and `up --rest`. `up` prints the command to start helix-rest instead.
+- Reading the WAGED baseline and best possible through helix-rest (`/wagedAssignment`), so REST copies match Pensieve.
+- An asynchronous global-rebalance mode for the dry run (see Risks).
 - An RC classification table for the `rca` preset (the variant comparison table shows the probe values).
 
 ## API Changes
@@ -545,10 +553,10 @@ public static RebalanceAlgorithm getInstance(
 ## Data / State Changes
 
 - **No changes to cluster data, znodes or configs.**
-- New local file formats, each versioned by a `format` field and documented in `helix-sim/README.md`:
-  - cluster folder v1;
-  - scenario v1;
-  - run output v1 (`run.json`, `rounds.jsonl`, nodes CSV).
+- New local file formats, documented in `helix-sim/README.md`:
+  - the cluster folder, versioned by the manifest's `format` field (1);
+  - the scenario file;
+  - the run output (`run.json`, `rounds.jsonl`, nodes CSV).
 
 ## Implementation Plan
 
@@ -558,7 +566,7 @@ the top of the stack is the whole tool. This design doc is its own PR (step 1), 
 Package root: `org.apache.helix.sim`, under `helix-sim/src/main/java/org/apache/helix/sim/` (shortened to `.../sim/` below).
 Validation commands run on JDK 11 from the repository root.
 
-| Step | Branch | Lines | Depends on |
+| Step | Branch | Lines | Stacked on |
 |---|---|--:|---|
 | 1 | `sacchoud/helix-sim-01-design-doc` | this doc | none |
 | 2 | `sacchoud/helix-sim-02-explicit-weights` | +133 | none |
@@ -799,7 +807,7 @@ Later work, not in this stack: an asynchronous global-rebalance mode for the dry
 - Files: `TestLocalClusterEngine.java`, `TestDryRunEngine.java`.
 
 ### Golden parity (local only)
-- The 22 captured snapshots through the `rca` preset must match:
+- Checked so far on 2 of the 22 snapshots (see Implementation status). The 22 captured snapshots through the `rca` preset must match:
   - the replay values;
   - the anchors-off, TopState x4 and CU-keys probes;
   - the yardstick and MaxCapacity effects (within 0.001);
@@ -823,7 +831,7 @@ Later work, not in this stack: an asynchronous global-rebalance mode for the dry
   - Source access is read-only.
   - The local cluster binds to 127.0.0.1.
   - Data is kept under `~/.helix-sim`.
-  - Reports with real names carry a banner and are never committed.
+  - Reports with real names stay in the workspace and are never committed.
 - **Rollback.** Not applicable. The only helix-core change is an additive overload with unchanged default behavior.
 
 ## Risks and Mitigations
@@ -835,7 +843,7 @@ Later work, not in this stack: an asynchronous global-rebalance mode for the dry
 | The local cluster is slow or heavy at 356 nodes and about 116k replicas | Medium | Medium | Single-process participant simulator, time compression, flagged scale-down transform |
 | Time compression changes timer and throttle behavior | Medium | Medium | Document the factor; cross-check against the dry run's virtual clock |
 | The lightweight participant simulator does not relay P2P messages | Medium | Low | Real participants up to 100 instances; P2P turned off and flagged above that |
-| Captured data with real names leaks into a repository or report | Medium | High | Workspace outside repositories, `--anonymize`, report banner, skill guardrails |
+| Captured data with real names leaks into a repository or report | Medium | High | Workspace outside repositories, skill guardrails, and `--anonymize` once built |
 | Pensieve pulls need privileged access to production backups | High | Medium | The CLI only generates the script and imports; the skill asks for the user's OK and never drives their login |
 | Parallel variants interfere through static state | Low | Medium | Explicit-weights seam; no reflection; parallel-variant test |
 

@@ -189,8 +189,8 @@ public final class RemovalOrder {
         if (zone.getValue().isEmpty()) {
           continue;
         }
-        int cmp = best == null ? -1 : Long.compare(zoneCapacity.get(best).getOrDefault(key, 0L),
-            zoneCapacity.get(zone.getKey()).getOrDefault(key, 0L));
+        int cmp = best == null ? -1 : Long.compare(onKey(zoneCapacity.get(best), key),
+            onKey(zoneCapacity.get(zone.getKey()), key));
         if (cmp == 0) {
           cmp = Double.compare(
               utilizationWithout(zoneCapacity.get(zone.getKey()), zoneLoad.get(zone.getKey()),
@@ -299,7 +299,12 @@ public final class RemovalOrder {
 
   private static long capacity(Map<String, NodeStats> nodes, String instance, String key) {
     NodeStats node = nodes.get(instance);
-    return node == null ? 0 : node.capacity.getOrDefault(key, 0);
+    return node == null || key == null ? 0 : node.capacity.getOrDefault(key, 0);
+  }
+
+  /** @return the value on {@code key}; 0 without a key (a cluster with no capacity keys) */
+  private static long onKey(Map<String, Long> values, String key) {
+    return key == null ? 0L : values.getOrDefault(key, 0L);
   }
 
   static int compareNatural(String a, String b) {

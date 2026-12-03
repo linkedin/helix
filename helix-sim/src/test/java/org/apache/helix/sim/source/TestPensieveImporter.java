@@ -140,6 +140,21 @@ public class TestPensieveImporter {
 
   /** Optional check against a real pull kept outside the repository. */
   @Test
+  public void testPullScriptRejectsShellQuoting() throws Exception {
+    String script = PensieveImporter.pullScript("C1", "2026-01-01 00:00:00", "/backup/c1", "/tmp/p.jar", "java");
+    Assert.assertTrue(script.contains("BACKUP_DIR='/backup/c1'"), script);
+    String[][] bad = {{"C1'x", "/backup/c1"}, {"C1", "/backup/c1'x"}, {"C1", "/backup/c1\nx"}, {"../C1", "/b"}};
+    for (String[] values : bad) {
+      try {
+        PensieveImporter.pullScript(values[0], "2026-01-01 00:00:00", values[1], "/tmp/p.jar", "java");
+        Assert.fail("accepted " + java.util.Arrays.toString(values));
+      } catch (IllegalArgumentException expected) {
+        // The values are pasted into single-quoted shell strings.
+      }
+    }
+  }
+
+  @Test
   public void testRealDumpIfPresent() throws Exception {
     String dump = System.getProperty("helixsim.pensieveDump");
     if (dump == null || !Files.isDirectory(Paths.get(dump))) {

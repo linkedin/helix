@@ -60,6 +60,17 @@ public class TestConditionAndExit {
     Assert.assertEquals(Condition.parse("(a.b < 1 or c >= 2) and not d == 3").stats().toString(), "[a.b, c, d]");
   }
 
+  @Test(expectedExceptions = IllegalArgumentException.class,
+      expectedExceptionsMessageRegExp = ".*stableFor must be at least 1.*")
+  public void testRejectsStableForZero() {
+    Map<String, Object> exit = new HashMap<>();
+    exit.put("stableFor", 0);
+    Map<String, Object> scenario = new HashMap<>();
+    scenario.put("name", "never-stable");
+    scenario.put("exit", exit);
+    org.apache.helix.sim.scenario.ScenarioLoader.fromMap(scenario);
+  }
+
   @Test(expectedExceptions = IllegalArgumentException.class)
   public void testRejectsSingleEquals() {
     Condition.parse("a = 1");

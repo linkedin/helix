@@ -45,9 +45,10 @@ import org.apache.helix.sim.util.Json;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 
 /**
- * Copies a cluster through helix-rest read endpoints. helix-rest does not expose WAGED assignment
- * metadata, so the baseline and best possible start from the served layout (flagged in the manifest).
- * Current states come from the external views unless per-instance current states are requested.
+ * Copies a cluster through helix-rest read endpoints. It does not read the WAGED assignments yet
+ * (newer helix-rest serves them under {@code /clusters/{c}/wagedAssignment}), so the baseline and best
+ * possible start from the served layout (flagged in the manifest). Current states come from the
+ * external views unless per-instance current states are requested.
  */
 public class RestSource {
   private final String _base;

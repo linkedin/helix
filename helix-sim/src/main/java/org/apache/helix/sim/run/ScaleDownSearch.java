@@ -235,6 +235,8 @@ class ScaleDownSearch {
       boundKeys.remove(_scaling.key);
     }
     int bound = capacityBound(order, nodes, startStats, boundKeys, new TreeSet<>(_dropFirst));
+    // False when the timeout stopped the search before it found the answer.
+    boolean finished = true;
     if (zero.feasible) {
       best = zero;
       if ("linear".equals(_spec.method)) {
@@ -246,6 +248,7 @@ class ScaleDownSearch {
           }
           best = probe;
         }
+        finished = firstFailure != null || best.k + _spec.step > maxK;
       } else if (maxK > 0) {
         // Invariant: low is feasible; high is infeasible, or maxK + 1 while no failure has been seen.
         int low = 0;
@@ -285,6 +288,7 @@ class ScaleDownSearch {
             firstFailure = probe;
           }
         }
+        finished = high - low <= 1;
       }
     } else {
       firstFailure = zero;
@@ -407,7 +411,7 @@ class ScaleDownSearch {
       result.end = best.stats;
       _output.nodes(variant.name, probes.size(), best.nodes.values(), collector.keys());
     }
-    if (overTime(start) && verdict.status == Verdict.Status.PASS) {
+    if (!finished && verdict.status == Verdict.Status.PASS) {
       verdict = Verdict.fail(probes.size(), "timeout " + Durations.format(_scenario.exit.timeoutMillis)
           + " before the search finished; best so far: " + reason);
     }
@@ -449,7 +453,7 @@ class ScaleDownSearch {
       probe.stats.put("capacity.resized." + _scaling.key, resized);
     }
     if (probe.feasible && !"none".equals(_zoneLoss)) {
-      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes).entrySet()) {
+      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneLoss).entrySet()) {
         Probe check = evaluate(base, settings, removed, ZoneEvent.LOSS, zone.getValue(), startLayout,
             reference != null ? reference : probe);
         check.lostZone = zone.getKey();
@@ -464,7 +468,7 @@ class ScaleDownSearch {
       probe.stats.put("zoneLoss.checked", probe.zoneLossResults.size());
     }
     if (probe.feasible && !"none".equals(_zoneOutage)) {
-      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes).entrySet()) {
+      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneOutage).entrySet()) {
         Probe check = evaluate(base, settings, removed, ZoneEvent.OUTAGE, zone.getValue(), startLayout,
             reference != null ? reference : probe);
         check.lostZone = zone.getKey();
@@ -501,20 +505,21 @@ class ScaleDownSearch {
   }
 
   /**
-   * @return the zones a zone-loss check takes out, with their serving instances: every zone, or the
-   *         one with the most capacity on the focus key (the biggest loss)
+   * @param mode the check's setting: {@code every} or {@code largest}
+   * @return the zones a zone check takes out, with their serving instances: every zone, or the one
+   *         with the most capacity on the focus key (the biggest loss)
    */
-  private Map<String, List<String>> zonesToLose(Map<String, NodeStats> nodes) {
+  private Map<String, List<String>> zonesToLose(Map<String, NodeStats> nodes, String mode) {
     Map<String, List<String>> zones = new TreeMap<>(RemovalOrder.ZONE_ORDER);
     Map<String, Long> capacity = new TreeMap<>(RemovalOrder.ZONE_ORDER);
     for (NodeStats node : nodes.values()) {
       if (node.serving) {
         String zone = node.zone == null ? "(none)" : node.zone;
         zones.computeIfAbsent(zone, z -> new ArrayList<>()).add(node.instance);
-        capacity.merge(zone, (long) node.capacity.getOrDefault(_focusKey, 0), Long::sum);
+        capacity.merge(zone, _focusKey == null ? 0L : (long) node.capacity.getOrDefault(_focusKey, 0), Long::sum);
       }
     }
-    if ("every".equals(_zoneLoss) || zones.isEmpty()) {
+    if ("every".equals(mode) || zones.isEmpty()) {
       return zones;
     }
     String largest = Collections.max(zones.keySet(), Comparator.comparingLong((String z) -> capacity.get(z))

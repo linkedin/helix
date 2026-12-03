@@ -67,6 +67,11 @@ public class SwappableAlgorithm implements RebalanceAlgorithm {
     return _delegate.calculate(clusterModel);
   }
 
+  /** The algorithm in use, for tests. */
+  RebalanceAlgorithm delegate() {
+    return _delegate;
+  }
+
   private void recordBlocking(HardConstraint.Type type) {
     synchronized (_blocking) {
       _blocking.merge(type.name(), 1L, Long::sum);

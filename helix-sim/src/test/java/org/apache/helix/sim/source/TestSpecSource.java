@@ -109,6 +109,33 @@ public class TestSpecSource {
     Assert.assertNull(collector.focusKey());
   }
 
+  @Test
+  public void testExplicitPlacementSpreadsZonesOnUnevenZones() throws Exception {
+    // 8 instances in 3 zones (3, 3 and 2): every partition still gets one replica per zone.
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_UNEVEN_ZONES", 8, true,
+        TestClusters.map("name", "semi", "partitions", 12, "replicas", 3, "rebalancer", "semi-auto"),
+        TestClusters.map("name", "custom", "partitions", 12, "replicas", 3, "rebalancer", "customized")));
+    Map<String, IdealState> idealStates = state.getIdealStates();
+    Map<String, Integer> tops = new java.util.TreeMap<>();
+    for (String resource : new String[]{"semi", "custom"}) {
+      IdealState idealState = idealStates.get(resource);
+      for (String partition : idealState.getPartitionSet()) {
+        List<String> replicas = resource.equals("semi") ? idealState.getPreferenceList(partition)
+            : new java.util.ArrayList<>(idealState.getInstanceStateMap(partition).keySet());
+        Assert.assertEquals(replicas.size(), 3, partition + " " + replicas);
+        Assert.assertEquals(replicas.stream().map(i -> state.getInstanceConfig(i).getDomainAsMap().get("zone"))
+            .distinct().count(), 3, partition + " " + replicas);
+        if (resource.equals("semi")) {
+          tops.merge(replicas.get(0), 1, Integer::sum);
+        }
+      }
+    }
+    // The first (top-state) replica rotates over the zones and over each zone's instances.
+    Assert.assertEquals(tops.size(), 8, tops.toString());
+    // A generated cluster records its generation time, so its offline and disable times have a fixed age.
+    Assert.assertNotNull(state.getManifest().capturedAtMillis);
+  }
+
   @Test(expectedExceptions = IllegalArgumentException.class,
       expectedExceptionsMessageRegExp = ".*WAGED resources need cluster capacityKeys.*")
   public void testWagedResourceNeedsCapacity() throws Exception {

@@ -420,6 +420,9 @@ public final class ScenarioLoader {
           break;
         case "stableFor":
           scenario.exit.stableFor = ((Number) value).intValue();
+          if (scenario.exit.stableFor < 1) {
+            throw new IllegalArgumentException("exit.stableFor must be at least 1");
+          }
           break;
         case "minRounds":
           scenario.exit.minRounds = ((Number) value).intValue();

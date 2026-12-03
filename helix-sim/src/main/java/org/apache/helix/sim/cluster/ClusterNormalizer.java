@@ -192,7 +192,10 @@ public final class ClusterNormalizer {
     }
     Map<String, ResourceConfig> resourceConfigs = state.getResourceConfigs();
     Map<String, ?> models = state.getStateModelDefs();
-    for (IdealState idealState : simulated.values()) {
+    // Other resources are the controller's business: it skips one it cannot compute and keeps its
+    // replicas, and so do the engines. Only WAGED resources, which the WAGED rebalancer computes
+    // together, must be well formed.
+    for (IdealState idealState : waged.values()) {
       String resource = idealState.getResourceName();
       if (!models.containsKey(idealState.getStateModelDefRef())) {
         problems.add("Resource " + resource + " uses unknown state model "
@@ -200,9 +203,6 @@ public final class ClusterNormalizer {
       }
       if (idealState.getPartitionSet().isEmpty()) {
         problems.add("Resource " + resource + " has no partitions in its ideal state");
-      }
-      if (!waged.containsKey(resource)) {
-        continue;
       }
       for (String partition : idealState.getPartitionSet()) {
         try {

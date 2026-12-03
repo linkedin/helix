@@ -403,6 +403,52 @@ public class TestScaleDownSearch {
     Assert.assertEquals(noDelayStrict.search.get("outageCriterion"), "custom");
   }
 
+  @Test
+  public void testZoneOutageOnEveryZone() throws Exception {
+    // As in testZoneOutageWithinTheDelayWindow (MIN_ACTIVE_REPLICAS 2: 6 removable), but each feasible
+    // probe takes every zone down in turn, not only the largest.
+    Scenario scenario = scenario(String.join("\n",
+        "name: zone-outage-every",
+        "search:",
+        "  removeNodes: {strategy: mz-balanced}",
+        "  tolerateZoneOutage: every",
+        "variants:",
+        "  outage: {}"));
+    Runner.VariantResult result = run(SpecSource.build(outageSpec("TEST_OUTAGE_EVERY", 2, true)), scenario,
+        Files.createTempDirectory("helix-sim-outage")).get("outage");
+    Assert.assertEquals(result.search.get("maxRemovable"), 6, result.search.toString());
+    Assert.assertEquals(result.end.get("zoneOutage.checked"), 5, result.end.toString());
+  }
+
+  @Test
+  public void testRemovalOrdersWithoutCapacityKeys() throws Exception {
+    // No capacity keys: zones compare by instance count and instances by replica count. 7 instances in
+    // 3 zones, so one zone has 3.
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_ORDER_COUNTS", 7, false,
+        TestClusters.map("name", "crush", "partitions", 12, "replicas", 3, "rebalancer", "delayed-auto",
+            "strategy", "crush-ed")));
+    Map<String, NodeStats> nodes = new StatsCollector(state, null).nodes(state.getServedLayout());
+    List<String> all = new ArrayList<>(nodes.keySet());
+    for (RemovalOrder.Strategy strategy : RemovalOrder.Strategy.values()) {
+      List<String> order = RemovalOrder.order(strategy, all, nodes, null, new Random(1));
+      Assert.assertEquals(new HashSet<>(order), new HashSet<>(all), strategy.label());
+    }
+    Map<String, Integer> sizes = RemovalOrder.countByZone(all, nodes);
+    String largest = java.util.Collections.max(sizes.keySet(), java.util.Comparator.comparingInt(sizes::get));
+    Assert.assertEquals(sizes.get(largest).intValue(), 3, sizes.toString());
+    List<String> flatten = RemovalOrder.order(RemovalOrder.Strategy.MZ_FLATTEN, all, nodes, null, new Random(1));
+    Assert.assertEquals(RemovalOrder.zone(nodes, flatten.get(0)), largest, flatten.toString());
+    // The balanced order always takes from a zone with the most instances left.
+    List<String> balanced = RemovalOrder.order(RemovalOrder.Strategy.MZ_BALANCED, all, nodes, null, new Random(1));
+    for (int k = 0; k <= balanced.size(); k++) {
+      Map<String, Integer> removed = RemovalOrder.countByZone(balanced.subList(0, k), nodes);
+      List<Integer> left = new ArrayList<>();
+      sizes.forEach((zone, size) -> left.add(size - removed.getOrDefault(zone, 0)));
+      Assert.assertTrue(java.util.Collections.max(left) - java.util.Collections.min(left) <= 1,
+          "after " + k + ": " + left + " " + balanced);
+    }
+  }
+
   private static Map<String, Object> outageSpec(String name, int minActive, boolean delay) {
     Map<String, Object> spec = spec(name, 15, 5);
     @SuppressWarnings("unchecked")

@@ -22,6 +22,7 @@ package org.apache.helix.sim.engine;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongUnaryOperator;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import org.apache.helix.constants.InstanceConstants;
@@ -122,30 +123,42 @@ public final class StateOps {
     if (delta == 0) {
       return;
     }
+    mapTimestamps(state, time -> time + delta);
+  }
+
+  /**
+   * Applies {@code mapping} to every timestamp the controller compares with its clock: instance
+   * enable times, instance operation times and maintenance expiries, offline times, and the last
+   * on-demand rebalance time. Unset (non-positive) values stay as they are.
+   */
+  public static void mapTimestamps(ClusterState state, LongUnaryOperator mapping) {
     for (String instance : state.getInstanceNames()) {
       ZNRecord record = state.get(ClusterState.instanceConfigPath(instance));
-      shiftLong(record, HELIX_ENABLED_TIMESTAMP, delta);
-      shiftLong(record, MAINTENANCE_UNTIL, delta);
+      mapLong(record, HELIX_ENABLED_TIMESTAMP, mapping);
+      mapLong(record, MAINTENANCE_UNTIL, mapping);
       List<String> operations = record.getListField(INSTANCE_OPERATIONS);
       if (operations != null) {
-        List<String> shifted = new ArrayList<>();
+        List<String> mapped = new ArrayList<>();
         for (String operation : operations) {
-          shifted.add(shiftOperationTimestamp(operation, delta));
+          mapped.add(mapOperationTimestamp(operation, mapping));
         }
-        record.setListField(INSTANCE_OPERATIONS, shifted);
+        record.setListField(INSTANCE_OPERATIONS, mapped);
       }
       ZNRecord history = state.get(ClusterState.historyPath(instance));
       if (history != null) {
-        shiftLong(history, LAST_OFFLINE_TIME, delta);
+        mapLong(history, LAST_OFFLINE_TIME, mapping);
       }
     }
     ZNRecord clusterConfig = state.get(ClusterState.clusterConfigPath(state.getClusterName()));
     if (clusterConfig != null) {
-      shiftLong(clusterConfig, LAST_ON_DEMAND, delta);
+      mapLong(clusterConfig, LAST_ON_DEMAND, mapping);
     }
   }
 
-  private static void shiftLong(ZNRecord record, String field, long delta) {
+  private static void mapLong(ZNRecord record, String field, LongUnaryOperator mapping) {
+    if (record == null) {
+      return;
+    }
     String value = record.getSimpleField(field);
     if (value == null) {
       return;
@@ -153,14 +166,14 @@ public final class StateOps {
     try {
       long time = Long.parseLong(value.trim());
       if (time > 0) {
-        record.setSimpleField(field, String.valueOf(time + delta));
+        record.setSimpleField(field, String.valueOf(mapping.applyAsLong(time)));
       }
     } catch (NumberFormatException ignored) {
       // Leave unparsable values alone.
     }
   }
 
-  private static String shiftOperationTimestamp(String serialized, long delta) {
+  private static String mapOperationTimestamp(String serialized, LongUnaryOperator mapping) {
     try {
       Map<String, String> properties =
           Json.MAPPER.readValue(serialized, new TypeReference<Map<String, String>>() {
@@ -169,7 +182,7 @@ public final class StateOps {
       if (timestamp != null) {
         long time = Long.parseLong(timestamp);
         if (time > 0) {
-          properties.put("TIMESTAMP", String.valueOf(time + delta));
+          properties.put("TIMESTAMP", String.valueOf(mapping.applyAsLong(time)));
         }
       }
       return Json.MAPPER.writeValueAsString(properties);

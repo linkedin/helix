@@ -340,6 +340,12 @@ public final class PensieveImporter {
         throw new IOException("Bundled pull script not found");
       }
       String template = new String(readAll(in), StandardCharsets.UTF_8);
+      // The values land inside single quotes in a shell script: refuse anything that could end them.
+      org.apache.helix.sim.cluster.ClusterState.checkName(cluster);
+      checkScriptValue("--time", time);
+      checkScriptValue("--backup-dir", ensemblePath);
+      checkScriptValue("--jar", jar);
+      checkScriptValue("--java", java);
       Map<String, String> values = new LinkedHashMap<>();
       values.put("@CLUSTER@", cluster);
       values.put("@TIME@", time);
@@ -350,6 +356,12 @@ public final class PensieveImporter {
         template = template.replace(entry.getKey(), entry.getValue());
       }
       return template;
+    }
+  }
+
+  private static void checkScriptValue(String option, String value) {
+    if (value == null || value.isEmpty() || value.matches("(?s).*['\\n\\r\\x00].*")) {
+      throw new IllegalArgumentException(option + " must be non-empty, without quotes or line breaks");
     }
   }
 

@@ -37,9 +37,10 @@ builds the package on first use, and sets `JAVA_HOME`.
 
 1. **Pick the cluster source.** Ask only if it is not clear from the request.
    - helix-rest: `scripts/helix-sim setup --from rest --url <base before /clusters> --cluster <NAME>`
-     (add `--header 'Name: value'` for auth). helix-rest has no WAGED baseline/best possible, so the
-     report flags that the first rounds start from the served layout.
-   - Pensieve (full fidelity, includes the WAGED assignments): generate the pod script with
+     (add `--header 'Name: value'` for auth). The REST source does not read the WAGED baseline and
+     best possible yet, so the report flags that the first rounds start from the served layout.
+   - Pensieve (includes the WAGED assignments; set `INCLUDE_INSTANCES=1` when running the script
+     for participant history and current states): generate the pod script with
      `scripts/helix-sim pensieve-script --cluster <NAME> --time 'YYYY-MM-DD HH:MM:SS' --backup-dir <dir> -o pull.sh`,
      run it where the backups are (copy the Pensieve jar and the script in, run, copy
      `/tmp/helix-sim-pull-<NAME>.tgz` back, untar), then
@@ -175,7 +176,8 @@ exit:
   stableFor: 2                 # consecutive rounds; without until it means "nothing moved"
   failIf: "violations.capacity > 0"
   minRounds: 4                 # default: the last event's round
-  maxRounds: 30                # without until/stableFor the run is exactly maxRounds rounds and passes
+  maxRounds: 30                # without until/stableFor the run is exactly maxRounds rounds and passes;
+                               # events or minRounds after it are rejected
   timeout: 20m                 # wall clock
   maxSimTime: 3d               # virtual time
   failOnRebalanceFailure: true
@@ -192,7 +194,8 @@ Events: `disable`, `enable`, `setOperation {nodes, operation}`, `kill`, `revive`
 Node selectors: a name or list, `all`, `hottest-top:N`, `hottest-all:N`, `random:N`, `zone:<z>`,
 `re:<regex>`, `previously-disabled`, `previously-killed`, the removal orders `mz-balanced:N`,
 `mz-tightest:N`, `mz-single:N`, `least-loaded:N`, `most-loaded:N` (serving instances only), or
-`{pick, count, key, zone, names}`.
+`{pick, count, key, zone, names, pattern}` (without `pick`, `names`, `zone` or `pattern` decides;
+`count` and `key` need a `pick`).
 
 A scale-down search replaces `events` and `exit` (except `timeout`) with a `search` block:
 

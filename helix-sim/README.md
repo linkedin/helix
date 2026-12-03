@@ -38,7 +38,7 @@ open ~/.helix-sim/runs/SIM_SMALL-*/report.html
 | `setup --from folder --path PATH` | Opens copied data: a cluster folder, a Pensieve dump folder, or a legacy single-file snapshot |
 | `setup --from rest --url BASE --cluster NAME` | Copies a cluster through helix-rest (`BASE` is the URL part before `/clusters`); `--current-states` fetches per-instance current states instead of deriving them from external views; `--header 'Name: value'` for auth |
 | `setup --from pensieve --dump DIR` | Imports a Pensieve pull (see `pensieve-script`), including the WAGED baseline and best possible |
-| `pensieve-script --cluster NAME --time 'YYYY-MM-DD HH:MM:SS'` | Prints the pod-side pull script for a ZooKeeper backup pod |
+| `pensieve-script --cluster NAME --time 'YYYY-MM-DD HH:MM:SS' --backup-dir DIR` | Prints the pod-side pull script for a ZooKeeper backup pod |
 | `inspect DIR` | Stats of the cluster as it is, with no simulation |
 | `run DIR --scenario FILE\|preset:NAME` | Runs every variant of a scenario; `--mode local` for a real local cluster; `-j N` runs variants in parallel |
 | `report RUN_DIR` | Re-renders the reports from the raw results |

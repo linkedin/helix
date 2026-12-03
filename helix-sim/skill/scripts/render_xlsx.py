@@ -13,6 +13,7 @@ Needs openpyxl. If it is missing:
 import csv
 import json
 import os
+import re
 import sys
 
 try:
@@ -146,7 +147,8 @@ def main():
                 cell.fill = fill
 
     for v in variants[:5]:
-        path = os.path.join(run_dir, f"nodes_{v['name']}_{v['rounds']}.csv".replace("/", "_"))
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", v["name"])  # as RunOutput.safe
+        path = os.path.join(run_dir, f"nodes_{safe}_{v['rounds']}.csv")
         if not os.path.exists(path):
             continue
         with open(path) as handle:

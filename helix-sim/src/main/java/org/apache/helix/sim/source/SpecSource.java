@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -93,8 +94,11 @@ public final class SpecSource {
     ClusterState state = new ClusterState(name);
     Manifest manifest = state.getManifest();
     manifest.source = "spec";
-    manifest.capturedAtMillis = null;
-    manifest.capturedAt = java.time.Instant.now().toString();
+    // The generation time is the cluster's capture time: the engines start their clock there, so the
+    // offline and disable times stamped below keep the same age however long after setup a run starts.
+    long generated = System.currentTimeMillis();
+    manifest.capturedAtMillis = generated;
+    manifest.capturedAt = java.time.Instant.ofEpochMilli(generated).toString();
 
     ClusterConfig config = new ClusterConfig(name);
     // Capacity is WAGED's input; a cluster without WAGED resources may leave it out.
@@ -290,32 +294,11 @@ public final class SpecSource {
         partitionNames.forEach(p -> idealState.setPreferenceList(p, new ArrayList<>()));
         break;
       case "semi-auto":
-      case "customized": {
-        List<String> order = zoneInterleaved(state, idealState.getInstanceGroupTag());
-        if (order.isEmpty()) {
-          throw new IllegalArgumentException("Resource " + resource + ": no instances to place it on");
-        }
-        StateModelDefinition definition = state.getStateModelDefs().get(model);
-        List<String> states = new ArrayList<>();
-        definition.getStateCountMap(order.size(), replicas)
-            .forEach((st, count) -> states.addAll(Collections.nCopies(count, st)));
+      case "customized":
         idealState.setRebalanceMode(rebalancer.equals("semi-auto") ? IdealState.RebalanceMode.SEMI_AUTO
             : IdealState.RebalanceMode.CUSTOMIZED);
-        for (int p = 0; p < partitions; p++) {
-          List<String> preference = new ArrayList<>();
-          for (int r = 0; r < Math.min(replicas, order.size()); r++) {
-            preference.add(order.get((p + r) % order.size()));
-          }
-          if (rebalancer.equals("semi-auto")) {
-            idealState.setPreferenceList(partitionNames.get(p), preference);
-          } else {
-            for (int r = 0; r < preference.size() && r < states.size(); r++) {
-              idealState.setPartitionState(partitionNames.get(p), preference.get(r), states.get(r));
-            }
-          }
-        }
+        placeExplicitly(state, idealState, 0, partitions);
         break;
-      }
       case "user-defined":
         idealState.setRebalanceMode(IdealState.RebalanceMode.USER_DEFINED);
         if (spec.get("class") == null) {
@@ -406,7 +389,7 @@ public final class SpecSource {
     }
   }
 
-  /** Random placement on enabled live instances, spreading replicas across zones where possible. */
+  /** Random placement on enabled live instances (with the resource's tag, if any), ignoring zones. */
   private static void randomPlacement(ClusterState state, Random random) {
     List<String> nodes = new ArrayList<>();
     state.getInstanceConfigs().forEach((name, config) -> {
@@ -418,13 +401,16 @@ public final class SpecSource {
     Map<String, Map<String, Map<String, String>>> layout = new TreeMap<>();
     state.getSimulatedIdealStates().forEach((resource, idealState) -> {
       StateModelDefinition model = models.get(idealState.getStateModelDefRef());
-      int replicas = idealState.getReplicaCount(nodes.size());
+      String tag = idealState.getInstanceGroupTag();
+      List<String> candidates = new ArrayList<>(nodes);
+      candidates.removeIf(n -> tag != null && !state.getInstanceConfig(n).containsTag(tag));
+      int replicas = idealState.getReplicaCount(candidates.size());
       List<String> states = new ArrayList<>();
-      model.getStateCountMap(nodes.size(), replicas)
+      model.getStateCountMap(candidates.size(), replicas)
           .forEach((st, count) -> states.addAll(Collections.nCopies(count, st)));
       Map<String, Map<String, String>> partitions = new TreeMap<>();
       for (String partition : idealState.getPartitionSet()) {
-        List<String> shuffled = new ArrayList<>(nodes);
+        List<String> shuffled = new ArrayList<>(candidates);
         Collections.shuffle(shuffled, random);
         Map<String, String> replicaMap = new TreeMap<>();
         for (int i = 0; i < Math.min(states.size(), shuffled.size()); i++) {
@@ -458,34 +444,104 @@ public final class SpecSource {
   }
 
   /**
-   * @return assignable instances (with the tag, if given), ordered so that neighbours are in
-   *         different fault zones: the first instance of each zone, then the second, and so on
+   * Fills partitions {@code from} to {@code to - 1} (named {@code <resource>_<p>}) of a SEMI_AUTO or
+   * CUSTOMIZED resource: preference lists, or state maps with the state model's state counts. Each
+   * replica goes to a fault zone the partition does not use yet while there is one, picking the zone
+   * with the fewest replicas per instance (top states for the first replica), and then to that zone's
+   * instance with the fewest; partitions the resource already has count. Only assignable instances
+   * with the resource's tag, if any, are used.
    */
-  private static List<String> zoneInterleaved(ClusterState state, String tag) {
+  public static void placeExplicitly(ClusterState state, IdealState idealState, int from, int to) {
+    String resource = idealState.getResourceName();
+    String tag = idealState.getInstanceGroupTag();
     String faultZoneType = state.getClusterConfig().getFaultZoneType();
     Map<String, List<String>> byZone = new TreeMap<>();
+    Map<String, String> zoneOf = new HashMap<>();
     state.getInstanceConfigs().forEach((name, config) -> {
       if (!config.isAssignable() || (tag != null && !config.containsTag(tag))) {
         return;
       }
       String zone = faultZoneType == null ? name : config.getDomainAsMap().getOrDefault(faultZoneType, name);
       byZone.computeIfAbsent(zone, z -> new ArrayList<>()).add(name);
+      zoneOf.put(name, zone);
     });
     byZone.values().forEach(Collections::sort);
-    List<String> order = new ArrayList<>();
-    for (int i = 0; ; i++) {
-      boolean added = false;
-      for (List<String> zone : byZone.values()) {
-        if (i < zone.size()) {
-          order.add(zone.get(i));
-          added = true;
+    int instances = zoneOf.size();
+    if (instances == 0) {
+      throw new IllegalArgumentException("Resource " + resource + ": no instances to place it on");
+    }
+    List<String> zones = new ArrayList<>(byZone.keySet());
+    int replicas = Math.min(idealState.getReplicaCount(instances), instances);
+    StateModelDefinition model = state.getStateModelDefs().get(idealState.getStateModelDefRef());
+    List<String> states = new ArrayList<>();
+    model.getStateCountMap(instances, replicas).forEach((st, count) -> states.addAll(Collections.nCopies(count, st)));
+    boolean customized = idealState.getRebalanceMode() == IdealState.RebalanceMode.CUSTOMIZED;
+    Map<String, Integer> tops = new HashMap<>();
+    Map<String, Integer> hosted = new HashMap<>();
+    Map<String, Integer> zoneTops = new HashMap<>();
+    Map<String, Integer> zoneHosted = new HashMap<>();
+    for (String partition : idealState.getPartitionSet()) {
+      Map<String, String> map = idealState.getInstanceStateMap(partition);
+      List<String> list = idealState.getPreferenceList(partition);
+      List<String> holders = customized ? (map == null ? Collections.emptyList() : new ArrayList<>(map.keySet()))
+          : (list == null ? Collections.emptyList() : list);
+      for (int r = 0; r < holders.size(); r++) {
+        String instance = holders.get(r);
+        String zone = zoneOf.get(instance);
+        if (zone == null) {
+          continue;
+        }
+        hosted.merge(instance, 1, Integer::sum);
+        zoneHosted.merge(zone, 1, Integer::sum);
+        if (customized ? model.getTopState().equals(map.get(instance)) : r == 0) {
+          tops.merge(instance, 1, Integer::sum);
+          zoneTops.merge(zone, 1, Integer::sum);
         }
       }
-      if (!added) {
-        return order;
+    }
+    for (int p = from; p < to; p++) {
+      final int index = p;
+      List<String> preference = new ArrayList<>();
+      while (preference.size() < replicas) {
+        final boolean top = preference.isEmpty();
+        List<String> open = new ArrayList<>();
+        List<String> unused = new ArrayList<>();
+        for (String zone : zones) {
+          if (byZone.get(zone).stream().anyMatch(i -> !preference.contains(i))) {
+            open.add(zone);
+            if (preference.stream().noneMatch(i -> zoneOf.get(i).equals(zone))) {
+              unused.add(zone);
+            }
+          }
+        }
+        Map<String, Integer> zoneLoad = top ? zoneTops : zoneHosted;
+        final String zone = Collections.min(unused.isEmpty() ? open : unused,
+            Comparator.comparingDouble((String z) -> zoneLoad.getOrDefault(z, 0) / (double) byZone.get(z).size())
+                .thenComparingDouble(z -> zoneHosted.getOrDefault(z, 0) / (double) byZone.get(z).size())
+                .thenComparingInt(z -> Math.floorMod(zones.indexOf(z) - index, zones.size())));
+        String instance = byZone.get(zone).stream().filter(i -> !preference.contains(i))
+            .min(Comparator.comparingInt((String i) -> top ? tops.getOrDefault(i, 0) : 0)
+                .thenComparingInt(i -> hosted.getOrDefault(i, 0)).thenComparing(Comparator.naturalOrder()))
+            .get();
+        preference.add(instance);
+        hosted.merge(instance, 1, Integer::sum);
+        zoneHosted.merge(zone, 1, Integer::sum);
+        if (top) {
+          tops.merge(instance, 1, Integer::sum);
+          zoneTops.merge(zone, 1, Integer::sum);
+        }
+      }
+      String partition = resource + "_" + p;
+      if (customized) {
+        for (int r = 0; r < preference.size() && r < states.size(); r++) {
+          idealState.setPartitionState(partition, preference.get(r), states.get(r));
+        }
+      } else {
+        idealState.setPreferenceList(partition, preference);
       }
     }
   }
+
 
   private static List<String> pick(Object spec, List<String> instances, Random random) {
     if (spec == null) {

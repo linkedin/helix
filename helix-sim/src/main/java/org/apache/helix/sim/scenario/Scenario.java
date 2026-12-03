@@ -182,8 +182,8 @@ public class Scenario {
           : text.equals(SERVING_OUTAGE_FEASIBLE) ? "serving" : "custom";
     }
     /**
-     * When a zone outage counts as survived: by default WAGED does not fail and every partition keeps its
-     * minimum active replicas on instances that are up.
+     * When a zone outage counts as survived: by default every partition keeps its minimum active replicas
+     * on instances that are up. Add {@code rebalanceFailures == 0} to also require that WAGED does not fail.
      */
     public org.apache.helix.sim.run.Condition outageFeasibleIf =
         org.apache.helix.sim.run.Condition.parse(DEFAULT_OUTAGE_FEASIBLE);

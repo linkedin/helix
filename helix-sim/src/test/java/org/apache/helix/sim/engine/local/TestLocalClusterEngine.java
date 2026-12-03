@@ -83,6 +83,16 @@ public class TestLocalClusterEngine {
       Assert.assertFalse(engine.state().getBestPossible().values().stream()
           .flatMap(p -> p.values().stream()).anyMatch(r -> r.containsKey("node_0")));
       assertServed(engine.state(), "node_0");
+
+      // An added instance gets its INSTANCES subtree, so its participant can join.
+      org.apache.helix.sim.scenario.EventSpec add = new org.apache.helix.sim.scenario.EventSpec();
+      add.kind = "addNode";
+      add.args = TestClusters.map("count", 1, "like", "node_1");
+      org.apache.helix.sim.scenario.Events.apply(add, new org.apache.helix.sim.scenario.Events.Context(engine, 1, "CU"));
+      RoundResult added = engine.runRound(3);
+      Assert.assertTrue(added.settled, added.notes.toString());
+      Assert.assertEquals(engine.participants().size(), 6);
+      Assert.assertNotNull(engine.state().get(ClusterState.liveInstancePath("added_000")));
     }
   }
 
@@ -96,10 +106,16 @@ public class TestLocalClusterEngine {
     for (long compression : new long[]{1, 2}) {
       ClusterState copy = state.copy();
       copy.get(path).setSimpleField("HELIX_ENABLED_TIMESTAMP", String.valueOf(captured - 600_000L));
+      // A maintenance that ends after the capture keeps (compressed) the time it had left.
+      copy.get(path).setSimpleField("INSTANCE_OPERATION_MAINTENANCE_UNTIL_MS", String.valueOf(captured + 600_000L));
       LocalCluster.rebaseTimestamps(copy, compression);
       long rebased = Long.parseLong(copy.get(path).getSimpleField("HELIX_ENABLED_TIMESTAMP"));
       long expected = System.currentTimeMillis() - 600_000L / compression;
       Assert.assertTrue(Math.abs(rebased - expected) < 5_000, "compression " + compression + ": " + (expected - rebased));
+      long until = Long.parseLong(copy.get(path).getSimpleField("INSTANCE_OPERATION_MAINTENANCE_UNTIL_MS"));
+      long expectedUntil = System.currentTimeMillis() + 600_000L / compression;
+      Assert.assertTrue(Math.abs(until - expectedUntil) < 5_000,
+          "compression " + compression + ": " + (expectedUntil - until));
     }
   }
 

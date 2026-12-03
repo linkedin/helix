@@ -398,7 +398,7 @@ public final class StatsCollector {
             hasTop |= replica.getValue().equals(top);
           }
         }
-        if (!hasTop) {
+        if (!hasTop && top != null) {
           missingTop++;
         }
         if (hostingCount < Math.min(replicas, servingCount)) {
@@ -429,38 +429,37 @@ public final class StatsCollector {
         Map<String, String> now = partition.getValue();
         Map<String, String> then = before.getOrDefault(partition.getKey(), Collections.emptyMap());
         Set<String> holdersBefore = new HashSet<>();
-        String topBefore = null;
+        Set<String> topBefore = new HashSet<>();
         for (Map.Entry<String, String> replica : then.entrySet()) {
           if (hosting(model, replica.getValue())) {
             holdersBefore.add(replica.getKey());
             if (replica.getValue().equals(top)) {
-              topBefore = replica.getKey();
+              topBefore.add(replica.getKey());
             }
           }
         }
-        String topNow = null;
+        // Sets, not one instance per partition: some state models (OnlineOffline) have several top-state
+        // replicas per partition. Each top-state replica now is kept, a role swap, or new to its instance.
         for (Map.Entry<String, String> replica : now.entrySet()) {
           if (!hosting(model, replica.getValue())) {
             continue;
           }
-          if (!holdersBefore.contains(replica.getKey())) {
+          String instance = replica.getKey();
+          if (!holdersBefore.contains(instance)) {
             replicasMoved++;
           }
-          if (replica.getValue().equals(top)) {
-            topNow = replica.getKey();
+          if (!replica.getValue().equals(top)) {
+            continue;
           }
-        }
-        if (topNow == null) {
-          continue;
-        }
-        if (topNow.equals(topBefore)) {
-          kept++;
-        } else {
-          topMoves++;
-          if (holdersBefore.contains(topNow)) {
-            roleSwap++;
+          if (topBefore.contains(instance)) {
+            kept++;
           } else {
-            toNonHolder++;
+            topMoves++;
+            if (holdersBefore.contains(instance)) {
+              roleSwap++;
+            } else {
+              toNonHolder++;
+            }
           }
         }
       }
