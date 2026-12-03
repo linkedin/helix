@@ -3,7 +3,7 @@
 | Field       | Value |
 |-------------|-------|
 | **Authors** | sacchoud, Copilot |
-| **Status**  | Implementing (v1 built and validated; see Implementation status) |
+| **Status**  | In Review (built and validated; under review as a stack of PRs, see Implementation Plan) |
 | **Created** | 2026-10-08 |
 | **Updated** | 2026-12-03 |
 | **Modules** | helix-sim (new), helix-core (one additive seam) |
@@ -39,12 +39,12 @@
    - a local folder of already-copied data;
    - a direct spec (nodes, resources, partitions and other configs).
 2. **Runs a scenario of changes in rounds**, in one of two modes:
-   - **dry run**: calls WAGED in-process, the same way the controller pipeline does;
+   - **dry run**: runs the controller's pipeline stages in process, with each resource's own rebalancer (WAGED, DelayedAuto, Auto, SemiAuto, Customized or user-defined);
    - **local cluster**: a real local Helix cluster with embedded ZooKeeper, the real controller and simulated participants.
 3. **Stops on exit criteria**: a number of rounds, a condition, a wall-clock timeout, or a mix.
 4. **Writes an analysis report** (Markdown, HTML or xlsx) with predefined stats for every round and the final verdict.
 
-It turns the one-off tooling built for a top-state skew investigation on production clusters into something any Helix engineer can run.
+It turns the one-off tooling built for a WAGED top-state skew investigation on production clusters into something any Helix engineer can run, for every rebalancer the controller runs. A few analyses are WAGED-specific: root-cause probes for leader skew, WAGED constraint-weight levers, and the scale-down capacity search.
 
 ## Problem Statement
 
@@ -72,6 +72,7 @@ Concrete problems with that workflow:
 
 ### Goals
 
+- **Every rebalancer the controller runs**: WAGED, DelayedAuto, Auto, SemiAuto, Customized and user-defined, through the production stages, never re-implemented.
 - **Local cluster setup** from helix-rest, Pensieve, a local folder, or a direct spec. All four produce one normalized cluster folder.
 - **Two run modes from the same inputs.**
   - Dry run: deterministic, with a target of under 1 minute per round at the largest captured size (356 nodes, 38,556 partitions).
@@ -91,7 +92,6 @@ Concrete problems with that workflow:
 
 - Not a load generator. Participants do not run real storage or real state transitions.
 - No writes to any real cluster, and no automatic tuning or recommendations: v1 reports facts.
-- ~~No dry-run support for non-WAGED rebalancers in v1.~~ Changed on 2026-12-03: both engines run every rebalancer through the production stages. Capacity-weighted stats keep WAGED's view; counts, movement and health cover every resource.
 - No Helix task-framework resources.
 - The skill is not published to a public skills catalog in v1.
 
@@ -477,7 +477,7 @@ per-cluster `TOP_STATE_EVENNESS`, top-state scoring keys and alpha are supported
 `levers` preset. On 2026-12-03 the tool was renamed `helix-sim` (Helix simulation tool) and opened to
 every rebalancer: DelayedAuto, Auto, SemiAuto, Customized and user-defined resources run through the
 production stages next to WAGED ones, generated specs can use any of them, and WAGED-only presets say
-`requires: waged`. 60 of the 61 module tests pass and one is skipped unless a real Pensieve pull is
+`requires: waged`. 64 of the 65 module tests pass and one is skipped unless a real Pensieve pull is
 given; the seam has its own test in helix-core. An overview for users is in
 [helix-sim/ARCHITECTURE.md](../../helix-sim/ARCHITECTURE.md).
 
@@ -552,197 +552,239 @@ public static RebalanceAlgorithm getInstance(
 
 ## Implementation Plan
 
-Phases:
-- **P0, dry-run core:** steps 1 to 8.
-- **P1, sources and skill:** steps 9, 10, 11 and 13.
-- **P2, local cluster:** step 12. It can start in parallel with P1 once step 7 is done.
-- **P3, later:** repeated randomized trials, plugin constraints (see Open Questions) and CI.
+The change is reviewed as a stack of draft PRs, bottom to top. Every step builds and passes its tests on its own;
+the top of the stack is the whole tool. This design doc is its own PR (step 1), independent of the stack.
 
 Package root: `org.apache.helix.sim`, under `helix-sim/src/main/java/org/apache/helix/sim/` (shortened to `.../sim/` below).
+Validation commands run on JDK 11 from the repository root.
 
-Validation commands assume `mvn install -pl helix-core -am -DskipTests` has been run once.
+| Step | Branch | Lines | Depends on |
+|---|---|--:|---|
+| 1 | `sacchoud/helix-sim-01-design-doc` | this doc | none |
+| 2 | `sacchoud/helix-sim-02-explicit-weights` | +133 | none |
+| 3 | `sacchoud/helix-sim-03-cluster-model` | +1745 | step 2 |
+| 4 | `sacchoud/helix-sim-04-stats` | +782 | step 3 |
+| 5 | `sacchoud/helix-sim-05-dry-run-engine` | +2478 | step 4 |
+| 6 | `sacchoud/helix-sim-06-scenario` | +1780 | step 5 |
+| 7 | `sacchoud/helix-sim-07-runner` | +1098 | step 6 |
+| 8 | `sacchoud/helix-sim-08-reports` | +1587 | step 7 |
+| 9 | `sacchoud/helix-sim-09-folder-pensieve` | +777 | step 8 |
+| 10 | `sacchoud/helix-sim-10-rest-source` | +307 | step 9 |
+| 11 | `sacchoud/helix-sim-11-local-cluster` | +1116 | step 10 |
+| 12 | `sacchoud/helix-sim-12-cli` | +1026 | step 11 |
+| 13 | `sacchoud/helix-sim-13-scale-down` | +1690 | step 12 |
+| 14 | `sacchoud/helix-sim-14-docs-skill` | +1151 | step 13 |
 
-### Step 1: Explicit-weights seam in the algorithm factory
+Later work, not in this stack: an asynchronous global-rebalance mode for the dry run, reading WAGED assignments through helix-rest, the single-process participant simulator, `trace`, `--anonymize` and `--scale`.
+
+### Step 1: Design doc
+- **Module**: docs
+- **Branch**: `sacchoud/helix-sim-01-design-doc`
+- **Files**:
+  - `docs/design/002-helix-simulation-tool.md`
+- **What**: This design doc, with the scope (every rebalancer) and this plan.
+- **Depends on**: None
+- **Validation**: documentation only.
+
+### Step 2: Add explicit WAGED constraint weights to the algorithm factory
 - **Module**: helix-core
-- **Files to modify**: `helix-core/src/main/java/org/apache/helix/controller/rebalancer/waged/constraints/ConstraintBasedAlgorithmFactory.java`
-- **Files to create**: `helix-core/src/test/java/org/apache/helix/controller/rebalancer/waged/constraints/TestConstraintBasedAlgorithmFactoryWeights.java`
-- **What**: Add `getInstance(preferences, constraintWeightOverrides)`. Existing callers are unchanged, and the static `MODEL` map is never mutated by the new path.
+- **Branch**: `sacchoud/helix-sim-02-explicit-weights`
+- **Files**:
+  - `helix-core/src/main/java/org/apache/helix/controller/rebalancer/waged/constraints/ConstraintBasedAlgorithmFactory.java`
+  - `helix-core/src/test/java/org/apache/helix/controller/rebalancer/waged/constraints/TestConstraintBasedAlgorithmFactoryWeights.java`
+- **What**: An overload `getInstance(preferences, constraintWeightOverrides)` builds an algorithm with given base weights without touching the static weight map, so variants run side by side in one JVM. Preference multipliers, including `TOP_STATE_EVENNESS`, apply as before.
 - **Depends on**: None
 - **Validation**: `mvn test -pl helix-core -Dtest=TestConstraintBasedAlgorithmFactoryWeights`
 
-### Step 2: Module skeleton, cluster folder and CLI shell
-- **Module**: helix-sim (new), root
-- **Files to modify**: `pom.xml` (add `<module>helix-sim</module>` after `helix-rest`)
-- **Files to create**:
+### Step 3: Module skeleton and the cluster folder
+- **Module**: helix-sim, root
+- **Branch**: `sacchoud/helix-sim-03-cluster-model`
+- **Files**:
   - `helix-sim/pom.xml`
-  - `.../sim/cli/SimCli.java`
   - `.../sim/cluster/ClusterFolder.java`
+  - `.../sim/cluster/ClusterNormalizer.java`
+  - `.../sim/cluster/ClusterState.java`
+  - `.../sim/cluster/Layouts.java`
   - `.../sim/cluster/Manifest.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/cluster/TestClusterFolder.java`
-- **What**: Read, write and validate the ZK-path folder layout (ZNRecord JSON, manifest with hashes). The CLI dispatches subcommands with commons-cli. The build produces a runnable jar with dependencies.
-- **Depends on**: None
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestClusterFolder`
-
-### Step 3: Spec source (cluster from given constraints)
-- **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/source/SpecSource.java`
-  - `.../sim/source/WeightDistribution.java`
-  - `helix-sim/src/main/resources/examples/spec-small.yaml`
-  - `helix-sim/src/test/java/org/apache/helix/sim/source/TestSpecSource.java`
-- **What**: Turn a YAML spec into a cluster folder: seeded distributions, validation of capacity keys and weights, and built-in state models. The initial placement hook is completed in step 5.
+  - `.../sim/scenario/ClusterConfigOverrides.java`
+  - `.../sim/util/Durations.java`
+  - `.../sim/util/Json.java`
+  - `helix-sim/src/main/resources/log4j2.properties`
+  - `helix-sim/src/test/conf/testng.xml`
+  - `test .../sim/TestClusters.java`
+  - `test .../sim/cluster/TestClusterFolder.java`
+  - `pom.xml`
+- **What**: The module and its cluster model: `ClusterState`, the cluster folder (one ZNRecord JSON file per znode, plus a manifest), normalization and validation, and cluster config overrides.
+- **Temporary cuts**: `helix-sim/pom.xml`, `test .../sim/cluster/TestClusterFolder.java` land in a reduced form here and in full in a later step.
 - **Depends on**: Step 2
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestSpecSource`
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestClusterFolder' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 4: Folder source and legacy snapshot converter
+### Step 4: Stats for every resource, capacity-weighted for WAGED
 - **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/source/FolderSource.java`
-  - `.../sim/source/LegacySnapshotConverter.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/source/TestFolderSource.java`
-- **What**: Validate and normalize copied folders, and convert the investigation's single-file snapshots. Test fixtures come from the spec generator, never from production data.
+- **Branch**: `sacchoud/helix-sim-04-stats`
+- **Files**:
+  - `.../sim/stats/Floor.java`
+  - `.../sim/stats/NodeStats.java`
+  - `.../sim/stats/StatsCollector.java`
+  - `test .../sim/stats/TestStatsCollector.java`
+- **What**: Stats for a layout: counts, movement and health for every resource; capacity-weighted loads for WAGED resources; the top-state floor.
 - **Depends on**: Step 3
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestFolderSource`
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestStatsCollector' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 5: Dry-run engine
+### Step 5: Dry-run engine and generated clusters
 - **Module**: helix-sim
-- **Files to create**:
+- **Branch**: `sacchoud/helix-sim-05-dry-run-engine`
+- **Files**:
   - `.../sim/engine/Engine.java`
+  - `.../sim/engine/EngineSettings.java`
   - `.../sim/engine/RoundResult.java`
+  - `.../sim/engine/StateOps.java`
   - `.../sim/engine/dryrun/DryRunEngine.java`
   - `.../sim/engine/dryrun/InMemoryBaseDataAccessor.java`
-  - `.../sim/engine/dryrun/InMemoryAssignmentMetadataStore.java`
   - `.../sim/engine/dryrun/SimWagedRebalancer.java`
-  - `.../sim/engine/dryrun/VirtualClock.java`
-  - `.../sim/engine/dryrun/PassRunner.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/engine/dryrun/TestDryRunEngine.java`
-- **What**: Run the real stages on in-memory data with explicit weights. Transitions are instant; the delay window uses time shifting. Forced pass types and `trace` go through the pass runner. The spec's `cold-start` initial placement is filled in here.
-- **Depends on**: Steps 1 and 4
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestDryRunEngine`. The test covers determinism, the delay window via time shift, and agreement with `HelixUtil.getTargetAssignmentForWagedFullAuto` on a small cluster.
+  - `.../sim/engine/dryrun/SwappableAlgorithm.java`
+  - `.../sim/source/SpecSource.java`
+  - `.../sim/source/WeightDistribution.java`
+  - `test .../sim/engine/dryrun/TestDryRunEngine.java`
+  - `test .../sim/source/TestSpecSource.java`
+- **What**: The dry-run engine (the controller's stages in process, each resource's own rebalancer, the delay window on a virtual clock, forced WAGED passes) and clusters generated from a spec.
+- **Depends on**: Step 4
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestDryRunEngine,TestSpecSource' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 6: Stats catalog
+### Step 6: Scenario model, conditions and exit criteria
 - **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/stats/StatsCatalog.java`
-  - `.../sim/stats/StatsCollector.java`
-  - `.../sim/stats/Floor.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/stats/TestStatsCollector.java`
-- **What**: Compute every stat in the catalog. Hand-computed cases cover:
-  - weight resolution order;
-  - empty nodes counted;
-  - non-capacity keys ignored;
-  - top state taken from the state model.
-- **Depends on**: Step 5
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestStatsCollector`
-
-### Step 7: Scenario, runner and exit criteria
-- **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/scenario/Scenario.java`
-  - `.../sim/scenario/ScenarioLoader.java`
-  - `.../sim/scenario/Event.java`
-  - `.../sim/scenario/Selector.java`
+- **Branch**: `sacchoud/helix-sim-06-scenario`
+- **Files**:
   - `.../sim/run/Condition.java`
   - `.../sim/run/ExitCriteria.java`
-  - `.../sim/run/Runner.java`
   - `.../sim/run/Verdict.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/run/TestCondition.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/run/TestRunner.java`
-- **What**: YAML loading, the event vocabulary, selectors and variants (in parallel). Verdict tests cover:
-  - PASS with `stableFor`;
-  - `minRounds`;
-  - `failIf`;
-  - `maxRounds`;
-  - `timeout` with a fake clock;
-  - `rebalanceFailure` from a forced `CAPACITY_DEFICIT`;
-  - ERROR on invalid input;
-  - exit codes.
+  - `.../sim/scenario/EventSpec.java`
+  - `.../sim/scenario/RemovalOrder.java`
+  - `.../sim/scenario/Scenario.java`
+  - `.../sim/scenario/ScenarioLoader.java`
+  - `test .../sim/run/TestConditionAndExit.java`
+- **What**: The scenario file, the condition grammar, exit criteria and verdicts, and removal orders.
+- **Depends on**: Step 5
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestConditionAndExit' -Dsurefire.failIfNoSpecifiedTests=false`
+
+### Step 7: Events and the round runner
+- **Module**: helix-sim
+- **Branch**: `sacchoud/helix-sim-07-runner`
+- **Files**:
+  - `.../sim/run/RunOutput.java`
+  - `.../sim/run/Runner.java`
+  - `.../sim/scenario/Events.java`
+  - `test .../sim/run/TestScenarioRun.java`
+- **What**: Events and node selectors, and the runner that runs every variant round by round and writes the raw output. Scale-down searches are rejected until step 13.
+- **Temporary cuts**: `.../sim/run/Runner.java`, `test .../sim/run/TestScenarioRun.java` land in a reduced form here and in full in a later step.
 - **Depends on**: Step 6
-- **Validation**: `mvn test -pl helix-sim -Dtest='TestCondition,TestRunner'`
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestScenarioRun' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 8: Raw outputs and Markdown and HTML reports
+### Step 8: Markdown and HTML reports
 - **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/report/RunData.java`
-  - `.../sim/report/MarkdownReport.java`
+- **Branch**: `sacchoud/helix-sim-08-reports`
+- **Files**:
   - `.../sim/report/HtmlReport.java`
-  - `.../sim/report/Svg.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/report/TestReports.java`
-- **What**: Write `run.json`, `rounds.jsonl` and the node CSVs. Render the report sections, with inline SVG charts in HTML.
+  - `.../sim/report/MarkdownReport.java`
+  - `.../sim/report/ReportBuilder.java`
+  - `.../sim/report/ReportContent.java`
+  - `.../sim/report/Reports.java`
+  - `.../sim/report/RunData.java`
+  - `test .../sim/report/TestReports.java`
+- **What**: Markdown and self-contained HTML reports from the raw output, re-renderable without re-running.
 - **Depends on**: Step 7
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestReports`. The test renders a golden small report and checks that the HTML has no external references.
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestReports' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 9: helix-rest source
+### Step 9: Folder, legacy snapshot and Pensieve sources
 - **Module**: helix-sim
-- **Files to create**:
-  - `.../sim/source/RestSource.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/source/TestRestSource.java`
-- **What**: Copy through the read endpoints and synthesize LiveInstances from the `online` list. Set the `seeded-from-current-state` flag. Tests use a JDK `HttpServer` stub that serves recorded fixtures.
-- **Depends on**: Step 4
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestRestSource`
-
-### Step 10: Pensieve import
-- **Module**: helix-sim
-- **Files to create**:
+- **Branch**: `sacchoud/helix-sim-09-folder-pensieve`
+- **Files**:
+  - `.../sim/source/FolderSource.java`
+  - `.../sim/source/LegacySnapshotConverter.java`
   - `.../sim/source/PensieveImporter.java`
-  - `helix-sim/scripts/pensieve-pull.sh.template`
-  - `helix-sim/src/test/java/org/apache/helix/sim/source/TestPensieveImporter.java`
-- **What**: Parse Pensieve output, including the base64 compressed `ASSIGNMENT_METADATA` buckets. Generate the pod-side script; the skill runs it.
-- **Depends on**: Step 4
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestPensieveImporter`
+  - `helix-sim/src/main/resources/scripts/pensieve-pull.sh`
+  - `test .../sim/cluster/TestClusterFolder.java`
+  - `test .../sim/source/TestPensieveImporter.java`
+- **What**: Opening a cluster folder, a Pensieve dump or a legacy snapshot; importing Pensieve dumps with the WAGED assignments; the pod-side pull script.
+- **Depends on**: Step 8
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestClusterFolder,TestPensieveImporter' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 11: Variants, presets and the parity check
+### Step 10: helix-rest source
 - **Module**: helix-sim
-- **Files to create**:
-  - `helix-sim/src/main/resources/presets/rca.yaml`, `levers.yaml`, `rehome.yaml`, `genesis.yaml`, `converge.yaml`
-  - `helix-sim/src/test/java/org/apache/helix/sim/TestPresets.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/TestRcaParity.java`
-- **What**: Encode the investigation's probes and scenarios as presets. The parity test is skipped unless `-Dhelixsim.goldenRoot=<dir>` points at local snapshots and golden values; production data is never committed.
-- **Depends on**: Steps 7, 9 and 10
-- **Validation**: `mvn test -pl helix-sim -Dtest=TestRcaParity -Dhelixsim.goldenRoot=<local dir>`
+- **Branch**: `sacchoud/helix-sim-10-rest-source`
+- **Files**:
+  - `.../sim/source/RestSource.java`
+  - `test .../sim/source/TestRestSource.java`
+- **What**: Copying a cluster through the helix-rest read endpoints.
+- **Depends on**: Step 9
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestRestSource' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 12: Local cluster engine and `up`
+### Step 11: Local-cluster engine
 - **Module**: helix-sim
-- **Files to create**:
+- **Branch**: `sacchoud/helix-sim-11-local-cluster`
+- **Files**:
+  - `.../sim/engine/local/ControllerMain.java`
+  - `.../sim/engine/local/LocalCluster.java`
   - `.../sim/engine/local/LocalClusterEngine.java`
-  - `.../sim/engine/local/EmbeddedZk.java`
-  - `.../sim/engine/local/ClusterLoader.java`
-  - `.../sim/engine/local/ControllerProcess.java`
-  - `.../sim/engine/local/ParticipantSimulator.java`
   - `.../sim/engine/local/SimulatedStateModelFactory.java`
-  - `.../sim/engine/local/SettleWaiter.java`
-  - `.../sim/engine/local/TimeCompression.java`
-  - `.../sim/cli/UpCommand.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/engine/local/TestLocalClusterEngine.java`
-  - `helix-sim/src/test/java/org/apache/helix/sim/engine/TestCrossEngineAgreement.java`
-- **What**:
-  - embedded ZooKeeper;
-  - folder loaded into ZK;
-  - controller in a child JVM with generated weights;
-  - participants (real for 100 instances or fewer, single-process simulator above);
-  - settle detection and time compression;
-  - the `up` command.
-- **Depends on**: Steps 6 and 7
-- **Validation**: `mvn test -pl helix-sim -Dtest='TestLocalClusterEngine,TestCrossEngineAgreement'`
+  - `test .../sim/engine/local/TestLocalClusterEngine.java`
+- **What**: A real local cluster: embedded ZooKeeper, the production controller in a child JVM, simulated participants, settle detection and time compression.
+- **Depends on**: Step 10
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestLocalClusterEngine' -Dsurefire.failIfNoSpecifiedTests=false`
 
-### Step 13: Skill, xlsx renderer and README
+### Step 12: Command line, presets and packaging
 - **Module**: helix-sim
-- **Files to create**:
-  - `helix-sim/skill/SKILL.md`
-  - `helix-sim/skill/scripts/helix-sim` (launcher that builds or locates the jar)
-  - `helix-sim/skill/scripts/render_xlsx.py`
-  - `helix-sim/skill/install.sh`
+- **Branch**: `sacchoud/helix-sim-12-cli`
+- **Files**:
+  - `helix-sim/pom.xml`
+  - `helix-sim/src/main/config/log4j2.properties`
+  - `.../sim/cli/Args.java`
+  - `.../sim/cli/SimCli.java`
+  - `helix-sim/src/main/resources/examples/scenario-small.yaml`
+  - `helix-sim/src/main/resources/examples/spec-small.yaml`
+  - `helix-sim/src/main/resources/presets/converge.yaml`
+  - `helix-sim/src/main/resources/presets/levers.yaml`
+  - `helix-sim/src/main/resources/presets/rca.yaml`
+  - `helix-sim/src/main/resources/presets/rehome.yaml`
+  - `helix-sim/src/main/resources/presets/replay.yaml`
+  - `helix-sim/src/main/resources/presets/restart-all.yaml`
+  - `helix-sim/src/main/resources/presets/scale-down-worst-case.yaml`
+  - `helix-sim/src/main/resources/presets/scale-down.yaml`
+  - `test .../sim/run/TestScenarioRun.java`
+- **What**: The `helix-sim` command line, the presets and the packaged launcher. The first usable release.
+- **Depends on**: Step 11
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestScenarioRun' -Dsurefire.failIfNoSpecifiedTests=false`
+
+### Step 13: Scale-down search
+- **Module**: helix-sim
+- **Branch**: `sacchoud/helix-sim-13-scale-down`
+- **Files**:
+  - `.../sim/run/Runner.java`
+  - `.../sim/run/ScaleDownSearch.java`
+  - `test .../sim/run/TestScaleDownSearch.java`
+- **What**: The scale-down search: how many instances can be removed, with evacuation, removal orders and zone checks.
+- **Depends on**: Step 12
+- **Validation**: `mvn test -pl helix-sim -am -Dtest='TestScaleDownSearch' -Dsurefire.failIfNoSpecifiedTests=false`
+
+### Step 14: README, architecture overview and Copilot skill
+- **Module**: helix-sim
+- **Branch**: `sacchoud/helix-sim-14-docs-skill`
+- **Files**:
+  - `CLAUDE.md`
+  - `helix-sim/ARCHITECTURE.md`
   - `helix-sim/README.md`
-- **What**: The thin skill, colour-coded xlsx output, and a runbook covering formats, presets and examples.
-- **Depends on**: Steps 8 to 11
-- **Validation**:
-  - `python3 -m py_compile helix-sim/skill/scripts/render_xlsx.py`
-  - Manual: ask the skill to copy an EI cluster via REST and run a disable-and-recover scenario until `skew.top.CU <= 1.10`, failing after 20 rounds or 10 minutes.
+  - `helix-sim/skill/SKILL.md`
+  - `helix-sim/skill/install.sh`
+  - `helix-sim/skill/scripts/helix-sim`
+  - `helix-sim/skill/scripts/render_xlsx.py`
+- **What**: README, architecture and capabilities overview, the Copilot skill and its xlsx renderer.
+- **Depends on**: Step 13
+- **Validation**: `mvn package -pl helix-sim -am -DskipTests`
 
 ## Testing Strategy
 
 ### Unit Tests
-- One test class per component, as listed with each step.
+- One or more test classes per layer of the PR stack, as listed with each step.
 - Key edge cases:
   - weight resolution order and non-capacity keys;
   - empty and disabled nodes in the measured set;
@@ -752,9 +794,9 @@ Validation commands assume `mvn install -pl helix-core -am -DskipTests` has been
   - variants run in parallel without interference.
 
 ### Integration Tests
-- Local cluster engine on embedded ZooKeeper; cross-engine placement agreement; dry run vs `HelixUtil.getTargetAssignmentForWagedFullAuto`.
-- Run with: `mvn verify -pl helix-sim -P integration-test`. The profile mirrors helix-core's.
-- Files: `TestLocalClusterEngine.java`, `TestCrossEngineAgreement.java`, `TestDryRunEngine.java`.
+- Local cluster engine on embedded ZooKeeper, and the dry run reaching the same layouts as the real controller (WAGED, DelayedAuto, SemiAuto and Customized resources).
+- They run with the module's other tests: `mvn test -pl helix-sim -am`.
+- Files: `TestLocalClusterEngine.java`, `TestDryRunEngine.java`.
 
 ### Golden parity (local only)
 - The 22 captured snapshots through the `rca` preset must match:
@@ -766,7 +808,7 @@ Validation commands assume `mvn install -pl helix-core -am -DskipTests` has been
 
 ### Determinism and scale
 - **Determinism:** identical inputs give a byte-identical `rounds.jsonl` in dry-run mode.
-- **Scale smoke tests:** dry-run round time at 356 nodes and 38,556 partitions; local cluster settle time at the same size with the single-process participant simulator.
+- **Scale smoke tests:** dry-run round time at 356 nodes and 38,556 partitions. Local cluster settle time at that size waits for the single-process participant simulator (not built yet).
 
 ### Manual Validation
 - Run the skill end to end on an EI cluster copied via helix-rest, and on a spec cluster in both modes.
@@ -775,7 +817,7 @@ Validation commands assume `mvn install -pl helix-core -am -DskipTests` has been
 
 - **Distribution.** Developer tool; nothing is deployed to production.
   - Build: `mvn -pl helix-sim -am package -DskipTests`.
-  - Run the jar with dependencies, or install the skill with `helix-sim/skill/install.sh`.
+  - Run `helix-sim/target/helix-sim-pkg/bin/helix-sim.sh`, or install the skill with `helix-sim/skill/install.sh`.
 - **Versioning.** `run.json` records the tool and Helix versions. The report warns when the source controller's `HELIX_VERSION` differs from the Helix version the tool was built with.
 - **Safety.**
   - Source access is read-only.
@@ -806,5 +848,6 @@ Validation commands assume `mvn install -pl helix-core -am -DskipTests` has been
 5. Should `up --rest` start an embedded helix-rest by default? That adds a dependency on helix-rest.
 6. Default exit policy when `until` is absent: "stable for 2 rounds after the last event" (proposed)?
 7. ~~Packaging: a CLI and a thin skill~~. Resolved: confirmed on 2026-10-08.
-8. ~~Run modes~~. Resolved: both a dry run that calls WAGED and a real local cluster.
+8. ~~Run modes~~. Resolved: both a dry run that runs the controller's stages and a real local cluster.
 9. ~~Sources~~. Resolved: helix-rest, Pensieve, a local folder of copied data, and a direct spec.
+10. ~~Rebalancers~~. Resolved on 2026-12-03: every rebalancer the controller runs, not only WAGED.
