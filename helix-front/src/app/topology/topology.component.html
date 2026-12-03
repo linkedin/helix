@@ -105,21 +105,29 @@
                   row.open ? 'expand_more' : 'chevron_right'
                 }}</mat-icon>
               </button>
-              <hi-search-match
-                *ngIf="
-                  combinedDomainMatch(row.node) as domain;
-                  else domainParts
-                "
-                [text]="domain"
-                [query]="query"
-              ></hi-search-match>
-              <ng-template #domainParts>
-                <hi-search-match
-                  class="key"
-                  *ngIf="row.node.key"
-                  [text]="row.node.key"
-                  [query]="query"
-                ></hi-search-match>
+              <ng-container *ngIf="row.node.key as domainKey; else labelOnly">
+                <ng-container *ngIf="domainSearchText(row.node) as domain">
+                  <hi-search-match
+                    class="key"
+                    [text]="domain"
+                    [query]="query"
+                    [end]="domainKey.length"
+                  ></hi-search-match>
+                  <hi-search-match
+                    *ngIf="separatorMatches(domain)"
+                    [text]="domain"
+                    [query]="query"
+                    [start]="domainKey.length"
+                    [end]="domainKey.length + 1"
+                  ></hi-search-match>
+                  <hi-search-match
+                    [text]="domain"
+                    [query]="query"
+                    [start]="domainKey.length + 1"
+                  ></hi-search-match>
+                </ng-container>
+              </ng-container>
+              <ng-template #labelOnly>
                 <hi-search-match
                   [text]="row.node.label"
                   [query]="query"

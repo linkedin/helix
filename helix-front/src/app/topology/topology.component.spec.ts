@@ -72,9 +72,18 @@ describe('TopologyComponent', () => {
     expect(fixture.nativeElement.querySelector('mark')?.textContent).toBe('n2');
     component.setQuery('ZONE=Z1');
     shown();
-    expect(fixture.nativeElement.querySelector('mark')?.textContent).toBe(
-      'zone=z1',
-    );
+    const group = fixture.nativeElement.querySelector('[data-node="/zone=z1"]');
+    expect(group.querySelector('.key mark')?.textContent).toBe('zone');
+    expect(
+      Array.from(
+        group.querySelectorAll('mark'),
+        (mark: Element) => mark.textContent,
+      ),
+    ).toEqual(['zone', '=', 'z1']);
+    expect(
+      fixture.nativeElement.querySelector('[data-node="/zone=z1/host=h1"] .key')
+        ?.textContent,
+    ).toBe('host');
     component.setQuery('');
     component.expandAll(false);
     expect(shown()).toEqual(['/zone=z1', '/zone=z3', 'none']);

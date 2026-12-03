@@ -129,10 +129,14 @@ export function visibleRows(
   return rows;
 }
 
+export function domainSearchText(node: TopologyNode): string {
+  return node.key ? `${node.key}=${node.label}` : node.label;
+}
+
 function search(nodes: TopologyNode[], q: string): TopologyNode[] {
   const found: TopologyNode[] = [];
   for (const n of nodes) {
-    const text = n.key ? `${n.key}=${n.label}` : n.label;
+    const text = domainSearchText(n);
     if (text.toLowerCase().includes(q)) {
       found.push(n);
     } else {

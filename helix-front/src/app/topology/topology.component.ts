@@ -10,6 +10,7 @@ import { InstanceService } from '../instance/shared/instance.service';
 import {
   average,
   buildTopology,
+  domainSearchText,
   groupIds,
   KeyUsage,
   TopologyNode,
@@ -42,6 +43,7 @@ export class TopologyComponent implements OnInit, OnDestroy {
   expanded = new Set<string>();
   key = '';
   query = '';
+  readonly domainSearchText = domainSearchText;
   isLoading = true;
   error = '';
   updated: number | null = null;
@@ -149,11 +151,9 @@ export class TopologyComponent implements OnInit, OnDestroy {
     return row.node.id;
   }
 
-  combinedDomainMatch(node: TopologyNode): string {
+  separatorMatches(domain: string): boolean {
     const term = this.query.trim().toLowerCase();
-    if (!node.key || !term.includes('=')) return '';
-    const domain = `${node.key}=${node.label}`;
-    return domain.toLowerCase().includes(term) ? domain : '';
+    return term.includes('=') && domain.toLowerCase().includes(term);
   }
 
   private render() {
