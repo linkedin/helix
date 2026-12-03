@@ -124,7 +124,12 @@
     [style.left.px]="hover.x"
     [style.top.px]="hover.y"
   >
-    <b>{{ hover.tile.instance.name }}</b>
+    <b
+      ><hi-search-match
+        [text]="hover.tile.instance.name"
+        [query]="query"
+      ></hi-search-match
+    ></b>
     <span>{{ hover.tile.label }}</span>
   </div>
 </div>
@@ -145,9 +150,16 @@
   <ng-container *ngIf="selected?.instance as i; else summary">
     <div class="detail-head">
       <h3>
-        <ng-container *ngFor="let part of breakable(i.name)"
-          >{{ part }}<wbr
-        /></ng-container>
+        <hi-search-match
+          *ngIf="query; else wrappedName"
+          [text]="i.name"
+          [query]="query"
+        ></hi-search-match>
+        <ng-template #wrappedName>
+          <ng-container *ngFor="let part of breakable(i.name)"
+            >{{ part }}<wbr
+          /></ng-container>
+        </ng-template>
       </h3>
       <div class="detail-actions">
         <button
@@ -259,7 +271,12 @@
       *ngFor="let t of heatmap.hottest"
       (click)="reveal(t)"
     >
-      <span class="name">{{ t.instance.name }}</span>
+      <span class="name"
+        ><hi-search-match
+          [text]="t.instance.name"
+          [query]="query"
+        ></hi-search-match
+      ></span>
       <span class="zone-tag muted">{{ zoneText(t.instance.zone) }}</span>
       <span class="num">{{ t.text }}</span>
     </button>

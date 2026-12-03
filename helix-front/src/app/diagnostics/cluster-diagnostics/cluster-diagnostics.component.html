@@ -80,12 +80,27 @@
               </span>
             </td>
             <td>
-              <div class="name">{{ issue.subject }}</div>
+              <div class="name">
+                <hi-search-match
+                  [text]="issue.subject"
+                  [query]="query"
+                ></hi-search-match>
+              </div>
               <div class="sub">{{ categoryLabel(issue.category) }}</div>
             </td>
             <td>
-              <div class="name">{{ issue.title }}</div>
-              <div class="sub">{{ issue.detail }}</div>
+              <div class="name">
+                <hi-search-match
+                  [text]="issue.title"
+                  [query]="query"
+                ></hi-search-match>
+              </div>
+              <div class="sub">
+                <hi-search-match
+                  [text]="issue.detail"
+                  [query]="query"
+                ></hi-search-match>
+              </div>
             </td>
             <td>
               <a [routerLink]="link(issue)">{{ issue.linkLabel }}</a>

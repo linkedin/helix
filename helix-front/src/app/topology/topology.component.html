@@ -80,8 +80,12 @@
                 class="instance-link"
                 [routerLink]="['../instances', instance.name]"
                 [attr.title]="'Open ' + instance.name"
-                ><mat-icon>dns</mat-icon>{{ instance.name }}</a
-              >
+                ><mat-icon>dns</mat-icon
+                ><hi-search-match
+                  [text]="instance.name"
+                  [query]="query"
+                ></hi-search-match
+              ></a>
               <span
                 *ngIf="!instance.registered"
                 class="tag"
@@ -101,8 +105,34 @@
                   row.open ? 'expand_more' : 'chevron_right'
                 }}</mat-icon>
               </button>
-              <span class="key" *ngIf="row.node.key">{{ row.node.key }}</span>
-              {{ row.node.label }}
+              <ng-container *ngIf="row.node.key as domainKey; else labelOnly">
+                <ng-container *ngIf="domainSearchText(row.node) as domain">
+                  <hi-search-match
+                    class="key"
+                    [text]="domain"
+                    [query]="query"
+                    [end]="domainKey.length"
+                  ></hi-search-match>
+                  <hi-search-match
+                    *ngIf="separatorMatches(domain)"
+                    [text]="domain"
+                    [query]="query"
+                    [start]="domainKey.length"
+                    [end]="domainKey.length + 1"
+                  ></hi-search-match>
+                  <hi-search-match
+                    [text]="domain"
+                    [query]="query"
+                    [start]="domainKey.length + 1"
+                  ></hi-search-match>
+                </ng-container>
+              </ng-container>
+              <ng-template #labelOnly>
+                <hi-search-match
+                  [text]="row.node.label"
+                  [query]="query"
+                ></hi-search-match>
+              </ng-template>
             </ng-template>
           </td>
           <td>{{ row.node.instance ? '' : row.node.stats.instances }}</td>

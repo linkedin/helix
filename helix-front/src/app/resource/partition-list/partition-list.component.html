@@ -101,7 +101,9 @@
       [sortable]="false"
     >
       <ng-template let-row="row" ngx-datatable-cell-template>
-        <div class="wrap" [title]="row.name">{{ row.name }}</div>
+        <div class="wrap" [title]="row.name">
+          <hi-search-match [text]="row.name" [query]="search"></hi-search-match>
+        </div>
         <div class="muted">{{ row.explanation }}</div>
       </ng-template>
     </ngx-datatable-column>
@@ -120,7 +122,12 @@
             [state]="replica.externalView"
             [isReady]="replica.serving"
           ></hi-state-label>
-          <span class="replica-host">{{ replica.instanceName }}</span>
+          <span class="replica-host">
+            <hi-search-match
+              [text]="replica.instanceName"
+              [query]="search"
+            ></hi-search-match>
+          </span>
           <span *ngIf="instancesPending" class="muted">...</span>
           <span *ngIf="replica.live === false" class="badge critical"
             >not live</span

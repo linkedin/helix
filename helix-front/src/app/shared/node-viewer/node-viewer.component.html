@@ -72,7 +72,8 @@
           <input
             matInput
             placeholder="Type to filter the fields..."
-            (keyup)="updateFilter($event)"
+            [value]="filterText"
+            (input)="updateFilter($any($event.target).value)"
           />
         </mat-form-field>
         <span fxFlex="1 1 auto"></span>
@@ -103,6 +104,7 @@
           <hi-data-table
             *ngIf="simpleConfigs.length || editable"
             [rows]="simpleConfigs"
+            [query]="keyword"
             [sorts]="sorts"
             [columns]="columns.simpleConfigs"
             [deletable]="editable"
@@ -158,7 +160,14 @@
               name="Name"
               [width]="220"
               [cellClass]="getNameCellClass"
-            ></ngx-datatable-column>
+            >
+              <ng-template let-value="value" ngx-datatable-cell-template>
+                <hi-search-match
+                  [text]="value"
+                  [query]="keyword"
+                ></hi-search-match>
+              </ng-template>
+            </ngx-datatable-column>
             <ngx-datatable-column name="Value" [width]="400">
               <ng-template
                 let-row="row"
@@ -172,6 +181,7 @@
                   [deletable]="editable"
                   [insertable]="editable"
                   [keyName]="row.name"
+                  [query]="keyword"
                   (update)="edited('list', $event, row.name)"
                   (create)="created('list', $event, row.name)"
                   (delete)="edited('list', $event, row.name, true)"
@@ -264,7 +274,14 @@
               name="Name"
               [width]="220"
               [cellClass]="getNameCellClass"
-            ></ngx-datatable-column>
+            >
+              <ng-template let-value="value" ngx-datatable-cell-template>
+                <hi-search-match
+                  [text]="value"
+                  [query]="keyword"
+                ></hi-search-match>
+              </ng-template>
+            </ngx-datatable-column>
             <ngx-datatable-column name="Value" [width]="500">
               <ng-template
                 let-row="row"
@@ -278,6 +295,7 @@
                   [deletable]="editable"
                   [insertable]="editable"
                   [keyName]="row.name"
+                  [query]="keyword"
                   (update)="edited('map', $event, row.name)"
                   (create)="created('map', $event, row.name)"
                   (delete)="edited('map', $event, row.name, true)"

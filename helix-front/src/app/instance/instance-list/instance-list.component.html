@@ -136,9 +136,19 @@
       <ng-template let-row="row" ngx-datatable-cell-template>
         <section fxLayout="row" fxLayoutAlign="start center">
           <span class="name" [title]="row.name"
-            ><span class="ellipsis">{{ nameHead(row.name) }}</span
-            ><span class="name-tail">{{ nameTail(row.name) }}</span></span
-          >
+            ><hi-search-match
+              class="ellipsis"
+              [text]="row.name"
+              [query]="query"
+              [end]="nameHead(row.name).length"
+            ></hi-search-match
+            ><hi-search-match
+              class="name-tail"
+              [text]="row.name"
+              [query]="query"
+              [start]="row.name.length - nameTail(row.name).length"
+            ></hi-search-match
+          ></span>
           <hi-disabled-label
             *ngIf="row.operationState === 'DISABLE'"
             text="DISABLED"
@@ -169,15 +179,27 @@
     >
       <ng-template let-value="value" ngx-datatable-cell-template>
         <span class="mono domain" [title]="value || ''"
-          ><span *ngFor="let pair of domainPairs(value)" class="domain-pair">{{
-            pair
-          }}</span></span
-        >
+          ><hi-search-match
+            *ngIf="query.includes(','); else domainPairsView"
+            [text]="value"
+            [query]="query"
+          ></hi-search-match
+          ><ng-template #domainPairsView
+            ><hi-search-match
+              *ngFor="let pair of domainPairs(value)"
+              class="domain-pair"
+              [text]="pair"
+              [query]="query"
+            ></hi-search-match></ng-template
+        ></span>
       </ng-template>
     </ngx-datatable-column>
     <ngx-datatable-column name="Tags" prop="summary.tags" [width]="widths.get('Tags', 70)" [sortable]="false">
       <ng-template let-value="value" ngx-datatable-cell-template>
-        {{ value ? value.join(', ') : '' }}
+        <ng-container *ngFor="let tag of value; let last = last"
+          ><hi-search-match [text]="tag" [query]="query"></hi-search-match
+          >{{ last ? '' : ', ' }}</ng-container
+        >
       </ng-template>
     </ngx-datatable-column>
     <ngx-datatable-column

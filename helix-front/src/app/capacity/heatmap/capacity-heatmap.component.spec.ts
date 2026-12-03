@@ -6,6 +6,7 @@ import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { describe, expect, it, jest } from '@jest/globals';
 
+import { SearchMatchComponent } from '../../shared/search-match.component';
 import { snapshotFixture, withResources } from '../testing/snapshot.fixture';
 import { CapacityHeatmapComponent } from './capacity-heatmap.component';
 
@@ -32,7 +33,11 @@ describe('CapacityHeatmapComponent', () => {
 
   function create(snapshot = snapshotFixture()) {
     TestBed.configureTestingModule({
-      declarations: [HostComponent, CapacityHeatmapComponent],
+      declarations: [
+        HostComponent,
+        CapacityHeatmapComponent,
+        SearchMatchComponent,
+      ],
       schemas: [NO_ERRORS_SCHEMA],
     });
     const fixture = TestBed.createComponent(HostComponent);
@@ -253,6 +258,7 @@ describe('CapacityHeatmapComponent', () => {
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
     fixture.detectChanges();
     expect(tile(html, 'n3').classList.contains('selected')).toBe(true);
+    expect(html.querySelector('.detail h3 mark')?.textContent).toBe('n3');
 
     input.value = ' ';
     input.dispatchEvent(new Event('input'));
@@ -260,6 +266,7 @@ describe('CapacityHeatmapComponent', () => {
     expect(html.querySelector('.map').classList.contains('finding')).toBe(
       false,
     );
+    expect(html.querySelector('.detail h3 mark')).toBeNull();
   });
 
   it('shows one hover card for the cell under the pointer or focus', () => {

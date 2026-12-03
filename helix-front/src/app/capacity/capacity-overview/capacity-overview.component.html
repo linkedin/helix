@@ -206,7 +206,10 @@
       <tbody>
         <tr *ngFor="let row of rows" [attr.data-instance]="row.instance.name">
           <td>
-            {{ row.instance.name }}
+            <hi-search-match
+              [text]="row.instance.name"
+              [query]="tableQuery"
+            ></hi-search-match>
             <span
               *ngIf="!row.instance.registered"
               class="tag"
@@ -214,7 +217,12 @@
               >unregistered</span
             >
           </td>
-          <td>{{ row.instance.zone }}</td>
+          <td>
+            <hi-search-match
+              [text]="matchingZoneLabel(row.instance.zone)"
+              [query]="tableQuery"
+            ></hi-search-match>
+          </td>
           <td>
             <span class="tag" [class.off]="!row.instance.live">{{
               row.instance.live ? 'live' : 'offline'

@@ -10,6 +10,7 @@ import { InstanceService } from '../instance/shared/instance.service';
 import {
   average,
   buildTopology,
+  domainSearchText,
   groupIds,
   KeyUsage,
   TopologyNode,
@@ -42,6 +43,7 @@ export class TopologyComponent implements OnInit, OnDestroy {
   expanded = new Set<string>();
   key = '';
   query = '';
+  readonly domainSearchText = domainSearchText;
   isLoading = true;
   error = '';
   updated: number | null = null;
@@ -147,6 +149,11 @@ export class TopologyComponent implements OnInit, OnDestroy {
 
   trackRow(_index: number, row: TopologyRow): string {
     return row.node.id;
+  }
+
+  separatorMatches(domain: string): boolean {
+    const term = this.query.trim().toLowerCase();
+    return term.includes('=') && domain.toLowerCase().includes(term);
   }
 
   private render() {

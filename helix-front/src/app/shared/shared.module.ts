@@ -27,6 +27,7 @@ import { ConfirmDialogComponent } from './dialog/confirm-dialog/confirm-dialog.c
 import { DisabledLabelComponent } from './disabled-label/disabled-label.component';
 import { ListStatusComponent } from './list-status/list-status.component';
 import { CommandPaletteComponent } from './command-palette/command-palette.component';
+import { SearchMatchComponent } from './search-match.component';
 import { ThemeToggleComponent } from './theme-toggle/theme-toggle.component';
 import { ConvergencePanelComponent } from './convergence/convergence-panel.component';
 import { ConvergenceService } from './convergence/convergence.service';
@@ -62,6 +63,7 @@ import { BalancedGridDirective } from './balanced-grid/balanced-grid.directive';
     ListStatusComponent,
     ThemeToggleComponent,
     CommandPaletteComponent,
+    SearchMatchComponent,
     ConvergencePanelComponent,
     ResizableColumnsDirective,
     BalancedGridDirective,
@@ -82,6 +84,7 @@ import { BalancedGridDirective } from './balanced-grid/balanced-grid.directive';
     ListStatusComponent,
     ThemeToggleComponent,
     CommandPaletteComponent,
+    SearchMatchComponent,
     ConvergencePanelComponent,
     ResizableColumnsDirective,
     BalancedGridDirective,
