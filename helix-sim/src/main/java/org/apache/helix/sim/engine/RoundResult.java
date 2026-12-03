@@ -40,6 +40,5 @@ public class RoundResult {
   public long computeMillis;
   public long settleMillis;
   public long simTimeMillis;
-  public long messagesSent;
   public List<String> notes = new ArrayList<>();
 }

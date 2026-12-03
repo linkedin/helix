@@ -42,7 +42,7 @@ This page explains what the tool can do and how it is built. For commands and fi
 | Does the cluster settle, and how much does a controller restart churn? | `preset:replay`, `preset:converge`. |
 | How many instances can we remove? Can we survive losing a zone? | `preset:scale-down` and `preset:scale-down-worst-case`: a fault-zone-aware search with real evacuation. |
 | What would a cluster of a given shape look like? | `setup --from spec`: nodes, zones, resources with any rebalancer, partition-weight distributions and configs, generated from a seed. |
-| How do messages, throttling and transitions play out? | `--mode local`: a real local cluster with the production controller. |
+| Does a result hold with the real controller, messages, transitions and throttling? | `--mode local`: a real local cluster with the production controller. Rounds report the settled layout; message and transition counts are not reported yet. `up` keeps such a cluster running for inspection. |
 
 Every run ends with a verdict per variant (PASS, FAIL or ERROR) and a report. That makes the tool usable
 by hand, from scripts or CI (exit codes 0, 1, 2), and from the Copilot skill.

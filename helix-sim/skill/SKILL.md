@@ -55,8 +55,8 @@ builds the package on first use, and sets `JAVA_HOME`.
 3. **Write the scenario** as YAML in the workspace (format below) from the request, or use a preset
    (`scripts/helix-sim presets`). Show it before running.
 4. **Run:** `scripts/helix-sim run <cluster folder> --scenario <FILE|preset:NAME> [--mode local] [-j 4]`.
-   Use `--mode local` only when message flow, throttling or transition timing matters; the dry run is
-   faster and deterministic. For clusters with more than about 100 instances prefer the dry run.
+   Use `--mode local` only to check a result with real messages, transitions and throttling (rounds still
+   report the settled layout, not the messages); the dry run is faster and deterministic. For clusters with more than about 100 instances prefer the dry run.
    Exit code 0 means every variant passed, 1 a variant failed its criteria, 2 an error.
 5. **Report back:** the verdict per variant, the key stats at the start and end (from the console and
    `report.md`), and the paths of `report.html` and `report.md`. Offer xlsx

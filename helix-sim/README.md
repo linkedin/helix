@@ -67,11 +67,11 @@ derived from external views, or no participant history (offline times unknown).
 
 | | dry run (`--mode dry-run`, default) | local cluster (`--mode local`) |
 |---|---|---|
-| What runs | The controller's resource, current-state and best-possible stages with the production `WagedRebalancer`, on an in-memory copy | Embedded ZooKeeper, the production controller in a child JVM, in-process participants |
+| What runs | The controller's resource, current-state and best-possible stages with each resource's own rebalancer, on an in-memory copy | Embedded ZooKeeper, the production controller in a child JVM, in-process participants |
 | One round | Apply the events due, run the stages once, complete every transition instantly | Apply the events, then wait until no messages are pending and nothing changes for the settle window |
 | Time | Virtual clock starting at the capture time; `advanceClock` shifts the recorded offline and disable times | Delay settings divided by `timeCompression`; `advanceClock` waits the compressed time |
 | Constraint weights | Explicit per variant, in process | `soft-constraint-weight.properties` on the controller's classpath; a change restarts the controller, as in production |
-| Use for | Placement and evenness questions; large clusters; deterministic results | Message flow, transitions, throttling; clusters up to about 100 instances |
+| Use for | Placement and evenness questions; large clusters; deterministic results | Checking a result with real messages, transitions and throttling (rounds report the settled layout, not message counts); clusters up to about 100 instances |
 
 Both engines simulate every resource except task framework resources. In a dry run a round is one
 controller pipeline, so rebalancers that hand over in steps take a few rounds to settle. A forced pass
@@ -214,8 +214,9 @@ Each run folder holds `run.json`, `rounds.jsonl` (one record per variant and rou
 inline SVG charts and no external resources). `skill/scripts/render_xlsx.py <run folder>` writes a
 colour-coded `report.xlsx`.
 
-Stats are computed with the same WAGED code that resolves weights and capacities. Skew is max/mean of
-utilization (load ÷ capacity) over serving instances (enabled, live, assignable), including empty ones.
+Capacity-weighted stats cover WAGED resources and use the same WAGED code that resolves weights and
+capacities; replica and leader counts cover every resource. Skew is max/mean of utilization (load ÷
+capacity) over serving instances (enabled, live, assignable), including empty ones.
 
 ## Data hygiene
 

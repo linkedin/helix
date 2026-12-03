@@ -531,6 +531,7 @@ given; the seam has its own test in helix-core. An overview for users is in
 - Reading the WAGED baseline and best possible through helix-rest (`/wagedAssignment`), so REST copies match Pensieve.
 - An asynchronous global-rebalance mode for the dry run (see Risks).
 - An RC classification table for the `rca` preset (the variant comparison table shows the probe values).
+- Message, transition and throttle counts from local mode. Its rounds report the settled layout only.
 
 ## API Changes
 
@@ -583,7 +584,7 @@ Validation commands run on JDK 11 from the repository root.
 | 13 | `sacchoud/helix-sim-13-scale-down` | +1741 | step 12 |
 | 14 | `sacchoud/helix-sim-14-docs-skill` | +1157 | step 13 |
 
-Later work, not in this stack: an asynchronous global-rebalance mode for the dry run, reading WAGED assignments through helix-rest, the single-process participant simulator, `trace`, `--anonymize` and `--scale`.
+Later work, not in this stack: an asynchronous global-rebalance mode for the dry run, reading WAGED assignments through helix-rest, the single-process participant simulator, message and transition counts from local mode, `trace`, `--anonymize` and `--scale`.
 
 ### Step 1: Design doc
 - **Module**: docs
