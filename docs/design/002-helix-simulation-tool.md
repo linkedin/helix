@@ -573,7 +573,7 @@ Validation commands run on JDK 11 from the repository root.
 | 2 | `sacchoud/helix-sim-02-explicit-weights` | +133 | none |
 | 3 | `sacchoud/helix-sim-03-cluster-model` | +1745 | step 2 |
 | 4 | `sacchoud/helix-sim-04-stats` | +801 | step 3 |
-| 5 | `sacchoud/helix-sim-05-dry-run-engine` | +2617 | step 4 |
+| 5 | `sacchoud/helix-sim-05-dry-run-engine` | +2616 | step 4 |
 | 6 | `sacchoud/helix-sim-06-scenario` | +1799 | step 5 |
 | 7 | `sacchoud/helix-sim-07-runner` | +1188 | step 6 |
 | 8 | `sacchoud/helix-sim-08-reports` | +1595 | step 7 |
@@ -582,7 +582,7 @@ Validation commands run on JDK 11 from the repository root.
 | 11 | `sacchoud/helix-sim-11-local-cluster` | +1164 | step 10 |
 | 12 | `sacchoud/helix-sim-12-cli` | +1024 | step 11 |
 | 13 | `sacchoud/helix-sim-13-scale-down` | +1741 | step 12 |
-| 14 | `sacchoud/helix-sim-14-docs-skill` | +1157 | step 13 |
+| 14 | `sacchoud/helix-sim-14-docs-skill` | +1158 | step 13 |
 
 Later work, not in this stack: an asynchronous global-rebalance mode for the dry run, reading WAGED assignments through helix-rest, the single-process participant simulator, message and transition counts from local mode, `trace`, `--anonymize` and `--scale`.
 
