@@ -75,7 +75,7 @@
             matTooltip="Copy to clipboard"
             aria-label="Copy epoch time"
             ngxClipboard
-            cbContent="{{ value }}"
+            [cbContent]="value"
           >
             <mat-icon>content_copy</mat-icon>
           </button>
