@@ -30,8 +30,11 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import org.apache.helix.sim.TestClusters;
+import org.apache.helix.sim.cli.SimCli;
+import org.apache.helix.sim.cluster.ClusterFolder;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.engine.dryrun.DryRunEngine;
+import org.apache.helix.sim.report.RunData;
 import org.apache.helix.sim.scenario.ClusterConfigOverrides;
 import org.apache.helix.sim.scenario.EventSpec;
 import org.apache.helix.sim.scenario.Events;
@@ -85,6 +88,79 @@ public class TestScenarioRun {
     Assert.assertTrue(log.contains("kill node_"), log);
     Assert.assertTrue(Files.exists(out.resolve(RunOutput.ROUNDS)));
     Assert.assertTrue(Files.exists(out.resolve(RunOutput.nodesFile("prod", 0))));
+  }
+
+  @Test
+  public void testCliEndToEnd() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI", 9, 2, 12, true)), clusterDir);
+    Path scenarioFile = work.resolve("scenario.yaml");
+    Files.write(scenarioFile, SCENARIO.getBytes(StandardCharsets.UTF_8));
+    Path runDir = work.resolve("run");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", scenarioFile.toString(), "-o", runDir.toString()});
+    String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+    Assert.assertEquals(code, 0, text);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")), text);
+    String html = new String(Files.readAllBytes(runDir.resolve("report.html")), StandardCharsets.UTF_8);
+    Assert.assertTrue(html.contains("<svg"), "HTML report should contain charts");
+    Assert.assertFalse(html.contains("<script"), "HTML report must not run scripts");
+    Assert.assertFalse(html.matches("(?s).*(src|href)=\"https?://.*"), "HTML report must not load anything");
+    String md = new String(Files.readAllBytes(runDir.resolve("report.md")), StandardCharsets.UTF_8);
+    Assert.assertTrue(md.contains("## Verdict"));
+    Assert.assertTrue(md.contains("## Rounds: prod"));
+    RunData data = new RunData(runDir);
+    Assert.assertEquals(data.variants().size(), 2);
+    Assert.assertEquals(data.focusKey(), "CU");
+
+    // Re-render from raw data.
+    Files.delete(runDir.resolve("report.md"));
+    Assert.assertEquals(new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(
+        new String[]{"report", runDir.toString(), "--format", "md"}), 0);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")));
+  }
+
+  @Test
+  public void testFailingConditionGivesExitCodeOne() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-fail");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_FAIL", 6, 1, 8, false)), clusterDir);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", "preset:replay", "--until", "skew.top.CU < 0.5",
+        "--max-rounds", "2", "-o", work.resolve("run").toString(), "--no-report"});
+    Assert.assertEquals(code, 1, new String(out.toByteArray(), StandardCharsets.UTF_8));
+  }
+
+  @Test
+  public void testPresetsLoad() throws Exception {
+    for (String preset : ScenarioLoader.PRESETS) {
+      Scenario scenario = ScenarioLoader.load("preset:" + preset);
+      Assert.assertFalse(scenario.variants.isEmpty(), preset);
+    }
+  }
+
+  @Test
+  public void testWagedOnlyPresetsNeedWagedResources() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-no-waged");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.rebalancerSpec("TEST_NO_WAGED", 6, false,
+        TestClusters.map("name", "semi", "partitions", 6, "replicas", 3, "rebalancer", "semi-auto"))), clusterDir);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), new PrintStream(err, true, "UTF-8"))
+        .execute(new String[]{"run", clusterDir.toString(), "--scenario", "preset:rca", "-o",
+            work.resolve("rca").toString(), "--no-report"});
+    Assert.assertEquals(code, 2);
+    Assert.assertTrue(new String(err.toByteArray(), StandardCharsets.UTF_8)
+        .contains("Scenario 'rca' needs WAGED resources"));
+    code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", "preset:replay", "-o", work.resolve("replay").toString()});
+    Assert.assertEquals(code, 0, new String(out.toByteArray(), StandardCharsets.UTF_8));
+    String md = new String(Files.readAllBytes(work.resolve("replay").resolve("report.md")), StandardCharsets.UTF_8);
+    Assert.assertTrue(md.contains("no capacity keys: stats are replica and leader counts"), md);
   }
 
   @Test
