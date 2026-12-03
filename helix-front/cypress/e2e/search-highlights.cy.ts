@@ -16,6 +16,35 @@ describe('Search highlights', () => {
     cy.wait('@config');
   });
 
+  describe('Recorded error search highlights', () => {
+    it('marks a match that spans resource, partition, and session columns', () => {
+      const instance = `${clusterApi}/Demo/instances/worker_6467`;
+      cy.intercept('GET', clusterApi, { clusters: ['Demo'] });
+      cy.intercept('GET', '/api/user/can', { body: false });
+      cy.intercept('GET', instance, {
+        id: 'worker_6467',
+        config: { simpleFields: {} },
+      });
+      cy.intercept('GET', `${instance}/errors`, {
+        errors: {
+          'session-a': { Orders: ['Orders_0', 'Orders_1'] },
+        },
+      });
+      cy.visit('/helix.default/Demo/instances/worker_6467/diagnostics');
+      cy.get('input[aria-label="Search recorded errors"]').type(
+        'ERS Orders_0 SESSION',
+      );
+
+      cy.get('[data-testid="error-path"]')
+        .should('have.length', 1)
+        .within(() => {
+          cy.get('td').eq(0).find('mark').should('have.text', 'ers');
+          cy.get('td').eq(1).find('mark').should('have.text', 'Orders_0');
+          cy.get('td').eq(2).find('mark').should('have.text', 'session');
+        });
+    });
+  });
+
   it('highlights configuration keys and nested values, including literal punctuation', () => {
     const filter = () => cy.get('hi-node-viewer .search-form-field input');
     filter().type('acmEnd');
