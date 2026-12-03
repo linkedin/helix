@@ -5,6 +5,22 @@
   padding: 12px 24px 24px;
 }
 
+.node-json-view {
+  .node-json-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 4px;
+  }
+
+  ace-editor {
+    height: 300px;
+
+    &.node-json-expanded {
+      height: max(360px, 70vh);
+    }
+  }
+}
+
 .primary {
   color: var(--hi-primary-text, mat.get-color-from-palette($hi-primary));
 }
