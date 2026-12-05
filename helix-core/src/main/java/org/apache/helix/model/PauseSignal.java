@@ -35,7 +35,9 @@ public class PauseSignal extends HelixProperty {
     CLUSTER_FREEZE,
     FROM_HOST,
     CANCEL_PENDING_ST,
-    TRIGGER_TIME
+    TRIGGER_TIME,
+    AUTO_TRIGGERED,
+    AUTO_PAUSE_REASON
   }
 
   public PauseSignal() {
@@ -102,5 +104,27 @@ public class PauseSignal extends HelixProperty {
   public void setTriggerTime(long time) {
     _record.setSimpleField(PauseSignalProperty.TRIGGER_TIME.name(),
         Instant.ofEpochMilli(time).toString());
+  }
+
+  /**
+   * Mark whether this signal was created automatically by the controller's auto-pause detector.
+   */
+  public void setAutoTriggered(boolean autoTriggered) {
+    _record.setBooleanField(PauseSignalProperty.AUTO_TRIGGERED.name(), autoTriggered);
+  }
+
+  public boolean isAutoTriggered() {
+    return _record.getBooleanField(PauseSignalProperty.AUTO_TRIGGERED.name(), false);
+  }
+
+  /**
+   * Set the rule and contributing trigger values that caused an automatic pause.
+   */
+  public void setAutoPauseReason(String autoPauseReason) {
+    _record.setSimpleField(PauseSignalProperty.AUTO_PAUSE_REASON.name(), autoPauseReason);
+  }
+
+  public String getAutoPauseReason() {
+    return _record.getSimpleField(PauseSignalProperty.AUTO_PAUSE_REASON.name());
   }
 }
