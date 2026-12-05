@@ -49,7 +49,10 @@ public class AssignmentMetadataStore {
   private final BucketDataAccessor _dataAccessor;
   private final String _baselinePath;
   private final String _bestPossiblePath;
-  // volatile for double-checked locking
+  // The map structure is copy-on-write: a published map is never structurally modified. Writers
+  // replace the reference under the store's lock, so the getters can hand out the current map
+  // without locking. The ResourceAssignment values are shared with callers, not copied, so
+  // callers must treat them as read-only.
   protected volatile Map<String, ResourceAssignment> _globalBaseline;
   protected volatile Map<String, ResourceAssignment> _bestPossibleAssignment;
   protected volatile int _bestPossibleVersion = 0;
@@ -87,17 +90,26 @@ public class AssignmentMetadataStore {
     return String.format(BEST_POSSIBLE_TEMPLATE, clusterName, ASSIGNMENT_METADATA_KEY);
   }
 
+  /**
+   * @return the cached baseline assignment, read from the metadata store if not cached yet. The
+   *         returned map is unmodifiable and later persists or {@link #reset()} do not change its
+   *         structure. Its ResourceAssignment values are shared, not copied, so treat them as
+   *         read-only.
+   */
   public Map<String, ResourceAssignment> getBaseline() {
     // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_globalBaseline == null) {
+    Map<String, ResourceAssignment> baseline = _globalBaseline;
+    if (baseline == null) {
       // double-checked locking
       synchronized (this) {
-        if (_globalBaseline == null) {
-          _globalBaseline = fetchAssignmentOrDefault(_baselinePath);
+        baseline = _globalBaseline;
+        if (baseline == null) {
+          baseline = fetchAssignmentOrDefault(_baselinePath);
+          _globalBaseline = baseline;
         }
       }
     }
-    return _globalBaseline;
+    return baseline;
   }
 
   /**
@@ -110,26 +122,35 @@ public class AssignmentMetadataStore {
     return _lastPersistedBestPossibleVersion == _bestPossibleVersion;
   }
 
+  /**
+   * @return the cached best possible assignment, read from the metadata store if not cached yet.
+   *         The returned map is unmodifiable and later persists or {@link #reset()} do not change
+   *         its structure. Its ResourceAssignment values are shared, not copied, so treat them as
+   *         read-only.
+   */
   public Map<String, ResourceAssignment> getBestPossibleAssignment() {
     // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_bestPossibleAssignment == null) {
+    Map<String, ResourceAssignment> bestPossibleAssignment = _bestPossibleAssignment;
+    if (bestPossibleAssignment == null) {
       // double-checked locking
       synchronized (this) {
-        if (_bestPossibleAssignment == null) {
-          _bestPossibleAssignment = fetchAssignmentOrDefault(_bestPossiblePath);
+        bestPossibleAssignment = _bestPossibleAssignment;
+        if (bestPossibleAssignment == null) {
+          bestPossibleAssignment = fetchAssignmentOrDefault(_bestPossiblePath);
+          _bestPossibleAssignment = bestPossibleAssignment;
         }
       }
     }
-    return _bestPossibleAssignment;
+    return bestPossibleAssignment;
   }
 
   private Map<String, ResourceAssignment> fetchAssignmentOrDefault(String path) {
     try {
       HelixProperty assignment = _dataAccessor.compressedBucketRead(path, HelixProperty.class);
-      return splitAssignments(assignment);
+      return Collections.unmodifiableMap(splitAssignments(assignment));
     } catch (ZkNoNodeException ex) {
       // Metadata does not exist, so return an empty map
-      return new HashMap<>();
+      return Collections.emptyMap();
     }
   }
 
@@ -163,8 +184,7 @@ public class AssignmentMetadataStore {
     // write to metadata store
     persistAssignmentToMetadataStore(baselineCopy, _baselinePath, BASELINE_KEY);
     // write to memory
-    getBaseline().clear();
-    getBaseline().putAll(baselineCopy);
+    _globalBaseline = Collections.unmodifiableMap(baselineCopy);
   }
 
   /**
@@ -180,8 +200,7 @@ public class AssignmentMetadataStore {
     // write to metadata store
     persistAssignmentToMetadataStore(bestPossibleAssignmentCopy, _bestPossiblePath, BEST_POSSIBLE_KEY);
     // write to memory
-    getBestPossibleAssignment().clear();
-    getBestPossibleAssignment().putAll(bestPossibleAssignmentCopy);
+    _bestPossibleAssignment = Collections.unmodifiableMap(bestPossibleAssignmentCopy);
     _bestPossibleVersion++;
     _lastPersistedBestPossibleVersion = _bestPossibleVersion;
   }
@@ -197,8 +216,7 @@ public class AssignmentMetadataStore {
       Map<String, ResourceAssignment> bestPossibleAssignment, int newVersion) {
     // Check if the version is stale by this point
     if (newVersion > _bestPossibleVersion) {
-      getBestPossibleAssignment().clear();
-      getBestPossibleAssignment().putAll(bestPossibleAssignment);
+      _bestPossibleAssignment = Collections.unmodifiableMap(new HashMap<>(bestPossibleAssignment));
       _bestPossibleVersion = newVersion;
       return true;
     }
@@ -213,19 +231,17 @@ public class AssignmentMetadataStore {
   public synchronized void clearAssignmentMetadata() {
     persistAssignmentToMetadataStore(Collections.emptyMap(), _baselinePath, BASELINE_KEY);
     persistAssignmentToMetadataStore(Collections.emptyMap(), _bestPossiblePath, BEST_POSSIBLE_KEY);
-    getBaseline().clear();
-    getBestPossibleAssignment().clear();
+    _globalBaseline = Collections.emptyMap();
+    _bestPossibleAssignment = Collections.emptyMap();
   }
 
+  /**
+   * Drops the cached assignments so that the next read loads them from the metadata store. The
+   * maps handed out before are not cleared.
+   */
   protected synchronized void reset() {
-    if (_bestPossibleAssignment != null) {
-      _bestPossibleAssignment.clear();
-      _bestPossibleAssignment = null;
-    }
-    if (_globalBaseline != null) {
-      _globalBaseline.clear();
-      _globalBaseline = null;
-    }
+    _bestPossibleAssignment = null;
+    _globalBaseline = null;
   }
 
   protected void finalize() {
