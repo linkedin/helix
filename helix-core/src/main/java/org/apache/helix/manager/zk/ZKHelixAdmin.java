@@ -36,6 +36,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -1023,6 +1024,67 @@ public class ZKHelixAdmin implements HelixAdmin {
     return children != null ? children : Collections.emptyList();
   }
 
+  /**
+   * Check the instance operations of the given instance and the other instance with its logical
+   * ID before the swap between them is checked or completed. A swap needs exactly one SWAP_IN
+   * instance. Only a forced completion can swap two instances when neither is SWAP_IN: the given
+   * instance is then the swap-out instance. A given instance that is UNKNOWN while the other
+   * instance is not UNKNOWN or SWAP_IN means the swap has already completed.
+   *
+   * @param clusterName            The cluster name
+   * @param instanceConfig         The instance config of the given instance
+   * @param matchingInstanceConfig The instance config of the other instance with the same logical
+   *                               ID
+   * @param forceComplete          Whether the swap is being force completed
+   * @return The result to return without checking or completing the swap, or empty if the swap
+   * can be checked and completed.
+   */
+  private Optional<OperationCheckResult> checkSwapInstanceOperations(String clusterName,
+      InstanceConfig instanceConfig, InstanceConfig matchingInstanceConfig,
+      boolean forceComplete) {
+    String instanceName = instanceConfig.getInstanceName();
+    String matchingInstanceName = matchingInstanceConfig.getInstanceName();
+    InstanceConstants.InstanceOperation operation =
+        instanceConfig.getInstanceOperation().getOperation();
+    InstanceConstants.InstanceOperation matchingOperation =
+        matchingInstanceConfig.getInstanceOperation().getOperation();
+    boolean isSwapIn = operation == InstanceConstants.InstanceOperation.SWAP_IN;
+    boolean isMatchingSwapIn = matchingOperation == InstanceConstants.InstanceOperation.SWAP_IN;
+
+    if (isSwapIn && isMatchingSwapIn) {
+      return Optional.of(OperationCheckResult.failed(String.format(
+          "Instances %s and %s in cluster %s are both SWAP_IN. A swap needs exactly one SWAP_IN "
+              + "instance.", instanceName, matchingInstanceName, clusterName)));
+    }
+    if (isSwapIn || isMatchingSwapIn) {
+      return Optional.empty();
+    }
+
+    if (operation == InstanceConstants.InstanceOperation.UNKNOWN) {
+      if (matchingOperation == InstanceConstants.InstanceOperation.UNKNOWN) {
+        return Optional.of(OperationCheckResult.failed(String.format(
+            "Instance %s and instance %s, which has the same logical ID, are both UNKNOWN in "
+                + "cluster %s. There is no swap to complete.", instanceName,
+            matchingInstanceName, clusterName)));
+      }
+      // Completing the swap set this instance to UNKNOWN and copied its previous config to the
+      // other instance. Completing it again would copy UNKNOWN to the instance that now holds the
+      // logical ID and take it out of the assignment.
+      logger.info("Swap of instance {} in cluster {} is already complete: {} is UNKNOWN and {} "
+              + "({}) holds the logical ID. Nothing to change.", instanceName, clusterName,
+          instanceName, matchingInstanceName, matchingOperation);
+      return Optional.of(OperationCheckResult.success());
+    }
+
+    if (!forceComplete) {
+      return Optional.of(OperationCheckResult.failed(String.format(
+          "Neither instance %s (%s) nor instance %s (%s) in cluster %s is SWAP_IN. Without a "
+              + "SWAP_IN instance, the swap can only be completed with force.", instanceName,
+          operation, matchingInstanceName, matchingOperation, clusterName)));
+    }
+    return Optional.empty();
+  }
+
   @Override
   public boolean canCompleteSwap(String clusterName, String instanceName) {
     return canCompleteSwapWithDetails(clusterName, instanceName).isSuccessful();
@@ -1044,6 +1106,12 @@ public class ZKHelixAdmin implements HelixAdmin {
           String.format("Instance %s in cluster %s is not swapping with exactly one other instance "
               + "(found %d matching instances).", instanceName, clusterName,
               swappingInstances.size())));
+    }
+
+    Optional<OperationCheckResult> instanceOperationCheck =
+        checkSwapInstanceOperations(clusterName, instanceConfig, swappingInstances.get(0), false);
+    if (instanceOperationCheck.isPresent()) {
+      return instanceOperationCheck.get();
     }
 
     InstanceConfig swapOutInstanceConfig = !instanceConfig.getInstanceOperation().getOperation()
@@ -1087,6 +1155,12 @@ public class ZKHelixAdmin implements HelixAdmin {
           instanceName, clusterName, swappingInstances.size()));
     }
 
+    Optional<OperationCheckResult> instanceOperationCheck = checkSwapInstanceOperations(
+        clusterName, instanceConfig, swappingInstances.get(0), forceComplete);
+    if (instanceOperationCheck.isPresent()) {
+      return instanceOperationCheck.get();
+    }
+
     InstanceConfig swapOutInstanceConfig = !instanceConfig.getInstanceOperation().getOperation()
         .equals(InstanceConstants.InstanceOperation.SWAP_IN)
             ? instanceConfig : swappingInstances.get(0);
@@ -1124,6 +1198,15 @@ public class ZKHelixAdmin implements HelixAdmin {
       InstanceConfig currentSwapOutInstanceConfig =
           getInstanceConfig(clusterName, swapOutInstanceConfig.getInstanceName());
       InstanceConfig config = new InstanceConfig(currentData);
+      // A concurrent call may have completed the swap after the checks above. Copying the UNKNOWN
+      // operation it left on the swap-out instance would take this instance out of the assignment.
+      if (currentSwapOutInstanceConfig.getInstanceOperation().getOperation()
+          == InstanceConstants.InstanceOperation.UNKNOWN
+          && config.getInstanceOperation().getOperation()
+          != InstanceConstants.InstanceOperation.SWAP_IN) {
+        throw new HelixException("Cluster: " + clusterName + ", instance: " + instanceName
+            + ", swap out instance became UNKNOWN before the swap was completed");
+      }
       config.overwriteInstanceConfig(currentSwapOutInstanceConfig);
       // Special handling in case the swap-out instance does not have HELIX_ENABLED or InstanceOperation set.
       return config.getRecord();
