@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.apache.helix.model.AutoPauseState;
 import org.apache.helix.model.ClusterStatus;
 import org.apache.helix.model.ControllerHistory;
 import org.apache.helix.model.ConvergenceStatus;
@@ -68,6 +69,7 @@ public class PropertyPathBuilder {
     typeToClassMapping.put(PropertyType.HISTORY, ControllerHistory.class);
     typeToClassMapping.put(PropertyType.PAUSE, PauseSignal.class);
     typeToClassMapping.put(PropertyType.MAINTENANCE, MaintenanceSignal.class);
+    typeToClassMapping.put(PropertyType.AUTO_PAUSE_STATE, AutoPauseState.class);
     typeToClassMapping.put(PropertyType.STATUS, ClusterStatus.class);
     typeToClassMapping.put(PropertyType.CONVERGENCESTATUS, ConvergenceStatus.class);
     // TODO: Below must handle the case for future versions of Task Framework with a different path
@@ -164,6 +166,7 @@ public class PropertyPathBuilder {
     addEntry(PropertyType.HISTORY, 1, "/{clusterName}/CONTROLLER/HISTORY");
     addEntry(PropertyType.PAUSE, 1, "/{clusterName}/CONTROLLER/PAUSE");
     addEntry(PropertyType.MAINTENANCE, 1, "/{clusterName}/CONTROLLER/MAINTENANCE");
+    addEntry(PropertyType.AUTO_PAUSE_STATE, 1, "/{clusterName}/CONTROLLER/AUTO_PAUSE_STATE");
     // @formatter:on
 
     // RESOURCE
@@ -626,6 +629,10 @@ public class PropertyPathBuilder {
 
   public static String pause(String clusterName) {
     return "/" + clusterName + "/CONTROLLER/PAUSE";
+  }
+
+  public static String autoPauseState(String clusterName) {
+    return "/" + clusterName + "/CONTROLLER/AUTO_PAUSE_STATE";
   }
 
   public static String maintenance(String clusterName) {
