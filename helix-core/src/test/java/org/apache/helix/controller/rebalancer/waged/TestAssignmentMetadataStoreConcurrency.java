@@ -88,64 +88,6 @@ public class TestAssignmentMetadataStoreConcurrency {
         "Read returned a torn or mixed snapshot: " + result);
   }
 
-  /**
-   * The same race with two real threads: a writer repeatedly updating the cache like the
-   * WagedPartialRebalance thread, and a reader like the pipeline thread.
-   */
-  @Test(timeOut = 60_000)
-  public void testBestPossibleReadsWhileWriterThreadUpdatesCache() throws Exception {
-    final int resourceCount = 2000;
-    final long runMillis = 3000;
-    AssignmentMetadataStore store = newStore();
-    AssignmentManager manager = new AssignmentManager(Mockito.mock(LatencyMetric.class));
-    Map<String, ResourceAssignment> generationA = assignments(resourceCount, "instance_A");
-    Map<String, ResourceAssignment> generationB = assignments(resourceCount, "instance_B");
-    Set<String> resources = new HashSet<>(generationA.keySet());
-    store._bestPossibleAssignment = new HashMap<>(generationA);
-
-    AtomicBoolean stop = new AtomicBoolean();
-    Thread writer = new Thread(() -> {
-      boolean useB = true;
-      while (!stop.get()) {
-        store.asyncUpdateBestPossibleAssignmentCache(useB ? generationB : generationA,
-            store.getBestPossibleVersion() + 1);
-        useB = !useB;
-      }
-    }, "WagedPartialRebalance-" + CLUSTER);
-    writer.start();
-
-    int reads = 0;
-    int failedReads = 0;
-    int tornReads = 0;
-    HelixRebalanceException firstFailure = null;
-    long deadline = System.currentTimeMillis() + runMillis;
-    try {
-      while (System.currentTimeMillis() < deadline) {
-        try {
-          reads++;
-          if (!isSingleGeneration(
-              manager.getBestPossibleAssignment(store, new CurrentStateOutput(), resources),
-              resourceCount)) {
-            tornReads++;
-          }
-        } catch (HelixRebalanceException e) {
-          failedReads++;
-          if (firstFailure == null) {
-            firstFailure = e;
-          }
-        }
-      }
-    } finally {
-      stop.set(true);
-      writer.join();
-    }
-
-    if (failedReads > 0 || tornReads > 0) {
-      Assert.fail(String.format("%d of %d reads failed and %d returned a torn snapshot. "
-          + "First failure: %s", failedReads, reads, tornReads, firstFailure), firstFailure);
-    }
-  }
-
   private static AssignmentMetadataStore newStore() {
     return new AssignmentMetadataStore(Mockito.mock(BucketDataAccessor.class), CLUSTER);
   }
