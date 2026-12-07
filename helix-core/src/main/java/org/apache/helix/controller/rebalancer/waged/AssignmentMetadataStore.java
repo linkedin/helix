@@ -52,6 +52,9 @@ public class AssignmentMetadataStore {
   // volatile for double-checked locking.
   // The in-memory maps are copy-on-write: readers iterate them without holding the store lock, so a
   // published map must never be mutated. Updates build a new map and swap the reference.
+  // ReadOnlyAssignmentMetadataStore and MockAssignmentMetadataStore are the exception: they keep the
+  // caller's map as is, and emergencyRebalance later merges into it. That is safe only because
+  // they are used from a single thread (the synchronous rebalancer, verifiers and tests).
   protected volatile Map<String, ResourceAssignment> _globalBaseline;
   protected volatile Map<String, ResourceAssignment> _bestPossibleAssignment;
   protected volatile int _bestPossibleVersion = 0;
@@ -90,16 +93,20 @@ public class AssignmentMetadataStore {
   }
 
   public Map<String, ResourceAssignment> getBaseline() {
-    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_globalBaseline == null) {
+    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK.
+    // Read the volatile field once: reset() can null it between a null check and the return.
+    Map<String, ResourceAssignment> baseline = _globalBaseline;
+    if (baseline == null) {
       // double-checked locking
       synchronized (this) {
-        if (_globalBaseline == null) {
-          _globalBaseline = fetchAssignmentOrDefault(_baselinePath);
+        baseline = _globalBaseline;
+        if (baseline == null) {
+          baseline = fetchAssignmentOrDefault(_baselinePath);
+          _globalBaseline = baseline;
         }
       }
     }
-    return _globalBaseline;
+    return baseline;
   }
 
   /**
@@ -113,16 +120,20 @@ public class AssignmentMetadataStore {
   }
 
   public Map<String, ResourceAssignment> getBestPossibleAssignment() {
-    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_bestPossibleAssignment == null) {
+    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK.
+    // Read the volatile field once: reset() can null it between a null check and the return.
+    Map<String, ResourceAssignment> assignment = _bestPossibleAssignment;
+    if (assignment == null) {
       // double-checked locking
       synchronized (this) {
-        if (_bestPossibleAssignment == null) {
-          _bestPossibleAssignment = fetchAssignmentOrDefault(_bestPossiblePath);
+        assignment = _bestPossibleAssignment;
+        if (assignment == null) {
+          assignment = fetchAssignmentOrDefault(_bestPossiblePath);
+          _bestPossibleAssignment = assignment;
         }
       }
     }
-    return _bestPossibleAssignment;
+    return assignment;
   }
 
   private Map<String, ResourceAssignment> fetchAssignmentOrDefault(String path) {
