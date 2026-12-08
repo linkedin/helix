@@ -51,7 +51,9 @@ Operators need the controller to stop acting automatically while humans decide.
 ### Goals
 
 - Detect dependency-failure patterns from controller-visible data and pause before dispatch.
-- Restart-safe: a controller restart or leader change must not reset or fabricate detection windows.
+- Restart-safe: a controller restart or leader change must not fabricate a detection window out of
+  nothing. A window adopted from a previous leader may overcount by a bounded amount (see
+  Restart safety).
 - Configurable per cluster with OFF / LOG_ONLY / ENFORCE so thresholds can be tuned safely.
 - Never overwrite an existing operator pause or freeze.
 
@@ -162,10 +164,30 @@ Unparseable settings turn the trigger/rule OFF.
 
 ### Restart safety
 
-Derived triggers recompute from ZK-persisted data. Persisted-window triggers store the breach start
-in `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`, written only on change plus a heartbeat while a
-window is open. If the last evaluation is older than a fixed max gap
-(`max(60s, 2 x longest duration)`), the breach start is discarded.
+Derived triggers recompute from ZK-persisted data. Persisted-window triggers
+(`ERROR_PARTITIONS`, `MISSING_TOP_STATE`) store the breach start in
+`/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` and write **only on change**: once when a breach opens and
+once when it clears. There is no heartbeat, so detection adds no ZooKeeper writes while a window
+is merely open, which matters because mass loss already causes a burst of `ParticipantHistory`
+writes (`BaseControllerDataProvider#updateOfflineInstanceHistory`) while ZooKeeper is struggling.
+That is at most two small writes per breach episode.
+
+- Write failures are best-effort: they are logged, never abort the pipeline and never block a
+  pause. The window then lives in memory only, so a leader change restarts it. This can only delay
+  a pause, never cause one.
+- Detection runs that are skipped as unhealthy neither write nor clear a window.
+- A new leader reads the stored breach start and re-checks the condition on its first healthy
+  run. If the condition no longer holds, the start is discarded; if it holds, the start is adopted.
+  Adopted starts older than `3 x durationMs` are ignored and the window restarts, so a stale entry
+  (the old leader died before recording that the condition cleared, and it returned much later)
+  cannot cause an immediate pause. Adoption is logged.
+- Residual risk: if the condition cleared and returned while no leader was watching, an adopted
+  window can overcount by up to the cap, so a pause may come earlier than `durationMs`. A rule
+  that combines a persisted trigger with a derived one using `ALL` is not exposed to this,
+  because the derived trigger needs its own full duration. This is the recommended pattern.
+- Clock skew: the stored start is a wall-clock time written by one leader and read by another.
+  Windows are minutes long and controller clocks are assumed NTP-synced to within seconds, so
+  skew is negligible.
 
 ### Resume and re-arm
 
@@ -196,8 +218,8 @@ Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITION
 
 ## Data / State Changes
 
-New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map,
-`LAST_EVALUATED_MS` and `LATCHED_RULES` (rules that fired and have not yet evaluated false since).
+New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map and
+`LATCHED_RULES` (rules that fired and have not yet evaluated false since).
 Absent when no window is open and no rule is latched.
 
 ## Implementation Plan
@@ -213,7 +235,7 @@ Absent when no window is open and no rule is latched.
 
 ## Testing Strategy
 
-Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows, gap rule and bad config.
+Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close, adoption and age cap) and bad config.
 ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
 
 ## Rollout Plan
