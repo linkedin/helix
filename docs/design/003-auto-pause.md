@@ -121,6 +121,7 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 |---|---|---|
 | `DOWN_INSTANCES` | % of routable instances offline for at least `durationMs` | derived from ParticipantHistory |
 | `FAST_LOSS` | % of instances that went offline within `windowMs` and are still offline | derived |
+| `SESSION_CHURN` | % of instances with at least `minLosses` (default 2) session losses within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
 | `STUCK_TRANSITIONS` | % of live instances whose oldest pending ST message is older than `durationMs` | derived from message timestamps |
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
@@ -143,10 +144,14 @@ Interaction with other mechanisms:
 - Frozen instances: they are excluded from the routable-instance denominator of `DOWN_INSTANCES`
   and `FAST_LOSS`, and do not count as stuck.
 
-Known limitation (v1): ZooKeeper trouble often makes participants flap (lose and regain sessions)
-rather than go cleanly offline. `FAST_LOSS` and `DOWN_INSTANCES` count only instances that are
-offline, so pure flapping may not breach them. `STUCK_TRANSITIONS` can still catch the resulting
-hung transitions. A session-churn trigger is the intended answer and is tracked as a follow-up.
+Flapping: ZooKeeper trouble often makes participants lose and regain sessions rather than go
+cleanly offline. `DOWN_INSTANCES` and `FAST_LOSS` count only instances that are offline, so pure
+flapping may never breach them. `SESSION_CHURN` targets this directly: it counts repeated session
+losses per instance within `windowMs`, regardless of the current online state. It is derived from
+ParticipantHistory on each run (no persisted state, no extra ZooKeeper writes). Whether
+ParticipantHistory records enough session data is confirmed in the detector PR; if not, the
+trigger needs a controller-recorded source. It is subject to the same unhealthy-data guard as
+the other triggers.
 
 ### Rules
 
@@ -183,7 +188,7 @@ outage would match the same rule again and undo the resume. To prevent this:
 ## API Changes
 
 `ClusterConfig` fields: `AUTO_PAUSE_MODE`,
-map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs`; percent and
+map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs, minLosses`; percent and
 count must both hold if both set) and `AUTO_PAUSE_RULE.<name>` (`mode, operator, triggers`).
 Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 3m)`.
 
@@ -204,7 +209,7 @@ Absent when no window is open and no rule is latched.
 3. Stage wiring: `AutoPauseDetectionStage`, `GenericHelixController`.
    `mvn test -pl helix-core -Dtest=TestAutoPauseIntegration`
 4. Follow-ups: metrics gauges in `ClusterStatusMonitor`, REST validation, more triggers
-   (session churn, error growth).
+   (error growth).
 
 ## Testing Strategy
 
