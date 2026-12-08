@@ -101,10 +101,17 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 
 1. Skip if mode is OFF, a pause already exists (detector state is cleared), or controller data is
    unhealthy. Unhealthy means the manager is disconnected, there are no live instances, the
-   controller's ZK session changed recently (leader change or session expiry), or the cache was
-   refreshed longer ago than a bound (a multiple of the pipeline interval). While data is
-   unhealthy, open breach windows are not advanced or discarded by this run. A stale or lagging
-   cache must never look like a mass loss.
+   controller's ZK session id changed within the last 60 seconds (session expiry or a new
+   controller instance; the first run of a controller instance counts as a change because its
+   cache was just loaded), or the ParticipantHistory read needed by `SESSION_CHURN` failed. The
+   stage can observe the session id only; it cannot observe leadership changes or cache refresh
+   age, so those are not used. The pipeline is event driven, so no refresh interval exists to
+   compare against. A skip schedules an on-demand run for when the settle period ends. Skipping
+   is bounded to 5 minutes of continuous skipping, after which detection resumes. Trade-off:
+   during ZK flapping, detection can be delayed by up to that bound. While data is unhealthy,
+   open breach windows are not advanced or discarded by this run. Each skip increments the
+   `AutoPauseSkippedUnhealthy` counter; alert on it staying non-zero, since it means detection
+   is blind.
 2. Build an `AutoPauseSnapshot` from the cache. Partition statistics are computed only if a
    referenced trigger needs them.
 3. `AutoPauseDetector` (a pure function) evaluates triggers, then rules.
@@ -124,7 +131,7 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 |---|---|---|
 | `DOWN_INSTANCES` | % of routable instances offline for at least `durationMs` | derived from ParticipantHistory |
 | `FAST_LOSS` | % of instances that went offline within `windowMs` and are still offline | derived |
-| `SESSION_CHURN` | % of instances with at least `minLosses` (default 10) session losses within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
+| `SESSION_CHURN` | % of instances with at least `minLosses` (default 5, 1..20) session starts within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
 | `STUCK_TRANSITIONS` | % of live instances whose oldest pending ST message is older than `durationMs` | derived from message timestamps |
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
@@ -133,10 +140,13 @@ Custom triggers implement `AutoPauseTrigger` and register in `AutoPauseTriggerRe
 
 `STUCK_TRANSITIONS` counts a live instance only when its oldest pending state transition message
 is **read** by the participant (delivered, not still NEW) and older than `durationMs`. It
-excludes task-framework messages and messages held back by transition throttling, so long
-legitimate transitions (large bootstraps, throttled backlogs) are not counted. `durationMs` should
-be set above the configured state transition timeout. Rules should pair it with a symptom trigger
-such as `DOWN_INSTANCES` rather than use it alone.
+excludes task-framework messages. Throttled messages are never written to ZooKeeper, so they are
+not visible to this trigger at all. Because a long legitimate transition (a large bootstrap) is
+indistinguishable from a hung one, `durationMs` has a floor of 5 minutes: smaller values are
+raised to it. The message `TIMEOUT` is usually unset (default -1), so set `durationMs` above the
+state transition timeout when one is configured. Counting old NEW messages with a separate
+threshold is deferred to a follow-up. Rules should pair it with a symptom trigger such as
+`DOWN_INSTANCES` rather than use it alone.
 
 Interaction with other mechanisms:
 
@@ -164,11 +174,14 @@ Interaction with other mechanisms:
 Flapping: ZooKeeper trouble often makes participants lose and regain sessions rather than go
 cleanly offline. `DOWN_INSTANCES` and `FAST_LOSS` count only instances that are offline, so pure
 flapping may never breach them. `SESSION_CHURN` targets this directly: it counts repeated session
-losses per instance within `windowMs`, regardless of the current online state. It is derived from
-ParticipantHistory on each run (no persisted state, no extra ZooKeeper writes). Whether
-ParticipantHistory records enough session data is confirmed in the detector PR; if not, the
-trigger needs a controller-recorded source. It is subject to the same unhealthy-data guard as
-the other triggers.
+session starts per instance within `windowMs`, regardless of the current online state. Its data
+source is the participant-written session history (`ParticipantHistory` online timestamps, capped
+at 20 entries per instance). This is best effort and can undercount, because a participant's
+write on reconnect can itself fail during the outage. There is no controller-side source in v1.
+It writes no state but needs one ZooKeeper read per instance: the reads are batched, cached for
+30 seconds, and performed only when a rule references `SESSION_CHURN`. `minLosses` defaults to 5
+and must be within 1..20 (otherwise the trigger is OFF); `windowMs` is required. It is subject to
+the same unhealthy-data guard as the other triggers.
 
 ### Rules
 
