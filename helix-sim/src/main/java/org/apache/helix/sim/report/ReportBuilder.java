@@ -434,9 +434,11 @@ public final class ReportBuilder {
         section.table(leftTable);
       }
       if (!data.map(result.get("reserve")).isEmpty()) {
-        section.text("Every probe held back " + data.map(result.get("reserve")) + " % of capacity, so WAGED placed "
-            + "against the capacity left. Probe utilizations are against that capacity; the hottest instance and "
-            + "the in-flight peak are against full capacity.");
+        List<String> reserve = new ArrayList<>();
+        data.map(result.get("reserve")).forEach((key, percent) -> reserve.add(number(percent) + "% of " + key));
+        section.text("Every probe held back " + String.join(" and ", reserve) + " of each instance's capacity, so "
+            + "WAGED placed against the capacity left. Probe utilizations are against that capacity; the hottest "
+            + "instance and the in-flight peak are against full capacity.");
       }
       if (evacuate) {
         Object batchSize = null;

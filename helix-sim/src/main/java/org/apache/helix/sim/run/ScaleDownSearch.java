@@ -216,7 +216,8 @@ class ScaleDownSearch {
     if (!_reserve.isEmpty()) {
       // WAGED places against the capacity left after the reserve, so the answer keeps that headroom.
       state = withReserve(state, _reserve);
-      _console.println("[" + variant.name + "] every probe holds back " + _reserve + " % of capacity");
+      _console.println("[" + variant.name + "] every probe holds back " + describeReserve(_reserve)
+          + " of each instance's capacity from WAGED");
     }
     _faultZones = state.getClusterConfig().isTopologyAwareEnabled();
     Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
@@ -481,7 +482,8 @@ class ScaleDownSearch {
         }
       }
       summary.put("inflight.peak." + _focusKey, best.stats.get("inflight.peak." + _focusKey));
-      reason = "Can remove " + best.k + " of " + order.size() + " serving instances (" + orderLabel
+      reason = "Can remove " + best.k + " of " + order.size() + (_spec.nodes != null ? " listed" : " serving")
+          + " instances (" + orderLabel
           + (best.k > 0 ? "; per zone " + removedPerZone : "") + ")" + describeLoad(best, hottest)
           + (firstFailure != null ? "; removing " + firstFailure.k + " fails: " + firstFailure.reason()
               : maxK < order.size() ? "; search stopped at " + maxK : "");
@@ -541,6 +543,14 @@ class ScaleDownSearch {
     return copy;
   }
 
+  /** @return "10% of CU and 5% of DISK" */
+  static String describeReserve(Map<String, Double> reserve) {
+    List<String> parts = new ArrayList<>();
+    reserve.forEach((key, percent) -> parts.add((percent == Math.rint(percent) ? String.valueOf(percent.longValue())
+        : String.valueOf(percent)) + "% of " + key));
+    return String.join(" and ", parts);
+  }
+
   /** @return the capacity left after holding back the percent; the capacity itself when there is none */
   static long reduced(long capacity, Double percent) {
     return percent == null ? capacity : (long) Math.floor(capacity * (1 - percent / 100.0));
@@ -586,7 +596,7 @@ class ScaleDownSearch {
           .append(" while replicas move");
     }
     if (!_reserve.isEmpty()) {
-      text.append(" (with ").append(_reserve).append(" % reserved)");
+      text.append(" (with ").append(describeReserve(_reserve)).append(" reserved)");
     }
     return text.toString();
   }
@@ -608,7 +618,7 @@ class ScaleDownSearch {
         }
       }
       if (top != null) {
-        probe.stats.put("inflight.maxUtil.all." + key, Math.round(1000 * fullUtilPct(top, key)) / 1000.0);
+        probe.stats.put("inflight.maxUtil.all." + key, Math.round(10 * fullUtilPct(top, key)) / 10.0);
         if (key.equals(_focusKey)) {
           probe.stats.put("inflight.peak." + key, top.instance);
         }
