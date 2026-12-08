@@ -216,6 +216,24 @@ Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITION
 
 `PauseSignal` gains `AUTO_TRIGGERED` and `AUTO_PAUSE_REASON`.
 
+REST cluster info (`ClusterInfo`) gains `autoTriggered` and `autoPauseReason` next to `paused`, so an
+operator can tell an auto pause from an operator pause and see why it fired.
+
+Metrics (`ClusterStatusMonitor`, next to the existing paused gauge): see Observability.
+
+## Observability
+
+Required before any cluster turns on ENFORCE (not a follow-up):
+
+- **Auto vs operator pause:** an `AutoPaused` gauge (0/1) next to the existing paused gauge, plus
+  `autoTriggered` and `autoPauseReason` in the REST cluster info.
+- **Rule close to firing**, per rule and per trigger, so LOG_ONLY tuning has data:
+  - value ratio: the highest observed value divided by its threshold (1.0 or above means the
+    threshold is reached);
+  - window progress: how long the condition has held divided by `durationMs`.
+- **Counters:** would-have-fired (LOG_ONLY), auto pauses triggered (ENFORCE), and detection runs
+  skipped because controller data was unhealthy.
+
 ## Data / State Changes
 
 New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map and
@@ -230,17 +248,21 @@ Absent when no window is open and no rule is latched.
    `mvn test -pl helix-core -Dtest=TestAutoPauseDetector`
 3. Stage wiring: `AutoPauseDetectionStage`, `GenericHelixController`.
    `mvn test -pl helix-core -Dtest=TestAutoPauseIntegration`
-4. Follow-ups: metrics gauges in `ClusterStatusMonitor`, REST validation, more triggers
-   (error growth).
+4. Observability (required before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
+   `autoPauseReason`, per-rule value-ratio and window-progress gauges, and the three counters in
+   `ClusterStatusMonitor`.
+5. Follow-ups: REST validation of the new config, more triggers (error growth).
 
 ## Testing Strategy
 
-Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close, adoption and age cap) and bad config.
+Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close,
+adoption and age cap), `SESSION_CHURN` with flapping instances, metric values and bad config.
 ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
 
 ## Rollout Plan
 
-OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule.
+OFF (default) -> LOG_ONLY, tune thresholds using logs and the near-firing gauges -> ENFORCE per
+rule. No cluster moves to ENFORCE until the observability items (implementation step 4) exist.
 
 ### Resume runbook
 
