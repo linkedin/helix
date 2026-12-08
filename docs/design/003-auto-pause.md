@@ -121,7 +121,7 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 |---|---|---|
 | `DOWN_INSTANCES` | % of routable instances offline for at least `durationMs` | derived from ParticipantHistory |
 | `FAST_LOSS` | % of instances that went offline within `windowMs` and are still offline | derived |
-| `SESSION_CHURN` | % of instances with at least `minLosses` (default 2) session losses within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
+| `SESSION_CHURN` | % of instances with at least `minLosses` (default 10) session losses within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
 | `STUCK_TRANSITIONS` | % of live instances whose oldest pending ST message is older than `durationMs` | derived from message timestamps |
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
