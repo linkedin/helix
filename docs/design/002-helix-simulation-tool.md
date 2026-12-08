@@ -5,7 +5,7 @@
 | **Authors** | sacchoud, Copilot |
 | **Status**  | In Review (built and validated; under review as a stack of PRs, see Implementation Plan) |
 | **Created** | 2026-10-08 |
-| **Updated** | 2026-12-03 |
+| **Updated** | 2026-12-08 |
 | **Modules** | helix-sim (new), helix-core (one additive seam) |
 | **JIRA**    | Not assigned |
 
@@ -441,6 +441,7 @@ A scenario with a `search` block answers "how many instances can be removed befo
   - Rounds run until a batch holds nothing (`isEvacuateFinished` checks for no current states), then its instances are removed and one more round runs.
   - WAGED's partial pass treats instances that are down but within their delay window as active, so it can give them replacements that cannot come up. When an evacuation stalls on those, the probe advances the virtual clock past the delay window once and records it.
   - An evacuation that still stops making progress, or exceeds `maxEvacuationRounds`, counts as `evacuationStuck`.
+  - **Drain blockers (planned).** A replica that cannot leave an evacuating instance, for example one in ERROR, stops the evacuation. Today the probe then fails as `evacuationStuck`, so that removal sets the answer even when capacity is fine. The probe will list the replicas left on the evacuating instances (resource, partition, instance, state) and report ERROR and other unmovable replicas as drain blockers, apart from the capacity limit.
   - `removeNodes.as: delete` instead deletes them and runs one round: the same placement answer, faster.
 - **Judged on WAGED's assignment** (its best possible state), because the served layout of a single round still holds the old copies of moved replicas and omits replicas on instances that are down within the delay window. Default `feasibleIf`: `rebalanceFailures == 0 and evacuationStuck == 0 and unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0`, where `.added` is relative to the probe that removes nothing.
 - **Why unplaced replicas matter.** WAGED sizes each partition's replica set by the number of active fault zones (`StateModelDefinition.getStateCountMap(activeFaultZoneCount, replicas)`). With fewer zones than replicas it places fewer replicas instead of failing, so a removal that empties a zone can pass every capacity check. A failed rebalance falls back to the last good assignment, whose replicas on removed instances also count as unplaced.
@@ -532,6 +533,7 @@ given; the seam has its own test in helix-core. An overview for users is in
 - An asynchronous global-rebalance mode for the dry run (see Risks).
 - An RC classification table for the `rca` preset (the variant comparison table shows the probe values).
 - Message, transition and throttle counts from local mode. Its rounds report the settled layout only.
+- Drain blockers in the scale-down search: ERROR or otherwise unmovable replicas on evacuating instances show only as `evacuationStuck`, without the partition.
 
 ## API Changes
 
