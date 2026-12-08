@@ -222,11 +222,18 @@ That is at most two small writes per breach episode.
 Derived triggers recompute from ZooKeeper history, so after `enableCluster(true)` an ongoing
 outage would match the same rule again and undo the resume. To prevent this:
 
-- When a rule fires, its name is recorded in the pause state (`LATCHED_RULES` in
-  `AUTO_PAUSE_STATE`, written together with the pause, so no extra write during the outage).
-- After resume, a latched rule cannot fire again until it has evaluated false for one full run;
-  it is then cleared and can fire on a later breach. The latch survives restarts and leader
-  changes because it is persisted.
+- When a rule fires, every enforced rule that is breached at that moment is latched: its name is
+  recorded in `LATCHED_RULES` in `AUTO_PAUSE_STATE`. The pause is written first, then the latch
+  (a few ZooKeeper writes during the outage, both best effort after the pause). The controller
+  retries a failed latch write on its next run. If the latch is never written, the only effect is
+  that a resume during the same outage pauses again, which is the safe direction. Auto pause
+  never creates a latch without a pause.
+- A latched rule cannot fire again until its condition has been false continuously for the clear
+  period: the largest `durationMs` or `windowMs` among its triggers (at least 10 seconds).
+  Clearing earlier would let derived triggers, which are computed from offline timestamps,
+  re-fire immediately. A breach during the clear period resets it. A rule that is removed or
+  switched OFF in config loses its latch. The latch survives restarts and leader changes because
+  it is persisted, and is never cleared by pause or resume itself.
 - Other rules that were not latched are unaffected, so a new, different failure can still pause
   the cluster.
 - Consequence, stated explicitly: after resume, if the same rule's outage continues or worsens,
@@ -265,7 +272,7 @@ Required before any cluster turns on ENFORCE (not a follow-up):
 ## Data / State Changes
 
 New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map and
-`LATCHED_RULES` (rules that fired and have not yet evaluated false since).
+`LATCHED_RULES` (rule name to the time its condition first became false, 0 while still true).
 Absent when no window is open and no rule is latched.
 
 ## Implementation Plan
