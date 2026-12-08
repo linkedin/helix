@@ -69,6 +69,16 @@ Operators need the controller to stop acting automatically while humans decide.
 - Pipeline: `GenericHelixController.createDefaultRegistry`.
 - Similar precedent: auto maintenance mode in `BestPossibleStateCalcStage`.
 
+### Why pause, not maintenance mode
+
+Maintenance mode still sends recovery transitions, which are ZooKeeper writes during the outage.
+Pause stops all of them, which is the point of this design. Trade-offs while paused:
+
+- No failover happens until an operator resumes.
+- ExternalView is not recomputed: the management-mode pipeline (`createManagementModeRegistry`) has
+  no `ExternalViewComputeStage`, so spectators see an out-of-date view. It also means no
+  ExternalView writes, which reduces ZooKeeper load.
+
 ## Design
 
 ```mermaid
@@ -78,18 +88,30 @@ flowchart LR
   B -->|ENFORCE rule fires| D[write PauseSignal + switch to management pipeline]
 ```
 
-`AutoPauseDetectionStage` (package `org.apache.helix.controller.stages`) runs right after
-`CurrentStateComputationStage`:
+`AutoPauseDetectionStage` (package `org.apache.helix.controller.stages`) runs after
+`CurrentStateComputationStage`, as the last stage of the shared preprocessing pipeline and before
+`BestPossibleStateCalcStage`. It must run after current states are computed (the signals depend on
+them) and before any transition is computed. Switching to the management-mode pipeline at this
+point skips `CustomizedStateComputationStage`, `TopStateHandoffReportStage` and the event's
+ExternalView pipeline; this is intended, since a paused cluster dispatches nothing and must not
+write ExternalView. The exact position is validated in the stage-wiring PR.
 
 1. Skip if mode is OFF, a pause already exists (detector state is cleared), or controller data is
-   unhealthy (manager disconnected or no live
-   instances), so a controller-side ZK problem never looks like a mass loss.
+   unhealthy. Unhealthy means the manager is disconnected, there are no live instances, the
+   controller's ZK session changed recently (leader change or session expiry), or the cache was
+   refreshed longer ago than a bound (a multiple of the pipeline interval). While data is
+   unhealthy, open breach windows are not advanced or discarded by this run. A stale or lagging
+   cache must never look like a mass loss.
 2. Build an `AutoPauseSnapshot` from the cache. Partition statistics are computed only if a
    referenced trigger needs them.
 3. `AutoPauseDetector` (a pure function) evaluates triggers, then rules.
 4. LOG_ONLY: log once per episode. ENFORCE: `PauseAction` creates the `PauseSignal` atomically
-   (`createPause`, fails if one exists), clears detector state, and switches pipeline. If the
-   write fails the run is aborted (fail closed) and retried on the next run.
+   (`createPause`, fails if one exists), clears detector state, and switches pipeline. The
+   ENFORCE path must not add ZooKeeper load:
+   - Auto pause does **not** set `CANCEL_PENDING_ST`. Cancelling writes one cancellation message
+     per pending transition, which is exactly the load this design avoids.
+   - If the pause write fails, the run is aborted and **no** transitions are sent (fail closed).
+     It is retried on the next run. The fallback is never "send transitions anyway".
 5. If a condition is pending, `scheduleOnDemandPipeline` is called so evaluation happens when the
    window elapses even without cluster events.
 
@@ -105,6 +127,27 @@ flowchart LR
 
 Custom triggers implement `AutoPauseTrigger` and register in `AutoPauseTriggerRegistry`.
 
+`STUCK_TRANSITIONS` counts a live instance only when its oldest pending state transition message
+is **read** by the participant (delivered, not still NEW) and older than `durationMs`. It
+excludes task-framework messages and messages held back by transition throttling, so long
+legitimate transitions (large bootstraps, throttled backlogs) are not counted. `durationMs` should
+be set above the configured state transition timeout. Rules should pair it with a symptom trigger
+such as `DOWN_INSTANCES` rather than use it alone.
+
+Interaction with other mechanisms:
+
+- `MAX_OFFLINE_INSTANCES_ALLOWED` auto maintenance: this stage runs before
+  `BestPossibleStateCalcStage`, so when both would fire on the same loss, pause wins. This is
+  intended, because maintenance mode still dispatches transitions.
+- Maintenance mode: detection is skipped while the cluster is in maintenance mode.
+- Frozen instances: they are excluded from the routable-instance denominator of `DOWN_INSTANCES`
+  and `FAST_LOSS`, and do not count as stuck.
+
+Known limitation (v1): ZooKeeper trouble often makes participants flap (lose and regain sessions)
+rather than go cleanly offline. `FAST_LOSS` and `DOWN_INSTANCES` count only instances that are
+offline, so pure flapping may not breach them. `STUCK_TRANSITIONS` can still catch the resulting
+hung transitions. A session-churn trigger is the intended answer and is tracked as a follow-up.
+
 ### Rules
 
 A rule combines triggers with `ALL` or `ANY`; the cluster pauses if any rule fires. Combining a
@@ -119,6 +162,24 @@ in `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`, written only on change plus a heart
 window is open. If the last evaluation is older than a fixed max gap
 (`max(60s, 2 x longest duration)`), the breach start is discarded.
 
+### Resume and re-arm
+
+Derived triggers recompute from ZooKeeper history, so after `enableCluster(true)` an ongoing
+outage would match the same rule again and undo the resume. To prevent this:
+
+- When a rule fires, its name is recorded in the pause state (`LATCHED_RULES` in
+  `AUTO_PAUSE_STATE`, written together with the pause, so no extra write during the outage).
+- After resume, a latched rule cannot fire again until it has evaluated false for one full run;
+  it is then cleared and can fire on a later breach. The latch survives restarts and leader
+  changes because it is persisted.
+- Other rules that were not latched are unaffected, so a new, different failure can still pause
+  the cluster.
+- Consequence, stated explicitly: after resume, if the same rule's outage continues or worsens,
+  the cluster is not re-paused automatically. Operators who want to hold the cluster can pause it
+  manually. This also gives operators a deliberate way to allow failover during a partial outage:
+  resume, and the latched rule stays quiet until the condition clears. Setting the mode to OFF is
+  not required.
+
 ## API Changes
 
 `ClusterConfig` fields: `AUTO_PAUSE_MODE`,
@@ -130,8 +191,9 @@ Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITION
 
 ## Data / State Changes
 
-New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map and
-`LAST_EVALUATED_MS`. Absent when no window is open.
+New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map,
+`LAST_EVALUATED_MS` and `LATCHED_RULES` (rules that fired and have not yet evaluated false since).
+Absent when no window is open and no rule is latched.
 
 ## Implementation Plan
 
@@ -151,5 +213,20 @@ ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
 
 ## Rollout Plan
 
-OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule. To release: verify
-dependencies, then `enableCluster(true)`.
+OFF (default) -> LOG_ONLY, tune thresholds using logs -> ENFORCE per rule.
+
+### Resume runbook
+
+Auto pause never resumes by itself. Before `enableCluster(true)`:
+
+1. Confirm the dependency (for example ZooKeeper) is healthy and stable, not just reachable.
+2. Confirm participants have reconnected and are not flapping.
+3. Review the pause reason (`AUTO_PAUSE_REASON`) and the instances and partitions that
+   triggered it.
+4. Expect a burst: on resume, all held-back failovers and recoveries are dispatched at once,
+   which can hit a dependency that has only just recovered. Before resuming, make sure the
+   existing throttling (for example `StateTransitionThrottleConfig` limits on recovery and load
+   balance transitions) is set conservatively, so the burst is spread out. Where possible, resume
+   in stages by raising the limits gradually.
+5. After resume, the rule that fired stays latched until its condition clears (see Resume and
+   re-arm), so it will not immediately pause the cluster again.
