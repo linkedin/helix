@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cli.SimCli;
 import org.apache.helix.sim.cluster.ClusterFolder;
@@ -712,6 +713,8 @@ public class TestScaleDownSearch {
     Runner.VariantResult ok = run(clean, scenario(yaml), Files.createTempDirectory("helix-sim-drain")).get("plan");
     Assert.assertEquals(ok.search.get("maxRemovable"), 1, ok.search.toString());
     Assert.assertEquals(ok.search.get("strategy"), "list");
+    Assert.assertEquals(ok.search.get("servingInstances"), 12);
+    Assert.assertEquals(ok.search.get("listedInstances"), 1);
 
     ClusterState blocked = SpecSource.build(spec("TEST_DRAIN"));
     String resource = "db0";
@@ -749,7 +752,8 @@ public class TestScaleDownSearch {
         "variants:",
         "  plain: {}",
         "  five: {reserve: {CU: 5}}",
-        "  ten: {reserve: {CU: 10}}"));
+        "  ten: {reserve: {CU: 10}}",
+        "  typo: {reserve: {cu: 10}}"));
     ClusterState state = SpecSource.build(spec("TEST_RESERVE"));
     Map<String, Runner.VariantResult> results = run(state, scenario, Files.createTempDirectory("helix-sim-reserve"));
     Assert.assertEquals(results.get("plain").search.get("maxRemovable"), 3, results.get("plain").search.toString());
@@ -767,6 +771,41 @@ public class TestScaleDownSearch {
     double inflight = ((Number) five.search.get("inflight.maxUtil.all.CU")).doubleValue();
     Assert.assertTrue(inflight >= util, inflight + " < " + util);
     Assert.assertEquals(state.getClusterConfig().getDefaultInstanceCapacityMap().get("CU"), Integer.valueOf(1000));
+    // A key the cluster does not have would be ignored silently; it is an error instead.
+    Runner.VariantResult typo = results.get("typo");
+    Assert.assertEquals(typo.verdict.status, Verdict.Status.ERROR);
+    Assert.assertTrue(typo.verdict.reason.contains("reserve cu in variant typo is not a capacity key"),
+        typo.verdict.reason);
+
+    // Instances with their own capacity are lowered too, on a copy.
+    InstanceConfig config = state.getInstanceConfig("node_00");
+    config.setInstanceCapacityMap(Collections.singletonMap("CU", 2000));
+    state.putInstanceConfig(config);
+    ClusterState reserved = ScaleDownSearch.withReserve(state, Collections.singletonMap("CU", 10.0));
+    Assert.assertEquals(reserved.getClusterConfig().getDefaultInstanceCapacityMap().get("CU"), Integer.valueOf(900));
+    Assert.assertEquals(reserved.getInstanceConfig("node_00").getInstanceCapacityMap().get("CU"),
+        Integer.valueOf(1800));
+    Assert.assertEquals(state.getInstanceConfig("node_00").getInstanceCapacityMap().get("CU"),
+        Integer.valueOf(2000));
+  }
+
+  @Test
+  public void testInflightLoadIsMeasuredInTheZoneLossCheckToo() throws Exception {
+    // feasibleIf also judges the zone-loss check, so a condition on the in-flight load must find it there.
+    ClusterState state = SpecSource.build(spec("TEST_INFLIGHT_LOSS", 15, 5));
+    String yaml = String.join("\n",
+        "name: inflight",
+        "search: {removeNodes: {strategy: mz-balanced}, tolerateZoneLoss: largest, feasibleIf: \"FEASIBLE\"}",
+        "variants:",
+        "  plan: {}");
+    Runner.VariantResult plain = run(state, scenario(yaml.replace("FEASIBLE", Scenario.SearchSpec.DEFAULT_FEASIBLE)),
+        Files.createTempDirectory("helix-sim-inflight")).get("plan");
+    Runner.VariantResult withInflight = run(state, scenario(yaml.replace("FEASIBLE",
+        Scenario.SearchSpec.DEFAULT_FEASIBLE + " and inflight.maxUtil.all.CU < 1000")),
+        Files.createTempDirectory("helix-sim-inflight")).get("plan");
+    Assert.assertTrue(((Number) plain.search.get("maxRemovable")).intValue() > 0, plain.search.toString());
+    Assert.assertEquals(withInflight.search.get("maxRemovable"), plain.search.get("maxRemovable"),
+        withInflight.search.toString());
   }
 
   @Test

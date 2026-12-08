@@ -221,7 +221,10 @@ public class RestSource {
     if (!Objects.equals(configBefore, version(configZnode))) {
       what.add("the cluster config");
     }
-    if (!new TreeSet<>(texts(get(root + "/instances").path("online"))).equals(onlineBefore)) {
+    JsonNode instances = getOrNullQuietly(root + "/instances");
+    if (instances == null) {
+      manifest.addFidelity(Manifest.CHANGE_CHECK_UNAVAILABLE);
+    } else if (!new TreeSet<>(texts(instances.path("online"))).equals(onlineBefore)) {
       what.add("the live instances");
     }
     if (!what.isEmpty()) {
@@ -271,8 +274,13 @@ public class RestSource {
     for (String segment : znode.split("/")) {
       path.append('/').append(encode(segment));
     }
+    return getOrNullQuietly(path + "?command=getStat");
+  }
+
+  /** @return the response, or null when it is not found or the request fails */
+  private JsonNode getOrNullQuietly(String path) {
     try {
-      return getOrNull(path + "?command=getStat");
+      return getOrNull(path);
     } catch (IOException e) {
       return null;
     } catch (InterruptedException e) {

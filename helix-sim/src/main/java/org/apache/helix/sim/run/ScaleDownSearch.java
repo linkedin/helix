@@ -213,6 +213,13 @@ class ScaleDownSearch {
     _zoneOutage = variant.zoneOutage != null ? variant.zoneOutage : _spec.zoneOutage;
     _outageFeasibleIf = variant.outageFeasibleIf != null ? variant.outageFeasibleIf : _spec.outageFeasibleIf;
     _reserve = variant.reserve != null ? variant.reserve : _spec.reserve;
+    List<String> capacityKeys = state.getClusterConfig().getInstanceCapacityKeys();
+    for (String key : _reserve.keySet()) {
+      if (capacityKeys == null || !capacityKeys.contains(key)) {
+        throw new IllegalArgumentException("reserve " + key + " in variant " + variant.name + " is not a capacity "
+            + "key of the cluster " + (capacityKeys == null ? "(it has none)" : capacityKeys));
+      }
+    }
     if (!_reserve.isEmpty()) {
       // WAGED places against the capacity left after the reserve, so the answer keeps that headroom.
       state = withReserve(state, _reserve);
@@ -373,7 +380,10 @@ class ScaleDownSearch {
     if (zoneLossNote != null) {
       summary.put("note", zoneLossNote);
     }
-    summary.put("servingInstances", order.size());
+    summary.put("servingInstances", _spec.nodes != null ? candidates.size() : order.size());
+    if (_spec.nodes != null) {
+      summary.put("listedInstances", order.size());
+    }
     summary.put("searchedUpTo", maxK);
     summary.put("capacityBound", bound);
     summary.put("nonServingInstances", nonServing.size());
@@ -910,7 +920,8 @@ class ScaleDownSearch {
         partitions.forEach(partition -> items.put(partition, 1L));
         probe.problems.put(stat, items);
       });
-      if (event == ZoneEvent.NONE && _startServed != null) {
+      // For every event, since feasibleIf (also used by the zone-loss check) can refer to it.
+      if (_startServed != null) {
         putInflight(probe, collector, union(_startServed, assignment));
       }
       probe.stats.put("rebalanceFailures", (long) round.failures.size());
