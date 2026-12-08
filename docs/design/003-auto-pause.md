@@ -10,6 +10,7 @@
 - [Background](#background)
 - [Design](#design)
 - [API Changes](#api-changes)
+- [Observability](#observability)
 - [Data / State Changes](#data--state-changes)
 - [Implementation Plan](#implementation-plan)
 - [Testing Strategy](#testing-strategy)
@@ -139,10 +140,24 @@ such as `DOWN_INSTANCES` rather than use it alone.
 
 Interaction with other mechanisms:
 
-- `MAX_OFFLINE_INSTANCES_ALLOWED` auto maintenance: this stage runs before
-  `BestPossibleStateCalcStage`, so when both would fire on the same loss, pause wins. This is
-  intended, because maintenance mode still dispatches transitions.
-- Maintenance mode: detection is skipped while the cluster is in maintenance mode.
+- `MAX_OFFLINE_INSTANCES_ALLOWED` auto maintenance: maintenance is the early response and auto
+  pause is the escalation. Auto maintenance enters on the first pipeline run where the count
+  exceeds its limit, with no duration. A windowed pause rule (`durationMs` > 0) cannot fire on
+  that run, so maintenance is entered first. Detection is not gated on maintenance (this stage
+  checks only for a `PAUSE` signal), so it keeps running, and pause fires once its own threshold
+  is held for its window. Example: maintenance at more than 10 instances unable to take ONLINE
+  replicas, and an auto pause rule at 20 instances down for 5 minutes.
+  - Pause thresholds should be stricter than the maintenance limit, so that pause is reached
+    only after maintenance. This is a recommendation and is not validated.
+  - `DOWN_INSTANCES` counts the same population as the maintenance budget
+    (`getInstancesUnableToAcceptOnlineReplicas`), so the two thresholds are comparable.
+  - If a rule with `durationMs` of 0 is stricter than the limit, both can fire on the same run;
+    this stage runs before `BestPossibleStateCalcStage`, so pause wins.
+  - While paused, the cluster runs the management-mode pipeline, which has no
+    `MaintenanceRecoveryStage`. Auto exit from maintenance does not run until the pause is
+    released. The maintenance signal is left in place.
+- Operator-entered maintenance: detection also runs, because it does not look at the maintenance
+  signal. An operator who wants no auto pause during maintenance sets `AUTO_PAUSE_MODE` to `OFF`.
 - Frozen instances: they are excluded from the routable-instance denominator of `DOWN_INSTANCES`
   and `FAST_LOSS`, and do not count as stuck.
 
@@ -257,7 +272,9 @@ Absent when no window is open and no rule is latched.
 
 Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close,
 adoption and age cap), `SESSION_CHURN` with flapping instances, metric values and bad config.
-ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not.
+ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not. Escalation test: the cluster
+enters auto maintenance at the `MAX_OFFLINE_INSTANCES_ALLOWED` limit, then auto pause fires when
+its stricter threshold is held for its window, while the maintenance signal stays in place.
 
 ## Rollout Plan
 
