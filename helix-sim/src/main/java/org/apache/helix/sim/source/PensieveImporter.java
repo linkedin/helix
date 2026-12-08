@@ -44,6 +44,7 @@ import java.util.zip.GZIPInputStream;
 import org.apache.helix.sim.cluster.ClusterNormalizer;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Manifest;
+import org.apache.helix.sim.engine.StateOps;
 import org.apache.helix.sim.util.Json;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 
@@ -84,6 +85,8 @@ public final class PensieveImporter {
   static final class Dump {
     final Map<String, ZNRecord> records = new TreeMap<>();
     final Map<String, String> raw = new TreeMap<>();
+    /** Paths the files say they hold, whether or not the znode existed at the target time. */
+    final java.util.Set<String> requested = new java.util.TreeSet<>();
     String target;
   }
 
@@ -148,6 +151,33 @@ public final class PensieveImporter {
     if (leader != null) {
       manifest.controllerHelixVersion = leader.getSimpleField("HELIX_VERSION");
     }
+    java.util.Set<String> names = files.stream().map(f -> f.getFileName().toString()).collect(Collectors.toSet());
+    boolean maintenancePulled = dump.requested.contains(root + "CONTROLLER/MAINTENANCE")
+        || names.contains("CONTROLLER_MAINTENANCE.txt");
+    boolean instancesPulled = dump.requested.contains(root + "INSTANCES") || names.contains("INSTANCES.txt");
+    ZNRecord maintenance = dump.records.get(root + "CONTROLLER/MAINTENANCE");
+    if (maintenance != null) {
+      state.put(StateOps.MAINTENANCE_PATH, maintenance);
+      String reason = maintenance.getSimpleField("REASON");
+      manifest.notes.add("In maintenance mode at capture" + (reason == null ? "" : " (" + reason + ")")
+          + ": the controller moves nothing until it leaves; a maintenance: off event ends it.");
+    } else if (!maintenancePulled) {
+      // Pulled by an older script that did not read the maintenance signal.
+      manifest.addFidelity(Manifest.MAINTENANCE_UNKNOWN);
+    }
+    if (instancesPulled) {
+      long messages = java.util.stream.Stream.concat(dump.records.keySet().stream(), dump.raw.keySet().stream())
+          .filter(path -> path.startsWith(root + "INSTANCES/"))
+          .map(path -> path.substring(root.length()).split("/"))
+          .filter(parts -> parts.length == 4 && parts[2].equals("MESSAGES")).count();
+      if (messages > 0) {
+        manifest.addFidelity(Manifest.PENDING_MESSAGES);
+        manifest.notes.add(messages + " message(s) were pending at capture; the copy starts with no transition "
+            + "in flight.");
+      }
+    } else {
+      manifest.addFidelity(Manifest.PENDING_MESSAGES_UNKNOWN);
+    }
     if (sessionless > 0) {
       manifest.notes.add("Imported " + sessionless + " current states.");
     }
@@ -184,6 +214,7 @@ public final class PensieveImporter {
       Matcher pathMatch = PATH.matcher(line);
       if (pathMatch.matches()) {
         path = pathMatch.group(1);
+        dump.requested.add(path);
       }
       if (line.startsWith("=== Recursive Tree Structure ===")) {
         tree = true;

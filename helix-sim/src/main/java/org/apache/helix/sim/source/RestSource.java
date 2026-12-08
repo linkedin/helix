@@ -32,6 +32,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -41,6 +45,7 @@ import org.apache.helix.model.LiveInstance;
 import org.apache.helix.sim.cluster.ClusterNormalizer;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Manifest;
+import org.apache.helix.sim.engine.StateOps;
 import org.apache.helix.sim.util.Json;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 
@@ -48,7 +53,9 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
  * Copies a cluster through helix-rest read endpoints. It does not read the WAGED assignments yet
  * (newer helix-rest serves them under {@code /clusters/{c}/wagedAssignment}), so the baseline and best
  * possible start from the served layout (flagged in the manifest). Current states come from the
- * external views unless per-instance current states are requested.
+ * external views unless per-instance current states are requested. It also copies the maintenance
+ * signal, and uses helix-rest's ZooKeeper endpoint to count pending messages and to flag a copy taken
+ * while the cluster changed (a copy is many requests, not one point in time).
  */
 public class RestSource {
   private final String _base;
@@ -90,6 +97,11 @@ public class RestSource {
     List<String> externalViews = texts(resources.path("externalViews"));
     log("copying " + instanceNames.size() + " instances (" + online.size() + " online) and "
         + idealStates.size() + " resources from " + _base);
+    Manifest manifest = state.getManifest();
+    String configZnode = cluster + "/CONFIGS/CLUSTER/" + cluster;
+    Long configBefore = version(configZnode);
+    Map<String, Long> viewsBefore = new ConcurrentHashMap<>();
+    Map<String, Future<JsonNode>> messages = new LinkedHashMap<>();
 
     ExecutorService pool = Executors.newFixedThreadPool(_parallelism);
     try {
@@ -98,6 +110,7 @@ public class RestSource {
         String path = root + "/instances/" + encode(instance);
         pending.put(ClusterState.instanceConfigPath(instance), pool.submit(() -> get(path + "/configs")));
         pending.put(ClusterState.historyPath(instance), pool.submit(() -> getOrNull(path + "/history")));
+        messages.put(instance, pool.submit(() -> stat(cluster + "/INSTANCES/" + instance + "/MESSAGES")));
       }
       for (String resource : idealStates) {
         String path = root + "/resources/" + encode(resource);
@@ -106,7 +119,14 @@ public class RestSource {
       }
       for (String resource : externalViews) {
         String path = root + "/resources/" + encode(resource) + "/externalView";
-        pending.put(ClusterState.externalViewPath(resource), pool.submit(() -> getOrNull(path)));
+        pending.put(ClusterState.externalViewPath(resource), pool.submit(() -> {
+          // The view's version just before reading it; compared again once the whole copy is done.
+          Long before = version(cluster + "/EXTERNALVIEW/" + resource);
+          if (before != null) {
+            viewsBefore.put(resource, before);
+          }
+          return getOrNull(path);
+        }));
       }
       if (currentStates) {
         for (String instance : online) {
@@ -122,6 +142,9 @@ public class RestSource {
           state.put(entry.getKey(), record(node));
         }
       }
+      copyMessageCounts(messages, manifest);
+      checkForChanges(cluster, pool, viewsBefore, externalViews.size(), configZnode, configBefore,
+          new TreeSet<>(online), root, manifest);
     } finally {
       pool.shutdownNow();
     }
@@ -130,8 +153,8 @@ public class RestSource {
       liveInstance.setSessionId(ClusterNormalizer.syntheticSession(instance, 0));
       state.putLiveInstance(liveInstance);
     }
+    copyMaintenance(state, root, manifest);
     JsonNode controller = getOrNull(root + "/controller");
-    Manifest manifest = state.getManifest();
     manifest.source = "rest";
     manifest.sourceDetail = _base + root;
     manifest.capturedAtMillis = start;
@@ -143,6 +166,125 @@ public class RestSource {
         + (currentStates ? " with per-instance current states" : "; current states from external views"));
     ClusterNormalizer.normalize(state, true);
     return state;
+  }
+
+  /** Notes messages pending at capture: the copy starts with no transition in flight. */
+  private static void copyMessageCounts(Map<String, Future<JsonNode>> messages, Manifest manifest)
+      throws Exception {
+    long pending = 0;
+    int instances = 0;
+    int known = 0;
+    for (Future<JsonNode> future : messages.values()) {
+      JsonNode stat = future.get();
+      if (stat != null && stat.has("numChildren")) {
+        known++;
+        long count = stat.get("numChildren").asLong();
+        pending += count;
+        instances += count > 0 ? 1 : 0;
+      }
+    }
+    if (known == 0 && !messages.isEmpty()) {
+      manifest.addFidelity(Manifest.PENDING_MESSAGES_UNKNOWN);
+    } else if (pending > 0) {
+      manifest.addFidelity(Manifest.PENDING_MESSAGES);
+      manifest.notes.add(pending + " message(s) were pending on " + instances + " instance(s) at capture; the copy "
+          + "starts with no transition in flight.");
+    }
+  }
+
+  /**
+   * Flags a copy taken while the cluster changed: an external view whose version moved between just before
+   * it was read and the end of the copy, a changed cluster config, or a changed set of live instances.
+   */
+  private void checkForChanges(String cluster, ExecutorService pool, Map<String, Long> viewsBefore, int views,
+      String configZnode, Long configBefore, Set<String> onlineBefore, String root, Manifest manifest)
+      throws Exception {
+    if (configBefore == null) {
+      manifest.addFidelity(Manifest.CHANGE_CHECK_UNAVAILABLE);
+      return;
+    }
+    Map<String, Future<Long>> after = new LinkedHashMap<>();
+    for (String resource : viewsBefore.keySet()) {
+      after.put(resource, pool.submit(() -> version(cluster + "/EXTERNALVIEW/" + resource)));
+    }
+    // A view whose version could not be read just before the copy read it was deleted or replaced meanwhile.
+    int changed = views - viewsBefore.size();
+    for (Map.Entry<String, Future<Long>> entry : after.entrySet()) {
+      if (!Objects.equals(entry.getValue().get(), viewsBefore.get(entry.getKey()))) {
+        changed++;
+      }
+    }
+    List<String> what = new ArrayList<>();
+    if (changed > 0) {
+      what.add(changed + " of " + views + " external views");
+    }
+    if (!Objects.equals(configBefore, version(configZnode))) {
+      what.add("the cluster config");
+    }
+    if (!new TreeSet<>(texts(get(root + "/instances").path("online"))).equals(onlineBefore)) {
+      what.add("the live instances");
+    }
+    if (!what.isEmpty()) {
+      manifest.addFidelity(Manifest.CHANGED_DURING_COPY);
+      manifest.notes.add("Changed while the copy ran: " + String.join(", ", what) + ".");
+    }
+  }
+
+  /**
+   * Copies the maintenance signal, so the simulated controller is in maintenance mode when the cluster was.
+   * Without an answer from helix-rest the copy is out of maintenance mode, and the manifest says so.
+   */
+  private void copyMaintenance(ClusterState state, String root, Manifest manifest) {
+    try {
+      JsonNode flag = getOrNull(root + "/maintenance");
+      if (flag == null || !flag.has("maintenance")) {
+        manifest.addFidelity(Manifest.MAINTENANCE_UNKNOWN);
+        return;
+      }
+      if (!flag.get("maintenance").asBoolean()) {
+        return;
+      }
+      ZNRecord signal = new ZNRecord("maintenance");
+      JsonNode fields = getOrNull(root + "/controller/maintenanceSignal");
+      if (fields != null) {
+        fields.fields().forEachRemaining(field -> {
+          if (!"clusterName".equals(field.getKey())) {
+            signal.setSimpleField(field.getKey(), field.getValue().asText());
+          }
+        });
+      }
+      state.put(StateOps.MAINTENANCE_PATH, signal);
+      String reason = signal.getSimpleField("REASON");
+      manifest.notes.add("In maintenance mode at capture" + (reason == null ? "" : " (" + reason + ")")
+          + ": the controller moves nothing until it leaves; a maintenance: off event ends it.");
+    } catch (IOException e) {
+      manifest.addFidelity(Manifest.MAINTENANCE_UNKNOWN);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      manifest.addFidelity(Manifest.MAINTENANCE_UNKNOWN);
+    }
+  }
+
+  /** @return the stat of the znode, relative to the ZooKeeper root, through helix-rest; null if unavailable */
+  private JsonNode stat(String znode) {
+    StringBuilder path = new StringBuilder("/zookeeper");
+    for (String segment : znode.split("/")) {
+      path.append('/').append(encode(segment));
+    }
+    try {
+      return getOrNull(path + "?command=getStat");
+    } catch (IOException e) {
+      return null;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    }
+  }
+
+  /** @return the data version of the znode, or null if unavailable */
+  private Long version(String znode) {
+    JsonNode stat = stat(znode);
+    return stat != null && stat.has("version") ? stat.get("version").asLong() : null;
   }
 
   private JsonNode get(String path) throws IOException, InterruptedException {

@@ -23,6 +23,7 @@ import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,10 +32,12 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
+import org.apache.helix.HelixDefinedState;
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.util.InstanceUtil;
 import org.apache.helix.sim.cluster.ClusterState;
@@ -79,6 +82,10 @@ class ScaleDownSearch {
   /** For the resize: the total requirement of the key, and the instances holding capacity before removal. */
   private long _scaledRequired;
   private int _scaledInstances;
+  /** Capacity key to the percent held back from WAGED in every probe; empty for none. */
+  private Map<String, Double> _reserve = Collections.emptyMap();
+  /** What the instances serve at the start, for the in-flight load while replicas move. */
+  private Map<String, Map<String, Map<String, String>>> _startServed;
 
   /** One evaluated removal count. */
   static final class Probe {
@@ -90,6 +97,13 @@ class ScaleDownSearch {
     Map<String, Object> stats = new LinkedHashMap<>();
     Map<String, NodeStats> nodes;
     RoundResult round;
+    /**
+     * For each stat in {@link #ADDED}: the instances or partitions ("resource/partition") with that problem,
+     * and how many (unplaced replicas per partition, else 1). Problems added are counted per item.
+     */
+    Map<String, Map<String, Long>> problems = new HashMap<>();
+    /** Replicas still on the evacuating instances when the evacuation stopped. */
+    List<Map<String, String>> leftOnEvacuating = new ArrayList<>();
     /** Fault zones with serving instances after the removal, and the most replicas any resource wants. */
     int zonesLeft;
     int replicas;
@@ -127,11 +141,17 @@ class ScaleDownSearch {
             + (blocking.isEmpty() ? "" : "; blocked by " + String.join(" + ", blocking.keySet()));
       }
       if (number(stats.get("evacuationStuck")) > 0) {
+        long blockers = number(stats.get("evacuation.drainBlockers"));
+        if (blockers > 0) {
+          return blockers + " replica(s) cannot leave the evacuating instances, which is a drain blocker, not a "
+              + "capacity limit: " + describeLeft(true);
+        }
         return "WAGED placed the replicas elsewhere, but the evacuation did not finish: "
             + stats.get("evacuationStuck") + " replicas were still on the evacuating instances after "
             + stats.get("evacuation.rounds") + " controller rounds"
             + (number(stats.get("evacuation.waitedForDelayWindow")) > 0 ? ", even after waiting out the delay "
-                + "window of the down instances WAGED had given replacements to" : "");
+                + "window of the down instances WAGED had given replacements to" : "")
+            + (leftOnEvacuating.isEmpty() ? "" : " (" + describeLeft(false) + ")");
       }
       if (zonesLeft > 0 && zonesLeft < replicas && number(stats.get("unplacedReplicas.added")) > 0) {
         return "only " + zonesLeft + " fault zone(s) left for " + replicas + " replicas: WAGED places at most one "
@@ -153,6 +173,24 @@ class ScaleDownSearch {
       return "no rebalance failure, but the feasibility condition does not hold"
           + (problems.isEmpty() ? "" : ": " + String.join(", ", problems));
     }
+
+    /** @return the first replicas left on the evacuating instances, such as "db0_24 on node_00 (ERROR)" */
+    String describeLeft(boolean blockersOnly) {
+      List<String> items = new ArrayList<>();
+      for (Map<String, String> replica : leftOnEvacuating) {
+        if (!blockersOnly || isDrainBlocker(replica.get("state"))) {
+          items.add(replica.get("partition") + " on " + replica.get("instance") + " (" + replica.get("state") + ")");
+        }
+      }
+      int shown = Math.min(5, items.size());
+      return String.join(", ", items.subList(0, shown)) + (items.size() > shown
+          ? " and " + (items.size() - shown) + " more" : "");
+    }
+  }
+
+  /** @return whether a replica in this state stays on its instance whatever the controller decides */
+  static boolean isDrainBlocker(String state) {
+    return HelixDefinedState.ERROR.name().equals(state);
   }
 
   ScaleDownSearch(Scenario scenario, RunOutput output, PrintStream console, String focusKey) {
@@ -165,12 +203,24 @@ class ScaleDownSearch {
 
   void run(ClusterState state, Scenario.Variant variant, EngineSettings settings, Runner.VariantResult result,
       long start) throws Exception {
+    if (_spec.nodes != null && variant.searchStrategy != null) {
+      throw new IllegalArgumentException("Variant " + variant.name + " sets searchStrategy, but "
+          + "search.removeNodes.nodes already fixes the order");
+    }
     RemovalOrder.Strategy strategy = variant.searchStrategy != null ? variant.searchStrategy : _spec.strategy;
+    String orderLabel = _spec.nodes != null ? "list" : strategy.label();
     _zoneLoss = variant.zoneLoss != null ? variant.zoneLoss : _spec.zoneLoss;
     _zoneOutage = variant.zoneOutage != null ? variant.zoneOutage : _spec.zoneOutage;
     _outageFeasibleIf = variant.outageFeasibleIf != null ? variant.outageFeasibleIf : _spec.outageFeasibleIf;
+    _reserve = variant.reserve != null ? variant.reserve : _spec.reserve;
+    if (!_reserve.isEmpty()) {
+      // WAGED places against the capacity left after the reserve, so the answer keeps that headroom.
+      state = withReserve(state, _reserve);
+      _console.println("[" + variant.name + "] every probe holds back " + _reserve + " % of capacity");
+    }
     _faultZones = state.getClusterConfig().isTopologyAwareEnabled();
     Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+    _startServed = served;
     StatsCollector collector = new StatsCollector(state, _focusKey);
     Map<String, NodeStats> nodes = withFaultZones(collector.nodes(served));
     Map<String, Object> startStats = collector.stats(served, null, state.getBaseline(), nodes);
@@ -213,11 +263,21 @@ class ScaleDownSearch {
     // has their replicas, and count their capacity.
     Map<String, NodeStats> orderNodes = !_reviveFirst.isEmpty() && state.getBestPossible() != null
         ? withFaultZones(collector.nodes(state.getBestPossible())) : nodes;
-    List<String> order = RemovalOrder.order(strategy, candidates, orderNodes, _focusKey, new Random(seed),
-        _reviveFirst);
+    List<String> order;
+    if (_spec.nodes != null) {
+      for (String instance : _spec.nodes) {
+        if (!candidates.contains(instance)) {
+          throw new IllegalArgumentException("search.removeNodes.nodes: " + instance + " is not a serving "
+              + "instance of the cluster (serving: enabled, live and assignable)");
+        }
+      }
+      order = new ArrayList<>(new java.util.LinkedHashSet<>(_spec.nodes));
+    } else {
+      order = RemovalOrder.order(strategy, candidates, orderNodes, _focusKey, new Random(seed), _reviveFirst);
+    }
     int maxK = _spec.max != null ? Math.min(_spec.max, order.size()) : order.size();
     _console.println("[" + variant.name + "] scale-down search: " + order.size() + " serving instances, order "
-        + strategy.label() + ", up to " + maxK + " removed");
+        + orderLabel + ", up to " + maxK + " removed");
 
     List<Probe> probes = new ArrayList<>();
     Probe best = null;
@@ -295,7 +355,13 @@ class ScaleDownSearch {
     }
 
     Map<String, Object> summary = new LinkedHashMap<>();
-    summary.put("strategy", strategy.label());
+    summary.put("strategy", orderLabel);
+    if (_spec.nodes != null) {
+      summary.put("nodes", new ArrayList<>(order));
+    }
+    if (!_reserve.isEmpty()) {
+      summary.put("reserve", new LinkedHashMap<>(_reserve));
+    }
     summary.put("method", _spec.method);
     summary.put("tolerateZoneLoss", _zoneLoss);
     summary.put("tolerateZoneOutage", _zoneOutage);
@@ -320,7 +386,7 @@ class ScaleDownSearch {
       summary.put("scaleCapacity.required", _scaledRequired);
       summary.put("scaleCapacity.instances", _scaledInstances);
     }
-    if (strategy == RemovalOrder.Strategy.RANDOM) {
+    if (strategy == RemovalOrder.Strategy.RANDOM && _spec.nodes == null) {
       summary.put("seed", seed);
     }
     Map<String, Integer> before = RemovalOrder.countByZone(order, nodes);
@@ -349,7 +415,8 @@ class ScaleDownSearch {
       for (String stat : new String[]{"util.required." + _focusKey, "maxUtil.all." + _focusKey,
           "skew.all." + _focusKey, "skew.top." + _focusKey, "unplacedReplicas", "overCapacityInstances",
           "zoneConflicts", "moves.replicas", "evacuation.rounds", "evacuation.batches", "evacuation.batchSize",
-          "evacuation.waitedForDelayWindow", "evacuation.waitingOnDownInstances", "evacuationStuck", "rounds"}) {
+          "evacuation.waitedForDelayWindow", "evacuation.waitingOnDownInstances", "evacuationStuck",
+          "evacuation.drainBlockers", "inflight.maxUtil.all." + _focusKey, "inflight.peak." + _focusKey, "rounds"}) {
         row.put(stat, probe.stats.get(stat));
       }
       if (_scaling != null) {
@@ -397,10 +464,25 @@ class ScaleDownSearch {
           failure.put("outageZone", firstFailure.zoneOutage.lostZone);
           failure.put("blocking", firstFailure.zoneOutage.blocking);
         }
+        if (!firstFailure.leftOnEvacuating.isEmpty()) {
+          failure.put("leftOnEvacuating", firstFailure.leftOnEvacuating);
+          failure.put("drainBlockers", firstFailure.stats.get("evacuation.drainBlockers"));
+        }
         summary.put("firstInfeasible", failure);
       }
-      reason = "Can remove " + best.k + " of " + order.size() + " serving instances (" + strategy.label()
-          + (best.k > 0 ? "; per zone " + removedPerZone : "") + ")"
+      Map<String, Map<String, Object>> hottest = hottest(best.nodes, collector.keys());
+      if (!hottest.isEmpty()) {
+        summary.put("hottest", hottest);
+      }
+      for (String key : collector.keys()) {
+        Object inflight = best.stats.get("inflight.maxUtil.all." + key);
+        if (inflight != null) {
+          summary.put("inflight.maxUtil.all." + key, inflight);
+        }
+      }
+      summary.put("inflight.peak." + _focusKey, best.stats.get("inflight.peak." + _focusKey));
+      reason = "Can remove " + best.k + " of " + order.size() + " serving instances (" + orderLabel
+          + (best.k > 0 ? "; per zone " + removedPerZone : "") + ")" + describeLoad(best, hottest)
           + (firstFailure != null ? "; removing " + firstFailure.k + " fails: " + firstFailure.reason()
               : maxK < order.size() ? "; search stopped at " + maxK : "");
       if (_spec.requireAtLeast != null && best.k < _spec.requireAtLeast) {
@@ -436,6 +518,150 @@ class ScaleDownSearch {
     return copy;
   }
 
+  /**
+   * @return a copy of the state whose instance capacities (the cluster default and each instance's own)
+   *         are lowered by the reserve percent of their key, so WAGED places against the capacity left
+   */
+  static ClusterState withReserve(ClusterState base, Map<String, Double> reserve) {
+    ClusterState copy = base.copy();
+    ClusterConfig config = copy.getClusterConfig();
+    Map<String, Integer> defaults = new LinkedHashMap<>(config.getDefaultInstanceCapacityMap());
+    defaults.replaceAll((key, capacity) -> (int) reduced(capacity, reserve.get(key)));
+    config.setDefaultInstanceCapacityMap(defaults);
+    copy.setClusterConfig(config);
+    for (InstanceConfig instance : copy.getInstanceConfigs().values()) {
+      Map<String, Integer> capacity = instance.getInstanceCapacityMap();
+      if (capacity != null && capacity.keySet().stream().anyMatch(reserve::containsKey)) {
+        Map<String, Integer> lowered = new LinkedHashMap<>(capacity);
+        lowered.replaceAll((key, value) -> (int) reduced(value, reserve.get(key)));
+        instance.setInstanceCapacityMap(lowered);
+        copy.putInstanceConfig(instance);
+      }
+    }
+    return copy;
+  }
+
+  /** @return the capacity left after holding back the percent; the capacity itself when there is none */
+  static long reduced(long capacity, Double percent) {
+    return percent == null ? capacity : (long) Math.floor(capacity * (1 - percent / 100.0));
+  }
+
+  /** @return utilization % of the node on the key against its full capacity, before any reserve */
+  private double fullUtilPct(NodeStats node, String key) {
+    return 100.0 * node.allUtil(key) * (1 - _reserve.getOrDefault(key, 0.0) / 100.0);
+  }
+
+  /** @return for each capacity key, the serving instance with the highest utilization and that % */
+  private Map<String, Map<String, Object>> hottest(Map<String, NodeStats> nodes, List<String> keys) {
+    Map<String, Map<String, Object>> hottest = new LinkedHashMap<>();
+    for (String key : keys) {
+      NodeStats top = null;
+      for (NodeStats node : nodes.values()) {
+        if (node.serving && node.capacity.containsKey(key)
+            && (top == null || fullUtilPct(node, key) > fullUtilPct(top, key))) {
+          top = node;
+        }
+      }
+      if (top != null) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("instance", top.instance);
+        entry.put("utilPct", Math.round(10 * fullUtilPct(top, key)) / 10.0);
+        hottest.put(key, entry);
+      }
+    }
+    return hottest;
+  }
+
+  /** @return "; hottest instance after removal: ..." for the focus key, or "" without capacity keys */
+  private String describeLoad(Probe probe, Map<String, Map<String, Object>> hottest) {
+    Map<String, Object> top = hottest.get(_focusKey);
+    if (top == null) {
+      return "";
+    }
+    StringBuilder text = new StringBuilder("; hottest instance after removal: " + top.get("instance") + " at "
+        + top.get("utilPct") + "% " + _focusKey);
+    Object inflight = probe.stats.get("inflight.maxUtil.all." + _focusKey);
+    if (probe.k > 0 && inflight != null) {
+      text.append(", up to ").append(inflight).append("% on ").append(probe.stats.get("inflight.peak." + _focusKey))
+          .append(" while replicas move");
+    }
+    if (!_reserve.isEmpty()) {
+      text.append(" (with ").append(_reserve).append(" % reserved)");
+    }
+    return text.toString();
+  }
+
+  /**
+   * Adds the in-flight load: while replicas move, an instance can hold its old replicas and its new ones
+   * at the same time. For each capacity key, the highest utilization of any serving instance holding the
+   * union of what it served at the start and what WAGED assigns it, against its full capacity.
+   */
+  private void putInflight(Probe probe, StatsCollector collector,
+      Map<String, Map<String, Map<String, String>>> union) {
+    Map<String, NodeStats> nodes = collector.nodes(union);
+    for (String key : collector.keys()) {
+      NodeStats top = null;
+      for (NodeStats node : nodes.values()) {
+        if (node.serving && node.capacity.containsKey(key)
+            && (top == null || fullUtilPct(node, key) > fullUtilPct(top, key))) {
+          top = node;
+        }
+      }
+      if (top != null) {
+        probe.stats.put("inflight.maxUtil.all." + key, Math.round(1000 * fullUtilPct(top, key)) / 1000.0);
+        if (key.equals(_focusKey)) {
+          probe.stats.put("inflight.peak." + key, top.instance);
+        }
+      }
+    }
+  }
+
+  /** @return each partition's replicas in either layout; the later layout's state wins */
+  static Map<String, Map<String, Map<String, String>>> union(Map<String, Map<String, Map<String, String>>> before,
+      Map<String, Map<String, Map<String, String>>> after) {
+    Map<String, Map<String, Map<String, String>>> union = new TreeMap<>();
+    for (Map<String, Map<String, Map<String, String>>> layout : java.util.Arrays.asList(before, after)) {
+      layout.forEach((resource, partitions) -> partitions.forEach((partition, replicas) ->
+          union.computeIfAbsent(resource, r -> new TreeMap<>()).computeIfAbsent(partition, p -> new TreeMap<>())
+              .putAll(replicas)));
+    }
+    return union;
+  }
+
+  /** @return the replicas the instances still serve: resource, partition, instance and state */
+  static List<Map<String, String>> leftOn(ClusterState state, List<String> instances) {
+    Set<String> set = new java.util.HashSet<>(instances);
+    List<Map<String, String>> left = new ArrayList<>();
+    state.getServedLayout().forEach((resource, partitions) -> partitions.forEach((partition, replicas) ->
+        replicas.forEach((instance, replicaState) -> {
+          if (set.contains(instance)) {
+            Map<String, String> row = new LinkedHashMap<>();
+            row.put("resource", resource);
+            row.put("partition", partition);
+            row.put("instance", instance);
+            row.put("state", replicaState);
+            left.add(row);
+          }
+        })));
+    return left;
+  }
+
+  /**
+   * @return problems in {@code now} that {@code then} did not have, counted per item: an instance or
+   *         partition that recovers does not hide another that breaks
+   */
+  static long added(Map<String, Long> now, Map<String, Long> then) {
+    long added = 0;
+    for (Map.Entry<String, Long> item : now.entrySet()) {
+      added += Math.max(0, item.getValue() - then.getOrDefault(item.getKey(), 0L));
+    }
+    return added;
+  }
+
+  private static long total(Map<String, Long> items) {
+    return items.values().stream().mapToLong(Long::longValue).sum();
+  }
+
   private Probe probe(ClusterState base, EngineSettings settings, List<String> order, int k, String variant,
       List<Probe> probes, Map<String, Map<String, Map<String, String>>> startLayout, Probe reference)
       throws Exception {
@@ -443,7 +669,7 @@ class ScaleDownSearch {
     Long resized = null;
     if (_scaling != null) {
       resized = _scaling.capacity(_scaledRequired, _scaledInstances - k);
-      base = withDefaultCapacity(base, _scaling.key, resized);
+      base = withDefaultCapacity(base, _scaling.key, reduced(resized, _reserve.get(_scaling.key)));
     }
     Probe probe = evaluate(base, settings, removed, startLayout, reference);
     probe.index = probes.size() + 1;
@@ -632,6 +858,9 @@ class ScaleDownSearch {
         evacuationRounds = rounds;
         stuck = left;
         batchSizeUsed = batchSize;
+        if (left > 0) {
+          probe.leftOnEvacuating = leftOn(engine.state(), removed);
+        }
       } else {
         for (String instance : removed) {
           StateOps.removeInstance(engine.state(), instance);
@@ -666,12 +895,24 @@ class ScaleDownSearch {
       // Minimum active replicas count what serves: WAGED's temporary replicas for instances that are down
       // within the delay window are in the controller's output, not in its stored assignment.
       placement(after, assignment, after.getServedLayout(), probe);
+      collector.healthProblems(assignment, probe.nodes).forEach((stat, partitions) -> {
+        Map<String, Long> items = new TreeMap<>();
+        partitions.forEach(partition -> items.put(partition, 1L));
+        probe.problems.put(stat, items);
+      });
+      if (event == ZoneEvent.NONE && _startServed != null) {
+        putInflight(probe, collector, union(_startServed, assignment));
+      }
       probe.stats.put("rebalanceFailures", (long) round.failures.size());
       probe.stats.put("passes.global", round.passes.getOrDefault("global", 0L));
       probe.stats.put("passes.partial", round.passes.getOrDefault("partial", 0L));
       probe.stats.put("passes.overwrite", round.passes.getOrDefault("overwrite", 0L));
       probe.stats.put("rounds", rounds);
       probe.stats.put("evacuationStuck", stuck);
+      if (!probe.leftOnEvacuating.isEmpty()) {
+        probe.stats.put("evacuation.drainBlockers",
+            probe.leftOnEvacuating.stream().filter(r -> isDrainBlocker(r.get("state"))).count());
+      }
       if (evacuationRounds > 0) {
         probe.stats.put("evacuation.rounds", evacuationRounds);
         probe.stats.put("evacuation.batches", batches);
@@ -690,9 +931,10 @@ class ScaleDownSearch {
         probe.stats.put("outage.rebalanceFailures", (long) round.failures.size());
       }
       for (String stat : ADDED) {
-        long now = number(probe.stats.get(stat));
-        long then = reference == null ? now : number(reference.stats.get(stat));
-        probe.stats.put(stat + ".added", Math.max(0, now - then));
+        Map<String, Long> now = probe.problems.getOrDefault(stat, Collections.emptyMap());
+        Map<String, Long> then = reference == null ? now
+            : reference.problems.getOrDefault(stat, Collections.emptyMap());
+        probe.stats.put(stat + ".added", added(now, then));
       }
       probe.failures.addAll(round.failures);
       probe.blocking.putAll(round.blockingConstraints);
@@ -785,10 +1027,10 @@ class ScaleDownSearch {
     Set<String> instances = state.getInstanceConfigs().keySet();
     Map<String, StateModelDefinition> models = state.getStateModelDefs();
     int live = Math.max(1, state.getLiveInstances().size());
-    long unplaced = 0;
-    long zoneConflicts = 0;
-    long belowMinActive = 0;
-    long noLiveReplica = 0;
+    Map<String, Long> unplaced = new TreeMap<>();
+    Map<String, Long> zoneConflicts = new TreeMap<>();
+    Map<String, Long> belowMinActive = new TreeMap<>();
+    Map<String, Long> noLiveReplica = new TreeMap<>();
     for (Map.Entry<String, IdealState> entry : state.getWagedIdealStates().entrySet()) {
       IdealState idealState = entry.getValue();
       int replicas = idealState.getReplicaCount(live);
@@ -825,19 +1067,22 @@ class ScaleDownSearch {
             conflict = true;
           }
         }
-        unplaced += Math.max(0, replicas - placed);
+        String key = entry.getKey() + "/" + partition;
+        if (placed < replicas) {
+          unplaced.put(key, (long) (replicas - placed));
+        }
         if (up < Math.min(minActive, replicas)) {
-          belowMinActive++;
+          belowMinActive.put(key, 1L);
         }
         if (up == 0) {
-          noLiveReplica++;
+          noLiveReplica.put(key, 1L);
         }
         if (conflict) {
-          zoneConflicts++;
+          zoneConflicts.put(key, 1L);
         }
       }
     }
-    long overCapacity = 0;
+    Map<String, Long> overCapacity = new TreeMap<>();
     long onNonServing = 0;
     Set<String> zonesLeft = new TreeSet<>();
     for (NodeStats node : probe.nodes.values()) {
@@ -846,7 +1091,7 @@ class ScaleDownSearch {
       }
       for (Map.Entry<String, Integer> capacity : node.capacity.entrySet()) {
         if (node.allLoad.getOrDefault(capacity.getKey(), 0L) > capacity.getValue()) {
-          overCapacity++;
+          overCapacity.put(node.instance, 1L);
           break;
         }
       }
@@ -855,12 +1100,17 @@ class ScaleDownSearch {
       }
     }
     probe.zonesLeft = zonesLeft.size();
-    probe.stats.put("unplacedReplicas", unplaced);
-    probe.stats.put("overCapacityInstances", overCapacity);
-    probe.stats.put("zoneConflicts", zoneConflicts);
+    probe.problems.put("unplacedReplicas", unplaced);
+    probe.problems.put("overCapacityInstances", overCapacity);
+    probe.problems.put("zoneConflicts", zoneConflicts);
+    probe.problems.put("belowMinActive", belowMinActive);
+    probe.problems.put("noLiveReplica", noLiveReplica);
+    probe.stats.put("unplacedReplicas", total(unplaced));
+    probe.stats.put("overCapacityInstances", total(overCapacity));
+    probe.stats.put("zoneConflicts", total(zoneConflicts));
     probe.stats.put("replicasOnNonServing", onNonServing);
-    probe.stats.put("belowMinActive", belowMinActive);
-    probe.stats.put("noLiveReplica", noLiveReplica);
+    probe.stats.put("belowMinActive", total(belowMinActive));
+    probe.stats.put("noLiveReplica", total(noLiveReplica));
     probe.stats.put("zones.serving", probe.zonesLeft);
   }
 

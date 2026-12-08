@@ -147,6 +147,12 @@ public final class ScenarioLoader {
         throw new IllegalArgumentException(
             "A scale-down search does not take events; set the cluster up with clusterConfig or variants");
       }
+    } else {
+      for (Scenario.Variant variant : scenario.variants.values()) {
+        if (variant.reserve != null) {
+          throw new IllegalArgumentException("reserve in variant " + variant.name + " needs a scale-down search");
+        }
+      }
     }
     return scenario;
   }
@@ -255,6 +261,9 @@ public final class ScenarioLoader {
         case "scaleCapacity":
           variant.scaleCapacity = capacityScaling(name, (Map<String, Object>) value);
           break;
+        case "reserve":
+          variant.reserve = reserve("variant " + name, value);
+          break;
         default:
           throw new IllegalArgumentException("Unknown field '" + entry.getKey() + "' in variant " + name);
       }
@@ -284,6 +293,25 @@ public final class ScenarioLoader {
       throw new IllegalArgumentException("scaleCapacity in variant " + variant + " needs a factor above 0");
     }
     return scaling;
+  }
+
+  /** @return capacity key to a percent from 0 up to, not including, 100 */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Double> reserve(String where, Object value) {
+    if (!(value instanceof Map)) {
+      throw new IllegalArgumentException("reserve in " + where + " must map capacity keys to a percent, "
+          + "for example {CU: 10}");
+    }
+    Map<String, Double> reserve = new LinkedHashMap<>();
+    for (Map.Entry<String, Object> entry : ((Map<String, Object>) value).entrySet()) {
+      double percent = Double.parseDouble(entry.getValue().toString());
+      if (percent < 0 || percent >= 100) {
+        throw new IllegalArgumentException("reserve " + entry.getKey() + " in " + where
+            + " must be a percent from 0 to below 100, got " + entry.getValue());
+      }
+      reserve.put(entry.getKey(), percent);
+    }
+    return reserve;
   }
 
   /** @return keep, remove, revive or window */
@@ -341,6 +369,17 @@ public final class ScenarioLoader {
               case "maxEvacuationRounds":
                 search.maxEvacuationRounds = Math.max(1, ((Number) v).intValue());
                 break;
+              case "nodes":
+                search.nodes = new ArrayList<>();
+                for (Object node : v instanceof List ? (List<Object>) v : Arrays.asList(v.toString().split(","))) {
+                  if (!node.toString().trim().isEmpty()) {
+                    search.nodes.add(node.toString().trim());
+                  }
+                }
+                if (search.nodes.isEmpty()) {
+                  throw new IllegalArgumentException("search.removeNodes.nodes needs at least one instance");
+                }
+                break;
               default:
                 throw new IllegalArgumentException("Unknown search.removeNodes field '" + option.getKey() + "'");
             }
@@ -363,6 +402,9 @@ public final class ScenarioLoader {
           break;
         case "nonServing":
           search.nonServing = nonServing(value);
+          break;
+        case "reserve":
+          search.reserve = reserve("search", value);
           break;
         default:
           throw new IllegalArgumentException("Unknown search field '" + entry.getKey() + "'");

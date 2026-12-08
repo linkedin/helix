@@ -377,8 +377,25 @@ public final class StatsCollector {
       }
     }
     stats.put("violations.capacity", overCapacity);
-    int missingTop = 0;
-    int underReplicated = 0;
+    Map<String, java.util.Set<String>> problems = healthProblems(layout, nodes, servingCount);
+    stats.put("missingTopState", problems.get("missingTopState").size());
+    stats.put("underReplicated", problems.get("underReplicated").size());
+  }
+
+  /**
+   * @return for "missingTopState" and "underReplicated", the partitions ("resource/partition") with that
+   *         problem: no top-state replica, or fewer hosting replicas than wanted, on routable instances
+   */
+  public Map<String, java.util.Set<String>> healthProblems(Map<String, Map<String, Map<String, String>>> layout,
+      Map<String, NodeStats> nodes) {
+    int serving = (int) nodes.values().stream().filter(n -> n.serving).count();
+    return healthProblems(layout, nodes, serving);
+  }
+
+  private Map<String, java.util.Set<String>> healthProblems(Map<String, Map<String, Map<String, String>>> layout,
+      Map<String, NodeStats> nodes, int servingCount) {
+    java.util.Set<String> missingTop = new java.util.TreeSet<>();
+    java.util.Set<String> underReplicated = new java.util.TreeSet<>();
     int liveCount = _state.getLiveInstances().size();
     for (Map.Entry<String, IdealState> entry : _idealStates.entrySet()) {
       String resource = entry.getKey();
@@ -399,15 +416,17 @@ public final class StatsCollector {
           }
         }
         if (!hasTop && top != null) {
-          missingTop++;
+          missingTop.add(resource + "/" + partition);
         }
         if (hostingCount < Math.min(replicas, servingCount)) {
-          underReplicated++;
+          underReplicated.add(resource + "/" + partition);
         }
       }
     }
-    stats.put("missingTopState", missingTop);
-    stats.put("underReplicated", underReplicated);
+    Map<String, java.util.Set<String>> problems = new LinkedHashMap<>();
+    problems.put("missingTopState", missingTop);
+    problems.put("underReplicated", underReplicated);
+    return problems;
   }
 
   private void putMoves(Map<String, Object> stats, Map<String, Map<String, Map<String, String>>> previous,

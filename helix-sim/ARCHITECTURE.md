@@ -8,8 +8,7 @@ and how even the load is. Some capabilities are WAGED-specific: forced passes, t
 presets, and the scale-down search.
 
 This page explains what the tool can do and how it is built. For commands and file formats, see the
-[README](README.md) and the [skill](skill/SKILL.md). The original design and its decisions are in
-[docs/design/002-helix-simulation-tool.md](../docs/design/002-helix-simulation-tool.md).
+[README](README.md) and the [skill](skill/SKILL.md).
 
 ## Contents
 
@@ -131,8 +130,8 @@ assignments, and it is what events change between rounds.
 
 | Source | Command | Gives | Missing |
 |---|---|---|---|
-| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`; current states with `--current-states` | WAGED baseline and best possible (helix-rest serves them under `/clusters/{c}/wagedAssignment`, but the source does not read them yet): the first round starts from the served layout, as the controller does when they are absent. Maintenance state |
-| Pensieve | `pensieve-script` (pull, run where the backups are), then `setup --from pensieve --dump DIR` | Configs, ideal states, external views, live instances, the controller's `HELIX_VERSION` and the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets) at a point in time; participant history and current states when the script runs with `INCLUDE_INSTANCES=1` | Without `INCLUDE_INSTANCES=1`, participant history (offline times, flagged in the manifest). Maintenance state |
+| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`, the maintenance signal; current states with `--current-states`. Through helix-rest's ZooKeeper endpoint: pending message counts, and a check that flags a copy taken while external views, the cluster config or the live instances changed | WAGED baseline and best possible (helix-rest serves them under `/clusters/{c}/wagedAssignment`, but the source does not read them yet): the first round starts from the served layout, as the controller does when they are absent. One point in time: a copy is many requests. Pending messages themselves (counted and flagged) |
+| Pensieve | `pensieve-script` (pull, run where the backups are), then `setup --from pensieve --dump DIR` | Configs, ideal states, external views, live instances, the controller's `HELIX_VERSION`, the maintenance signal and the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets) at a point in time; participant history, current states and pending message counts when the script runs with `INCLUDE_INSTANCES=1` | Without `INCLUDE_INSTANCES=1`, participant history (offline times) and pending messages, both flagged in the manifest. Pending messages themselves |
 | Folder | `setup --from folder --path PATH` | A cluster folder, a Pensieve dump folder, or a legacy single-file snapshot | Whatever the folder lacks |
 | Spec | `setup --from spec --spec FILE` | A generated cluster: node groups and zones; resources with a `rebalancer` (`waged`, `delayed-auto`, `auto`, `semi-auto`, `customized`, `user-defined`) and optional `strategy` (`auto`, `crush`, `crush-ed`, `multi-round-crush` or a class); weight distributions for WAGED resources (`constant`, `uniform`, `normal`, `lognormal`, a list, outliers); configs; liveness. Capacity settings are needed only for WAGED resources | Nothing; initial placement is `cold-start` (one controller round), `random` or `none` |
 
@@ -179,14 +178,17 @@ sequenceDiagram
   compares with the clock.
 - **Forced passes.** `settings.pass: partial | global | cold` runs one WAGED pass directly on the
   cluster model, which is how the `rca` probes work. Other resources keep their replicas.
-- **A round is one pipeline.** Rebalancers that hand over in steps (add a replica, move the top state,
-  then drop the old replica) take several rounds to settle, and the per-round `moves.*` count each step.
+- **A round runs the stages up to best possible**, and the best possible is served at once: no
+  intermediate states, throttling or messages, so rounds are not production time. Rebalancers that hand
+  over in steps (add a replica, move the top state, then drop the old replica) take several rounds to
+  settle, and the per-round `moves.*` count each step.
   The local cluster runs pipelines until quiet, so its round reports the net change. Both reach the same
   layout (checked on DelayedAuto, SemiAuto and Customized resources).
 - **Resources the controller cannot compute** (for example a user-defined class that isn't on the
   classpath) keep their replicas, as in production, and the round notes them.
-- **Determinism.** No randomness or wall-clock input reaches placement, so the same inputs give
-  byte-identical results.
+- **Repeatable.** No randomness or wall-clock input reaches placement, so the same cluster folder and
+  scenario give byte-identical results. A fresh copy of a live cluster can differ, for example near the
+  end of a delay window.
 
 #### Local-cluster engine
 
@@ -208,7 +210,7 @@ sequenceDiagram
 | Fidelity | Placement by every rebalancer, plus WAGED orchestration: change detection, global, partial and emergency passes, delay window, state mapping, maintenance entry | Also messages, throttling, intermediate states, P2P relay, transition timing |
 | Transitions | Instant | Simulated participants, configurable latency |
 | Time | Virtual clock | Compressed wall clock |
-| Determinism | Byte-identical | Best effort |
+| Repeatable | Byte-identical for the same copy and scenario | Best effort |
 | Size | Hundreds of nodes, 100k+ replicas | About 100 instances |
 
 ### Runner, variants and exit criteria
@@ -283,7 +285,16 @@ be removed before WAGED can no longer place every replica?" (dry run only).
   serve until their replacements are up, as the controller's n + 1 logic does.
 - **Feasible** when the evacuation finishes and WAGED's assignment (its best possible state) has no
   rebalance failure, no unplaced replica, no instance over capacity and no two replicas of a partition
-  in one fault zone. The check counts only problems added by the removal.
+  in one fault zone. The check counts only problems added by the removal, per instance and per
+  partition, so one that recovers does not hide another that breaks.
+- **Drain blockers:** when an evacuation stops, the replicas left on the evacuating instances are listed
+  with resource, partition and state. ERROR replicas are drain blockers: the controller never moves them,
+  so the failure says the instance cannot go until they are fixed, whatever the capacity.
+- **Load next to the answer:** the hottest instance after the removal, and the in-flight peak, the
+  highest utilization of an instance holding both its old and its new replicas while they move.
+- **Reserve:** `reserve: {KEY: percent}` lowers every instance's capacity before WAGED places anything,
+  so the answer keeps that headroom.
+- **A fixed list:** `removeNodes.nodes` removes given instances in a given order instead of a strategy.
 - **Search:** binary by default, starting from a capacity bound, then bisecting. `linear` checks every
   step.
 - **Removal orders:** `mz-balanced` (zones stay even), `mz-tightest` (adversarial),
@@ -409,8 +420,13 @@ reason instead of running.
 - **Persisted assignments.** The dry run does not write the best possible back into ideal states
   (`PERSIST_BEST_POSSIBLE_ASSIGNMENT`). That changes no placement: the FULL_AUTO rebalancers recompute
   preference lists from current states every pipeline, and SemiAuto reads only the operator's lists.
-- **Maintenance mode.** Entering it is modelled; leaving it is not automatic (`MaintenanceRecoveryStage`
-  does not run). Use the `maintenance: off` event.
+- **Maintenance mode.** Entering it is modelled, and a copy taken in maintenance mode stays in it;
+  leaving it is not automatic (`MaintenanceRecoveryStage` does not run). Use the `maintenance: off` event.
+- **Pending messages** at capture are not simulated: a copy starts with no transition in flight. The
+  manifest says how many were pending.
+- **helix-rest copies are not one point in time.** The copy reads each external view after checking its
+  version, checks again at the end, and flags the copy when the cluster changed meanwhile. A Pensieve
+  pull is one point in time.
 - **"Stable" is not a fixed point.** Rounds stop when incremental passes change nothing. A later global
   pass (controller restart, config change) can still move leftovers. Use `preset:converge` or a
   `restartController` event to check.
@@ -435,7 +451,8 @@ reason instead of running.
 ## Safety and data hygiene
 
 - Sources are only read. Nothing writes to a real cluster.
-- The local cluster binds to 127.0.0.1.
+- The local cluster binds to 127.0.0.1. `run --mode local` deletes its ZooKeeper data when the run
+  ends; `up` keeps it in `~/.helix-sim/local/<cluster>`.
 - Captured data contains real host and cluster names. It stays in the workspace (`~/.helix-sim`, or
   `HELIX_SIM_HOME`), outside any repository, and must not be committed.
 - Pensieve pulls read production ZooKeeper backups, which is privileged. The tool only generates the
@@ -446,7 +463,12 @@ reason instead of running.
 - A single-process participant simulator, to run local mode above about 100 instances.
 - `trace` (per-candidate constraint scores for one placement), `--anonymize`, `--scale`, and
   `up --rest` (`up` prints the command to start helix-rest instead).
-- An asynchronous-rebalance mode for the dry run.
+- Asynchronous WAGED passes in the dry run. Production always runs partial passes asynchronously, and
+  global ones too unless `GLOBAL_REBALANCE_ASYNC_MODE` is false; the dry run runs both synchronously.
+- The remaining controller stages in the dry run (intermediate states, throttling, messages), so rounds
+  could map to production time.
+- Deriving a scenario's events from the ZooKeeper history between two Pensieve snapshots, and comparing
+  a run's end with the later snapshot.
 - Reading WAGED assignments through helix-rest, which now exposes them, so REST copies match Pensieve.
 - Scenario events for config rewrites in a chain and for host swaps (delete plus re-add with the same
   logical ID), and a "restart until nothing moves" step before measuring a change.

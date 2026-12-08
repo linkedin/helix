@@ -26,6 +26,7 @@ for TREE in CONFIGS LIVEINSTANCES STATEMODELDEFS IDEALSTATES EXTERNALVIEW; do
   echo "  $TREE $(wc -c < "$OUT/$TREE.txt") bytes"
 done
 run -p "/$CLUSTER/CONTROLLER/LEADER" > "$OUT/CONTROLLER_LEADER.txt"
+run -p "/$CLUSTER/CONTROLLER/MAINTENANCE" > "$OUT/CONTROLLER_MAINTENANCE.txt"
 
 for KIND in BASELINE BEST_POSSIBLE; do
   run -p "/$CLUSTER/ASSIGNMENT_METADATA/$KIND/LAST_SUCCESSFUL_WRITE" > "$OUT/${KIND}__lsw.txt"
@@ -45,7 +46,8 @@ for KIND in BASELINE BEST_POSSIBLE; do
 done
 
 if [ "$INCLUDE_INSTANCES" = "1" ]; then
-  # Participant history and current states. This tree also holds status updates and can be large.
+  # Participant history, current states and pending messages. This tree also holds status updates and
+  # can be large.
   run -p "/$CLUSTER/INSTANCES" -r > "$OUT/INSTANCES.txt"
   echo "  INSTANCES $(wc -c < "$OUT/INSTANCES.txt") bytes"
 fi

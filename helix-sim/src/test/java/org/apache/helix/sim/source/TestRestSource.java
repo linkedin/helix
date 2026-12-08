@@ -23,15 +23,19 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import com.sun.net.httpserver.HttpServer;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Manifest;
+import org.apache.helix.sim.engine.StateOps;
 import org.apache.helix.sim.util.Json;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -39,9 +43,8 @@ import org.testng.annotations.Test;
 /** Serves a generated cluster through the helix-rest read endpoints and copies it back. */
 public class TestRestSource {
 
-  @Test
-  public void testCopy() throws Exception {
-    ClusterState source = SpecSource.build(TestClusters.spec("TEST_REST", 9, 2, 12, true));
+  /** @return path (with "?query" when it has one) to the JSON body helix-rest would serve */
+  private static Map<String, Object> routes(ClusterState source) {
     String cluster = source.getClusterName();
     Map<String, Object> routes = new LinkedHashMap<>();
     String root = "/admin/v2/clusters/" + cluster;
@@ -77,15 +80,36 @@ public class TestRestSource {
     controller.put("controller", "controller-1");
     controller.put("HELIX_VERSION", "9.9.9");
     routes.put(root + "/controller", controller);
+    return routes;
+  }
 
-    List<String> requests = new ArrayList<>();
+  private static Map<String, String> stat(int version, int children) {
+    Map<String, String> stat = new LinkedHashMap<>();
+    stat.put("version", String.valueOf(version));
+    stat.put("numChildren", String.valueOf(children));
+    return stat;
+  }
+
+  /**
+   * Serves the routes; a route's value can also be a function of the request count, for answers that
+   * change while the copy runs. Copies the cluster and returns the copy; records each request with its
+   * X-Test header.
+   */
+  @SuppressWarnings("unchecked")
+  private static ClusterState copy(String cluster, Map<String, Object> routes, List<String> requests)
+      throws Exception {
+    AtomicInteger count = new AtomicInteger();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/", exchange -> {
-      String path = exchange.getRequestURI().getRawPath();
+      String path = java.net.URLDecoder.decode(exchange.getRequestURI().getRawPath(), "UTF-8");
+      String query = exchange.getRequestURI().getRawQuery();
       synchronized (requests) {
         requests.add(path + " " + exchange.getRequestHeaders().getFirst("X-Test"));
       }
-      Object body = routes.get(java.net.URLDecoder.decode(path, "UTF-8"));
+      Object body = routes.get(query == null ? path : path + "?" + query);
+      if (body instanceof Function) {
+        body = ((Function<Integer, Object>) body).apply(count.incrementAndGet());
+      }
       byte[] bytes = body == null ? "{}".getBytes(StandardCharsets.UTF_8)
           : Json.compact(body).getBytes(StandardCharsets.UTF_8);
       exchange.sendResponseHeaders(body == null ? 404 : 200, bytes.length);
@@ -98,19 +122,69 @@ public class TestRestSource {
       Map<String, String> headers = new LinkedHashMap<>();
       headers.put("X-Test", "yes");
       String base = "http://127.0.0.1:" + server.getAddress().getPort() + "/admin/v2";
-      ClusterState copy = new RestSource(base, headers, 4, null).copy(cluster, false);
-      Assert.assertEquals(copy.getIdealStates(), source.getIdealStates());
-      Assert.assertEquals(copy.getInstanceConfigs().keySet(), source.getInstanceConfigs().keySet());
-      Assert.assertEquals(copy.getLiveInstances().keySet(), source.getLiveInstances().keySet());
-      Assert.assertEquals(copy.getServedLayout(), served);
-      Assert.assertNull(copy.getBaseline());
-      Assert.assertEquals(copy.getManifest().controllerHelixVersion, "9.9.9");
-      Assert.assertTrue(copy.getManifest().fidelity.contains(Manifest.NO_ASSIGNMENT_METADATA));
-      synchronized (requests) {
-        Assert.assertTrue(requests.stream().allMatch(r -> r.endsWith(" yes")), requests.toString());
-      }
+      return new RestSource(base, headers, 4, null).copy(cluster, false);
     } finally {
       server.stop(0);
     }
+  }
+
+  @Test
+  public void testCopy() throws Exception {
+    ClusterState source = SpecSource.build(TestClusters.spec("TEST_REST", 9, 2, 12, true));
+    List<String> requests = new ArrayList<>();
+    ClusterState copy = copy(source.getClusterName(), routes(source), requests);
+    Assert.assertEquals(copy.getIdealStates(), source.getIdealStates());
+    Assert.assertEquals(copy.getInstanceConfigs().keySet(), source.getInstanceConfigs().keySet());
+    Assert.assertEquals(copy.getLiveInstances().keySet(), source.getLiveInstances().keySet());
+    Assert.assertEquals(copy.getServedLayout(), source.getServedLayout());
+    Assert.assertNull(copy.getBaseline());
+    Manifest manifest = copy.getManifest();
+    Assert.assertEquals(manifest.controllerHelixVersion, "9.9.9");
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.NO_ASSIGNMENT_METADATA));
+    // Without the maintenance or ZooKeeper endpoints the copy cannot tell, and says so.
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.MAINTENANCE_UNKNOWN), manifest.fidelity.toString());
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.PENDING_MESSAGES_UNKNOWN), manifest.fidelity.toString());
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.CHANGE_CHECK_UNAVAILABLE), manifest.fidelity.toString());
+    Assert.assertNull(copy.get(StateOps.MAINTENANCE_PATH));
+    synchronized (requests) {
+      Assert.assertTrue(requests.stream().allMatch(r -> r.endsWith(" yes")), requests.toString());
+    }
+  }
+
+  @Test
+  public void testMaintenanceMessagesAndChangesDuringTheCopy() throws Exception {
+    ClusterState source = SpecSource.build(TestClusters.spec("TEST_REST_LIVE", 9, 2, 12, true));
+    String cluster = source.getClusterName();
+    Map<String, Object> routes = routes(source);
+    String root = "/admin/v2/clusters/" + cluster;
+    routes.put(root + "/maintenance", Collections.singletonMap("maintenance", true));
+    Map<String, String> signal = new LinkedHashMap<>();
+    signal.put("REASON", "host upgrade");
+    signal.put("TRIGGERED_BY", "USER");
+    signal.put("clusterName", cluster);
+    routes.put(root + "/controller/maintenanceSignal", signal);
+    String zk = "/admin/v2/zookeeper/" + cluster;
+    routes.put(zk + "/CONFIGS/CLUSTER/" + cluster + "?command=getStat", stat(4, 0));
+    List<String> instances = new ArrayList<>(source.getInstanceConfigs().keySet());
+    instances.forEach(i -> routes.put(zk + "/INSTANCES/" + i + "/MESSAGES?command=getStat",
+        stat(0, i.equals(instances.get(0)) ? 3 : 0)));
+    List<String> resources = new ArrayList<>(source.getIdealStates().keySet());
+    resources.forEach(r -> routes.put(zk + "/EXTERNALVIEW/" + r + "?command=getStat", stat(7, 0)));
+    // One view moves on between the copy reading it and the end of the copy.
+    AtomicInteger reads = new AtomicInteger();
+    routes.put(zk + "/EXTERNALVIEW/" + resources.get(0) + "?command=getStat",
+        (Function<Integer, Object>) n -> stat(7 + reads.getAndIncrement(), 0));
+
+    ClusterState copy = copy(cluster, routes, new ArrayList<>());
+    Manifest manifest = copy.getManifest();
+    Assert.assertEquals(copy.get(StateOps.MAINTENANCE_PATH).getSimpleField("REASON"), "host upgrade");
+    Assert.assertNull(copy.get(StateOps.MAINTENANCE_PATH).getSimpleField("clusterName"));
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.PENDING_MESSAGES), manifest.fidelity.toString());
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.CHANGED_DURING_COPY), manifest.fidelity.toString());
+    Assert.assertFalse(manifest.fidelity.contains(Manifest.MAINTENANCE_UNKNOWN), manifest.fidelity.toString());
+    String notes = String.join(" | ", manifest.notes);
+    Assert.assertTrue(notes.contains("3 message(s) were pending on 1 instance(s)"), notes);
+    Assert.assertTrue(notes.contains("1 of " + resources.size() + " external views"), notes);
+    Assert.assertTrue(notes.contains("In maintenance mode at capture (host upgrade)"), notes);
   }
 }

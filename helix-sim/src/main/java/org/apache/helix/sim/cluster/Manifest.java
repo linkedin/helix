@@ -43,6 +43,16 @@ public class Manifest {
   public static final String SCALED = "scaled";
   /** Fidelity flag: names were anonymized. */
   public static final String ANONYMIZED = "anonymized";
+  /** Fidelity flag: the source could not tell whether the cluster was in maintenance mode; the copy is not. */
+  public static final String MAINTENANCE_UNKNOWN = "maintenance=unknown";
+  /** Fidelity flag: messages were pending at capture; the copy starts with no transition in flight. */
+  public static final String PENDING_MESSAGES = "pendingMessages=dropped";
+  /** Fidelity flag: the source could not tell whether messages were pending. */
+  public static final String PENDING_MESSAGES_UNKNOWN = "pendingMessages=unknown";
+  /** Fidelity flag: the cluster changed while it was copied, so parts of the copy are from different moments. */
+  public static final String CHANGED_DURING_COPY = "copy=changed-during-copy";
+  /** Fidelity flag: the copy could not check whether the cluster changed while it was copied. */
+  public static final String CHANGE_CHECK_UNAVAILABLE = "copy=change-check-unavailable";
 
   public int format = FORMAT;
   public String cluster;

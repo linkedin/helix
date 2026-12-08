@@ -38,7 +38,9 @@ builds the package on first use, and sets `JAVA_HOME`.
 1. **Pick the cluster source.** Ask only if it is not clear from the request.
    - helix-rest: `scripts/helix-sim setup --from rest --url <base before /clusters> --cluster <NAME>`
      (add `--header 'Name: value'` for auth). The REST source does not read the WAGED baseline and
-     best possible yet, so the report flags that the first rounds start from the served layout.
+     best possible yet, so the report flags that the first rounds start from the served layout. A
+     REST copy is many requests, not one point in time; the setup summary flags it when the cluster
+     changed during the copy. Then suggest Pensieve, or copying again when the cluster is quiet.
    - Pensieve (includes the WAGED assignments; set `INCLUDE_INSTANCES=1` when running the script
      for participant history and current states): generate the pod script with
      `scripts/helix-sim pensieve-script --cluster <NAME> --time 'YYYY-MM-DD HH:MM:SS' --backup-dir <dir> -o pull.sh`,
@@ -49,14 +51,17 @@ builds the package on first use, and sets `JAVA_HOME`.
      snapshot): `scripts/helix-sim setup --from folder --path <PATH>`.
    - A spec (nodes, resources, partitions, configs) from the user's words: write a spec YAML in the
      workspace (format below), show it, then `scripts/helix-sim setup --from spec --spec <FILE>`.
-   Show the setup summary, including any fidelity notes.
+   Show the setup summary, including any fidelity notes. If it says the cluster was in maintenance
+   mode, the copy is too, and the controller moves nothing until a `maintenance: off` event.
 2. **Look at the starting point:** `scripts/helix-sim inspect <cluster folder> --focus-key <KEY>`.
    The focus key is the capacity key the user cares about (often CU); default is the first key.
 3. **Write the scenario** as YAML in the workspace (format below) from the request, or use a preset
    (`scripts/helix-sim presets`). Show it before running.
 4. **Run:** `scripts/helix-sim run <cluster folder> --scenario <FILE|preset:NAME> [--mode local] [-j 4]`.
    Use `--mode local` only to check a result with real messages, transitions and throttling (rounds still
-   report the settled layout, not the messages); the dry run is faster and deterministic. For clusters with more than about 100 instances prefer the dry run.
+   report the settled layout, not the messages); the dry run is faster and repeatable, but its rounds are
+   not production time (each serves the best possible at once). For clusters with more than about 100
+   instances prefer the dry run.
    Exit code 0 means every variant passed, 1 a variant failed its criteria, 2 an error.
 5. **Report back:** the verdict per variant, the key stats at the start and end (from the console and
    `report.md`), and the paths of `report.html` and `report.md`. Offer xlsx
@@ -105,6 +110,14 @@ take, with the hard constraints that blocked it, such as FAULT_ZONE and NODE_CAP
   `nonServing: window` brings back only those WAGED still assigns replicas to and removes the rest.
 - The search assumes that if removing k fails, removing more fails too; `method: linear` checks every
   step when that matters.
+- If the failure names drain blockers (ERROR replicas on an instance being evacuated), say that the
+  limit is those replicas, not capacity: list them (the report's table has resource, partition and
+  state) and give the answer again once they are reset or dropped, or with a removal list that skips
+  those instances.
+- Report the hottest instance after the removal and the in-flight peak (an instance holding old and
+  new replicas while they move) from the verdict. If the user wants headroom, rerun with
+  `search: {reserve: {CU: 10}}`: WAGED then places against 90% of each instance's CU.
+- For an actual removal plan, pass the instances in order with `removeNodes: {nodes: [a, b, c]}`.
 
 ## Spec format (cluster from given constraints)
 
@@ -202,13 +215,15 @@ A scale-down search replaces `events` and `exit` (except `timeout`) with a `sear
 ```yaml
 search:
   removeNodes: {strategy: mz-balanced, method: binary, step: 1, max: 50, as: evacuate}   # as: delete is faster
+                               # or nodes: [a, b, c]: remove these, in this order, instead of a strategy
   feasibleIf: "rebalanceFailures == 0 and evacuationStuck == 0 and unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0"
   tolerateZoneOutage: none     # largest | every: zone back within the delay window
   outageFeasibleIf: "belowMinActive.added == 0 and noLiveReplica.added == 0"   # add "rebalanceFailures == 0" to be strict
   tolerateZoneLoss: none       # largest | every: zone down past the window
   nonServing: keep             # remove (gone for good), revive (back from a short maintenance), window (as WAGED sees them)
   requireAtLeast: 4            # optional; FAIL below it
-variants:                      # per variant: searchStrategy, tolerateZoneOutage, outageFeasibleIf, tolerateZoneLoss, nonServing, seed, scaleCapacity
+  reserve: {CU: 10}            # optional; percent of each instance's capacity held back from WAGED
+variants:                      # per variant: searchStrategy, tolerateZoneOutage, outageFeasibleIf, tolerateZoneLoss, nonServing, seed, scaleCapacity, reserve
   mz-balanced: {}
   mz-tightest: {searchStrategy: mz-tightest}
   random-1: {searchStrategy: random, seed: 1}
@@ -225,9 +240,11 @@ zones first: best case for surviving a zone loss when instances can be chosen), 
 `least-loaded`, `most-loaded`, `random`, `name`. Probe stats
 (judged on WAGED's assignment): `unplacedReplicas`, `overCapacityInstances`, `zoneConflicts`,
 `belowMinActive`, `noLiveReplica` (on what the controller serves), `replicasOnNonServing`,
-`zones.serving`, `search.k`, each with `.added` (relative to removing nothing), plus the stats below.
-Outage checks also record `outage.maxUtil.top.K`, `outage.missingTopState`, `outage.maintenance`
-and `passes.overwrite`.
+`zones.serving`, `search.k`, each with `.added` (problems relative to removing nothing, counted per
+instance and per partition), plus `evacuationStuck`, `evacuation.drainBlockers`,
+`inflight.maxUtil.all.K` (utilization of an instance holding its old and new replicas while they move,
+against full capacity) and the stats below. Outage checks also record `outage.maxUtil.top.K`,
+`outage.missingTopState`, `outage.maintenance` and `passes.overwrite`.
 
 Stats usable in conditions (per capacity key K): `skew.top.K`, `skew.all.K` (max/mean of utilization
 over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.all.K`,

@@ -41,7 +41,6 @@ public class TestLocalClusterEngine {
   /** One hour of delay becomes ten seconds: long enough to settle inside it, short enough to wait out. */
   private static EngineSettings settings() throws Exception {
     EngineSettings settings = new EngineSettings();
-    settings.workDir = Files.createTempDirectory("helix-sim-local-test").toString();
     settings.settleQuietMillis = 1500;
     settings.roundTimeoutMillis = 120_000;
     settings.timeCompression = 360;
@@ -122,8 +121,11 @@ public class TestLocalClusterEngine {
   @Test
   public void testMaintenanceEnteredByTheControllerCanBeEnded() throws Exception {
     ClusterState state = SpecSource.build(TestClusters.spec("TEST_MAINT", 6, 1, 6, false));
+    java.nio.file.Path work;
     try (LocalClusterEngine engine = new LocalClusterEngine()) {
       engine.start(state, settings());
+      work = engine.tempWork();
+      Assert.assertTrue(Files.isDirectory(work), String.valueOf(work));
       org.apache.helix.model.MaintenanceSignal signal = new org.apache.helix.model.MaintenanceSignal("maintenance");
       signal.setReason("written by the controller");
       engine.cluster().write(StateOps.MAINTENANCE_PATH, signal.getRecord());
@@ -133,6 +135,8 @@ public class TestLocalClusterEngine {
       engine.runRound(2);
       Assert.assertNull(engine.cluster().read(StateOps.MAINTENANCE_PATH));
     }
+    // The ZooKeeper data holds the cluster's configs: nothing stays behind in the temp directory.
+    Assert.assertFalse(Files.exists(work), work + " was left behind");
   }
 
   @Test

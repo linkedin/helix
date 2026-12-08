@@ -51,6 +51,16 @@ public final class ReportBuilder {
     FIDELITY.put(Manifest.SCALED, "The cluster was scaled down; skew and lumpiness can differ from the "
         + "source.");
     FIDELITY.put(Manifest.ANONYMIZED, "Names were anonymized.");
+    FIDELITY.put(Manifest.MAINTENANCE_UNKNOWN, "The source could not tell whether the cluster was in maintenance "
+        + "mode; the copy is not, so the controller moves replicas as usual.");
+    FIDELITY.put(Manifest.PENDING_MESSAGES, "Messages were pending at capture (see the notes); the copy starts "
+        + "with no transition in flight.");
+    FIDELITY.put(Manifest.PENDING_MESSAGES_UNKNOWN, "The source could not tell whether messages were pending; "
+        + "the copy starts with no transition in flight.");
+    FIDELITY.put(Manifest.CHANGED_DURING_COPY, "The cluster changed while it was copied through helix-rest (see "
+        + "the notes), so parts of the copy are from different moments. A Pensieve pull is one point in time.");
+    FIDELITY.put(Manifest.CHANGE_CHECK_UNAVAILABLE, "The copy could not check whether the cluster changed while "
+        + "it was copied (helix-rest's ZooKeeper endpoint did not answer).");
   }
 
   private ReportBuilder() {
@@ -293,7 +303,7 @@ public final class ReportBuilder {
         "Stats and charts of a probe describe WAGED's assignment, not the transient layout while replicas move."));
     ReportContent.Table answer = new ReportContent.Table("Variant", "Removal order", "Survive losing a zone",
         "Ride out a zone outage", "Down instances", "Serving instances", "Can remove", "Fewest removed from a zone",
-        "Fails at", "Why it fails");
+        "Hottest after removal (" + focus + ")", "Fails at", "Why it fails");
     // Lowest and highest answer per setting, across removal orders: the lowest is the worst case.
     Map<String, List<Object[]>> bySetting = new LinkedHashMap<>();
     ReportContent.Chart utilization = new ReportContent.Chart();
@@ -315,7 +325,7 @@ public final class ReportBuilder {
       String down = String.valueOf(result.getOrDefault("nonServing", "kept"));
       answer.row(Arrays.asList(String.valueOf(variant.get("name")), String.valueOf(result.get("strategy")),
           zoneLoss, zoneOutage, down, number(result.get("servingInstances")), number(result.get("maxRemovable")),
-          number(result.get("removedFromEveryZone")), number(failure.get("k")),
+          number(result.get("removedFromEveryZone")), hottestCell(data, result, focus), number(failure.get("k")),
           failure.isEmpty() ? "" : String.valueOf(failure.get("reason"))));
       if (result.get("maxRemovable") instanceof Number) {
         bySetting.computeIfAbsent(zoneLoss + "|" + zoneOutage + "|" + down, s -> new ArrayList<>()).add(new Object[]{
@@ -407,6 +417,27 @@ public final class ReportBuilder {
         probes.row(cells);
       }
       section.table(probes);
+      Map<String, Object> firstFailure = data.map(result.get("firstInfeasible"));
+      List<Object> left = data.list(firstFailure.get("leftOnEvacuating"));
+      if (!left.isEmpty()) {
+        section.text("Replicas still on the evacuating instances when removing " + number(firstFailure.get("k"))
+            + " stopped. ERROR replicas are drain blockers: the controller does not move them, so the instance "
+            + "cannot be removed until they are reset or dropped, whatever the capacity.");
+        ReportContent.Table leftTable =
+            new ReportContent.Table("Resource", "Partition", "Instance", "State", "Drain blocker");
+        for (Object item : left) {
+          Map<String, Object> replica = data.map(item);
+          leftTable.row(Arrays.asList(String.valueOf(replica.get("resource")),
+              String.valueOf(replica.get("partition")), String.valueOf(replica.get("instance")),
+              String.valueOf(replica.get("state")), "ERROR".equals(replica.get("state")) ? "yes" : "no"));
+        }
+        section.table(leftTable);
+      }
+      if (!data.map(result.get("reserve")).isEmpty()) {
+        section.text("Every probe held back " + data.map(result.get("reserve")) + " % of capacity, so WAGED placed "
+            + "against the capacity left. Probe utilizations are against that capacity; the hottest instance and "
+            + "the in-flight peak are against full capacity.");
+      }
       if (evacuate) {
         Object batchSize = null;
         boolean waited = false;
@@ -617,6 +648,20 @@ public final class ReportBuilder {
       section.table(table);
       hottest(section, data, name, ((Number) variant.getOrDefault("rounds", 0)).intValue(), focus);
     }
+  }
+
+  /** @return "node_07 93.3%", plus the in-flight peak while replicas move, for the answer table */
+  private static String hottestCell(RunData data, Map<String, Object> result, String focus) {
+    Map<String, Object> top = data.map(data.map(result.get("hottest")).get(focus));
+    if (top.isEmpty()) {
+      return "";
+    }
+    String cell = top.get("instance") + " " + top.get("utilPct") + "%";
+    Object inflight = result.get("inflight.maxUtil.all." + focus);
+    if (inflight != null && ((Number) result.getOrDefault("maxRemovable", 0)).intValue() > 0) {
+      cell += "; up to " + inflight + "% on " + result.get("inflight.peak." + focus) + " while replicas move";
+    }
+    return cell;
   }
 
   private static void hottest(ReportContent.Section section, RunData data, String variant, int lastRound,

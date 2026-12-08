@@ -78,6 +78,8 @@ public class Scenario {
     public Long seed;
     /** For a scale-down search: resize the default instance capacity to the instances left. */
     public CapacityScaling scaleCapacity;
+    /** For a scale-down search: capacity key to the percent held back from WAGED; overrides the scenario's. */
+    public Map<String, Double> reserve;
     public Map<String, Object> source = new LinkedHashMap<>();
 
     public EngineSettings apply(EngineSettings base) {
@@ -130,6 +132,13 @@ public class Scenario {
     public static final String DEFAULT_FEASIBLE = "rebalanceFailures == 0 and evacuationStuck == 0"
         + " and unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0";
     public RemovalOrder.Strategy strategy = RemovalOrder.Strategy.MZ_BALANCED;
+    /** The instances to remove, in this order, instead of a removal strategy; null to use the strategy. */
+    public List<String> nodes;
+    /**
+     * Capacity key to the percent of every instance's capacity held back from WAGED, so the answer keeps
+     * that headroom: WAGED places against the capacity left, not the full one.
+     */
+    public Map<String, Double> reserve = new LinkedHashMap<>();
     /**
      * Remove instances the way a scale-down does: the EVACUATE operation, which keeps the old replicas
      * serving until their replacements are up, then removal once the instances hold nothing. False
@@ -190,7 +199,13 @@ public class Scenario {
 
     public Map<String, Object> describe() {
       Map<String, Object> map = new LinkedHashMap<>();
-      map.put("strategy", strategy.label());
+      map.put("strategy", nodes != null ? "list" : strategy.label());
+      if (nodes != null) {
+        map.put("nodes", nodes);
+      }
+      if (!reserve.isEmpty()) {
+        map.put("reserve", reserve);
+      }
       map.put("removeAs", evacuate ? "evacuate" : "delete");
       if (evacuate) {
         map.put("maxEvacuationRounds", maxEvacuationRounds);

@@ -35,6 +35,7 @@ import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Layouts;
 import org.apache.helix.sim.cluster.Manifest;
+import org.apache.helix.sim.engine.StateOps;
 import org.apache.helix.sim.util.Json;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.testng.Assert;
@@ -136,6 +137,42 @@ public class TestPensieveImporter {
     Assert.assertEquals(imported.getManifest().source, "pensieve");
     Assert.assertEquals(imported.getManifest().capturedAt, "2026-09-22T07:25:34Z");
     Assert.assertTrue(imported.getManifest().fidelity.contains(Manifest.CURRENT_STATES_FROM_EXTERNAL_VIEW));
+    // A pull without the maintenance signal or INSTANCES cannot tell either.
+    Assert.assertTrue(imported.getManifest().fidelity.contains(Manifest.MAINTENANCE_UNKNOWN));
+    Assert.assertTrue(imported.getManifest().fidelity.contains(Manifest.PENDING_MESSAGES_UNKNOWN));
+  }
+
+  @Test
+  public void testMaintenanceSignalAndPendingMessages() throws Exception {
+    ClusterState source = SpecSource.build(TestClusters.spec("TEST_PENSIEVE_MM", 9, 2, 12, true));
+    Path dir = Files.createTempDirectory("helix-sim-pensieve");
+    writeDump(source, dir);
+    String root = "/" + source.getClusterName();
+    ZNRecord signal = new ZNRecord("maintenance");
+    signal.setSimpleField("REASON", "host upgrade");
+    String data = "Data (60 bytes):\n  " + Json.compact(signal) + "\n\nChildren: (none)\n";
+    Files.write(dir.resolve("CONTROLLER_MAINTENANCE.txt"),
+        (header(root + "/CONTROLLER/MAINTENANCE") + data).getBytes(StandardCharsets.UTF_8));
+    Map<String, ZNRecord> instances = new TreeMap<>();
+    instances.put("node_00/MESSAGES/msg-1", new ZNRecord("msg-1"));
+    instances.put("node_01/MESSAGES/msg-2", new ZNRecord("msg-2"));
+    Files.write(dir.resolve("INSTANCES.txt"),
+        treeDump(root + "/INSTANCES", instances).getBytes(StandardCharsets.UTF_8));
+
+    ClusterState imported = PensieveImporter.importDump(dir, null, null);
+    Assert.assertEquals(imported.get(StateOps.MAINTENANCE_PATH).getSimpleField("REASON"), "host upgrade");
+    Manifest manifest = imported.getManifest();
+    Assert.assertFalse(manifest.fidelity.contains(Manifest.MAINTENANCE_UNKNOWN), manifest.fidelity.toString());
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.PENDING_MESSAGES), manifest.fidelity.toString());
+    String notes = String.join(" | ", manifest.notes);
+    Assert.assertTrue(notes.contains("2 message(s) were pending"), notes);
+
+    // Pulled but not in maintenance: no signal and no flag.
+    Files.write(dir.resolve("CONTROLLER_MAINTENANCE.txt"), (header(root + "/CONTROLLER/MAINTENANCE")
+        + "ZNode does not exist at the target time\n").getBytes(StandardCharsets.UTF_8));
+    ClusterState out = PensieveImporter.importDump(dir, null, null);
+    Assert.assertNull(out.get(StateOps.MAINTENANCE_PATH));
+    Assert.assertFalse(out.getManifest().fidelity.contains(Manifest.MAINTENANCE_UNKNOWN));
   }
 
   /** Optional check against a real pull kept outside the repository. */

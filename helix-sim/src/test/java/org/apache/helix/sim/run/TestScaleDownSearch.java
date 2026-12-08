@@ -46,6 +46,7 @@ import org.apache.helix.sim.scenario.ScenarioLoader;
 import org.apache.helix.sim.source.SpecSource;
 import org.apache.helix.sim.stats.NodeStats;
 import org.apache.helix.sim.stats.StatsCollector;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 import org.yaml.snakeyaml.Yaml;
@@ -696,6 +697,88 @@ public class TestScaleDownSearch {
     Assert.assertEquals(resizedAt.get(9), Long.valueOf(3360), resizedAt.toString());
     // The cluster itself keeps its capacity: each probe resizes a copy.
     Assert.assertEquals(state.getClusterConfig().getDefaultInstanceCapacityMap().get("CU"), Integer.valueOf(1000));
+  }
+
+  @Test
+  public void testErrorReplicaIsADrainBlocker() throws Exception {
+    // A fixed list removes node_00 only. 11 instances still hold every replica, so it can go, unless one of
+    // its replicas is in ERROR: the controller never moves that one, so the evacuation cannot finish.
+    String yaml = String.join("\n",
+        "name: drain",
+        "search: {removeNodes: {nodes: [node_00]}}",
+        "variants:",
+        "  plan: {}");
+    ClusterState clean = SpecSource.build(spec("TEST_DRAIN"));
+    Runner.VariantResult ok = run(clean, scenario(yaml), Files.createTempDirectory("helix-sim-drain")).get("plan");
+    Assert.assertEquals(ok.search.get("maxRemovable"), 1, ok.search.toString());
+    Assert.assertEquals(ok.search.get("strategy"), "list");
+
+    ClusterState blocked = SpecSource.build(spec("TEST_DRAIN"));
+    String resource = "db0";
+    String partition = blocked.getServedLayout().get(resource).entrySet().stream()
+        .filter(p -> p.getValue().containsKey("node_00")).findFirst().get().getKey();
+    ZNRecord currentState = blocked.get(ClusterState.currentStatePath("node_00", resource));
+    currentState.getMapField(partition).put("CURRENT_STATE", "ERROR");
+    blocked.put(ClusterState.currentStatePath("node_00", resource), currentState);
+    Runner.VariantResult result =
+        run(blocked, scenario(yaml), Files.createTempDirectory("helix-sim-drain")).get("plan");
+    Assert.assertEquals(result.search.get("maxRemovable"), 0, result.search.toString());
+    @SuppressWarnings("unchecked")
+    Map<String, Object> failure = (Map<String, Object>) result.search.get("firstInfeasible");
+    Assert.assertEquals(number(failure.get("drainBlockers")), 1L, failure.toString());
+    String reason = String.valueOf(failure.get("reason"));
+    Assert.assertTrue(reason.contains("drain blocker") && reason.contains(partition + " on node_00 (ERROR)"), reason);
+    @SuppressWarnings("unchecked")
+    List<Map<String, String>> left = (List<Map<String, String>>) failure.get("leftOnEvacuating");
+    Assert.assertEquals(left.size(), 1, left.toString());
+    Assert.assertEquals(left.get(0).get("resource"), resource);
+
+    Runner.VariantResult unknown = run(clean, scenario(yaml.replace("node_00]", "node_99]")),
+        Files.createTempDirectory("helix-sim-drain")).get("plan");
+    Assert.assertEquals(unknown.verdict.status, Verdict.Status.ERROR);
+    Assert.assertTrue(unknown.verdict.reason.contains("node_99 is not a serving instance"), unknown.verdict.reason);
+  }
+
+  @Test
+  public void testReserveLowersTheCapacityWagedPlacesAgainst() throws Exception {
+    // 12 instances of 1000 CU in 3 zones, 2800 CU per zone: one instance per zone can go (3 left need
+    // 933 CU each). Holding back 5% (950 CU left) still allows it; 10% (900 CU) leaves no zone room for any.
+    Scenario scenario = scenario(String.join("\n",
+        "name: reserve",
+        "search: {removeNodes: {strategy: mz-balanced}}",
+        "variants:",
+        "  plain: {}",
+        "  five: {reserve: {CU: 5}}",
+        "  ten: {reserve: {CU: 10}}"));
+    ClusterState state = SpecSource.build(spec("TEST_RESERVE"));
+    Map<String, Runner.VariantResult> results = run(state, scenario, Files.createTempDirectory("helix-sim-reserve"));
+    Assert.assertEquals(results.get("plain").search.get("maxRemovable"), 3, results.get("plain").search.toString());
+    Runner.VariantResult five = results.get("five");
+    Assert.assertEquals(five.search.get("maxRemovable"), 3, five.search.toString());
+    Assert.assertEquals(results.get("ten").search.get("maxRemovable"), 0, results.get("ten").search.toString());
+    // The hottest instance is reported against its full capacity, and the reserve keeps it under 95%.
+    @SuppressWarnings("unchecked")
+    Map<String, Map<String, Object>> hottest = (Map<String, Map<String, Object>>) five.search.get("hottest");
+    double util = ((Number) hottest.get("CU").get("utilPct")).doubleValue();
+    Assert.assertTrue(util > 90 && util <= 95, hottest.toString());
+    String hot = "hottest instance after removal: " + hottest.get("CU").get("instance");
+    Assert.assertTrue(five.verdict.reason.contains(hot), five.verdict.reason);
+    // While replicas move, an instance can hold old and new replicas at once: never less than the end state.
+    double inflight = ((Number) five.search.get("inflight.maxUtil.all.CU")).doubleValue();
+    Assert.assertTrue(inflight >= util, inflight + " < " + util);
+    Assert.assertEquals(state.getClusterConfig().getDefaultInstanceCapacityMap().get("CU"), Integer.valueOf(1000));
+  }
+
+  @Test
+  public void testProblemsAddedAreCountedPerItem() {
+    // An instance that recovers does not hide another that breaks.
+    Map<String, Long> node0 = Collections.singletonMap("node_0", 1L);
+    Map<String, Long> node1 = Collections.singletonMap("node_1", 1L);
+    Assert.assertEquals(ScaleDownSearch.added(node1, node0), 1L);
+    Map<String, Long> once = Collections.singletonMap("db/p1", 1L);
+    Map<String, Long> twice = Collections.singletonMap("db/p1", 2L);
+    Assert.assertEquals(ScaleDownSearch.added(twice, once), 1L);
+    Assert.assertEquals(ScaleDownSearch.added(Collections.emptyMap(), once), 0L);
   }
 
   @Test

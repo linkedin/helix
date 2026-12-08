@@ -60,6 +60,8 @@ public class LocalClusterEngine implements Engine {
   private boolean _restartPending;
   private long[] _versions = {-1, -1};
   private long _logOffset;
+  /** The work directory this engine created, deleted on close; null when the settings name one. */
+  private Path _tempWork;
 
   @Override
   public String mode() {
@@ -70,8 +72,9 @@ public class LocalClusterEngine implements Engine {
   public void start(ClusterState state, EngineSettings settings) throws Exception {
     _state = state;
     _settings = settings.copy();
-    Path work = _settings.workDir != null ? Paths.get(_settings.workDir)
-        : Files.createTempDirectory("helix-sim-local-");
+    // A temporary work directory holds ZooKeeper data with the cluster's configs; close() deletes it.
+    _tempWork = _settings.workDir != null ? null : Files.createTempDirectory("helix-sim-local-");
+    Path work = _tempWork != null ? _tempWork : Paths.get(_settings.workDir);
     _cluster = new LocalCluster(work, 0);
     // Keep this engine's definition on the local clock, so events never write capture-time stamps back.
     LocalCluster.rebaseTimestamps(state, _settings.timeCompression);
@@ -361,6 +364,19 @@ public class LocalClusterEngine implements Engine {
       _cluster.close();
       _cluster = null;
     }
+    if (_tempWork != null) {
+      try {
+        LocalCluster.deleteRecursively(_tempWork);
+      } catch (IOException e) {
+        System.err.println("Could not delete " + _tempWork + ": " + e.getMessage());
+      }
+      _tempWork = null;
+    }
+  }
+
+  /** @return the temporary work directory, null when the settings name one or after close; for tests */
+  Path tempWork() {
+    return _tempWork;
   }
 
   /** @return names of instances with participants, for tests */
