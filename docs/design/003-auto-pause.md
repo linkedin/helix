@@ -100,7 +100,10 @@ point skips `CustomizedStateComputationStage`, `TopStateHandoffReportStage` and 
 ExternalView pipeline; this is intended, since a paused cluster dispatches nothing and must not
 write ExternalView. The exact position is validated in the stage-wiring PR.
 
-1. Skip if mode is OFF or a pause already exists. Never evaluate on a disconnected manager or
+1. Skip if mode is OFF (nothing else is parsed or touched, so the default is a no-op). A pause
+   already present never reaches this stage: `ResourceValidationStage` runs earlier and switches
+   to the management pipeline. An open persisted window is not cleared by an operator pause; it
+   restarts after resume because the evaluation gap exceeds 2 minutes. Never evaluate on a disconnected manager or
    an empty live set; these hard skips are not time-bounded. An empty live set is
    indistinguishable from the controller's own ZooKeeper problem, and with nothing live there is no
    failover to hold back, so a total loss never fires a rule and is intentionally left to
@@ -142,7 +145,7 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 | `SESSION_CHURN` | % of instances with at least `minLosses` (default 5, 1..20) session starts within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
 | `STUCK_TRANSITIONS` | % of live instances whose oldest participant-read pending ST message has been READ for at least `durationMs` (minimum 5 minutes) | derived from message read timestamps |
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
-| `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
+| `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs`; resources that are disabled or have no ideal state are not counted | persisted |
 
 Instances without a known offline timestamp do not count toward `DOWN_INSTANCES` or `FAST_LOSS`
 firing, because their outage age is unknown; they still count as down for latch recovery.
@@ -303,7 +306,8 @@ Unknown triggers and invalid enabled trigger or rule settings are logged by the 
 
 `PauseSignal` gains `AUTO_TRIGGERED` and `AUTO_PAUSE_REASON`.
 
-REST cluster info (`ClusterInfo`) gains `autoTriggered` and `autoPauseReason` next to `paused`, so an
+REST cluster info (`ClusterInfo`) gains `autoTriggered` (always) and `autoPauseReason` (only when
+present) next to `paused`, so an
 operator can tell an auto pause from an operator pause and see why it fired.
 
 Metrics (`ClusterStatusMonitor`, next to the existing paused gauge): see Observability.
