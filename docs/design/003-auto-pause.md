@@ -114,7 +114,9 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 4. LOG_ONLY: log once per episode. ENFORCE: create `PauseSignal` and update `LATCHED_RULES` in
    a single ZooKeeper `multi` transaction, preserving prior latches. An existing pause is never
    overwritten. Switch to the management pipeline after the transaction succeeds or an existing
-   pause is observed. In-flight transitions are not cancelled and can complete while paused:
+   pause is observed. If the transaction fails, or reports that a firing rule is already latched
+   (a stale decision), the run is aborted without dispatching and re-evaluated. In-flight
+   transitions are not cancelled and can complete while paused:
    - Auto pause does **not** set `CANCEL_PENDING_ST`. Cancelling writes one cancellation message
      per pending transition, which is exactly the load this design avoids.
    - If the pause write fails, the run is aborted and **no** transitions are sent (fail closed).
@@ -135,7 +137,7 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 | `DOWN_INSTANCES` | % of routable instances offline for at least `durationMs` | derived from ParticipantHistory |
 | `FAST_LOSS` | % of instances that went offline within `windowMs` and are still offline | derived |
 | `SESSION_CHURN` | % of instances with at least `minLosses` (default 5, 1..20) session starts within `windowMs`, whether or not they are online now | derived from ParticipantHistory |
-| `STUCK_TRANSITIONS` | % of live instances whose oldest pending ST message is older than `durationMs` | derived from message timestamps |
+| `STUCK_TRANSITIONS` | % of live instances whose oldest participant-read pending ST message has been READ for at least `durationMs` (minimum 5 minutes) | derived from message read timestamps |
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
 
@@ -335,11 +337,12 @@ all windows and latches clear.
    `mvn test -pl helix-core -am -Dtest=TestAutoPauseDetector -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
 3. Stage wiring: `helix-core/src/main/java/org/apache/helix/controller/stages/AutoPauseDetectionStage.java`
    and `controller/GenericHelixController.java` (helix-core).
-   `mvn test -pl helix-core -am -Dtest=TestAutoPauseIntegration -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+   `mvn test -pl helix-core -am -Dtest=TestAutoPauseDetectionStage,TestAutoPauseIntegration -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
 4. Observability (helix-core and helix-rest; required before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
    `autoPauseReason`, per-rule value-ratio and window-progress gauges, and the counters in
    `helix-core/src/main/java/org/apache/helix/monitoring/mbeans/ClusterStatusMonitor.java`.
-   `mvn test -pl helix-rest -am -Dtest=TestClusterInfo -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+   `mvn test -pl helix-core -am -Dtest=TestClusterStatusMonitor -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+   `mvn test -pl helix-rest -am -Dtest=TestClusterInfo,TestClusterAccessor#testClusterInfoShowsAutoPauseReason -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
 5. Follow-ups: REST validation of the new config, more triggers (error growth).
 
 ## Testing Strategy
