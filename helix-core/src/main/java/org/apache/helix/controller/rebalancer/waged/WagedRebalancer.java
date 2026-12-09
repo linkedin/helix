@@ -39,7 +39,6 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixManager;
 import org.apache.helix.HelixRebalanceException;
-import org.apache.helix.api.config.StateTransitionThrottleConfig;
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.controller.changedetector.ResourceChangeDetector;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
@@ -70,7 +69,6 @@ import org.apache.helix.monitoring.metrics.MetricCollector;
 import org.apache.helix.monitoring.metrics.WagedRebalancerMetricCollector;
 import org.apache.helix.monitoring.metrics.model.CountMetric;
 import org.apache.helix.monitoring.metrics.model.LatencyMetric;
-import org.apache.helix.util.RebalanceUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,6 +105,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   private final AssignmentManager _assignmentManager;
   private final PartialRebalanceRunner _partialRebalanceRunner;
   private final GlobalRebalanceRunner _globalRebalanceRunner;
+  private final StuckPlanReseeder _stuckPlanReseeder;
 
   // Note, the rebalance algorithm field is mutable so it should not be directly referred except for
   // the public method computeNewIdealStates.
@@ -138,11 +137,6 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   private volatile boolean _servingOutcomeKnown;
   // Deduplicates sole-copy retention WARN logs across consecutive pipeline runs while unchanged.
   private volatile Set<String> _lastLoggedRetainedPartitions = Collections.emptySet();
-  // Partitions (resource/partition) the reseed reset while the enabled-live hosts and the saved
-  // baseline stayed as they were after it, so a plan stuck again without a change is not reset twice.
-  private volatile Set<String> _reseeded = Collections.emptySet();
-  private volatile Set<String> _reseedHosts = Collections.emptySet();
-  private volatile int _reseedBaselineVersion = -1;
 
   private static AssignmentMetadataStore constructAssignmentStore(String metadataStoreAddrs,
       String clusterName) {
@@ -253,6 +247,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     _globalRebalanceRunner = new GlobalRebalanceRunner(_assignmentManager, assignmentMetadataStore, metricCollector,
         _writeLatency, this::reportBaselineAsyncFailure, this::reportBaselineComputeStatus,
         isAsyncGlobalRebalanceEnabled);
+    _stuckPlanReseeder =
+        new StuckPlanReseeder(assignmentMetadataStore, _globalRebalanceRunner, manager);
   }
 
   /**
@@ -576,7 +572,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       _servingOutcomeKnown = false;
       _lastRun = LastRun.CLEAN;
       _lastLoggedRetainedPartitions = Collections.emptySet();
-      _reseeded = Collections.emptySet();
+      _stuckPlanReseeder.forgetResets();
     }
   }
 
@@ -704,10 +700,11 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     });
     LOG.info("Finish computing new ideal states for resources: {}",
         resourceMap.keySet().toString());
-    if (!usedFallback && clusterData.getClusterConfig() != null
+    if (!usedFallback && _assignmentMetadataStore != null && shouldReseedStuckPlans()
+        && clusterData.getClusterConfig() != null
         && clusterData.getClusterConfig().isWagedStuckPlanReseedEnabled()) {
       try {
-        reseedStuckPlans(clusterData, resourceMap, newIdealStates, currentStateOutput,
+        _stuckPlanReseeder.reseed(clusterData, resourceMap, newIdealStates, currentStateOutput,
             baselineVersion, bestPossibleVersion);
       } catch (RuntimeException e) {
         LOG.error("Failed to check for a stuck WAGED plan in cluster {}.",
@@ -717,154 +714,9 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     return newIdealStates;
   }
 
-  /**
-   * Resets the stuck partitions of the saved BEST_POSSIBLE and BASELINE to their current state when
-   * nothing in the cluster can move. See
-   * {@link ClusterConfig.ClusterConfigProperty#WAGED_STUCK_PLAN_RESEED_ENABLED}.
-   */
-  private void reseedStuckPlans(ResourceControllerDataProvider clusterData,
-      Map<String, Resource> resourceMap, Map<String, IdealState> idealStates,
-      CurrentStateOutput currentStateOutput, int baselineVersion, int bestPossibleVersion) {
-    // Enabled-live excludes DISABLE, EVACUATE, SWAP_IN and UNKNOWN hosts.
-    Set<String> settled = clusterData.getEnabledLiveInstances();
-    // A partition stuck again with no host joining or leaving and no new baseline is left stuck, so
-    // the reset can never feed a loop with the rebalance that undoes it.
-    if (baselineVersion != _reseedBaselineVersion || !settled.equals(_reseedHosts)) {
-      _reseeded = Collections.emptySet();
-    }
-    // A baseline still being computed would overwrite the reset when it lands.
-    if (_assignmentMetadataStore == null || !shouldReseedStuckPlans()
-        || _globalRebalanceRunner.isBaselineInFlight()
-        || !clusterData.getSwapOutToSwapInInstancePairs().isEmpty()
-        || !clusterData.getEvacuatingInstances().isEmpty()
-        || !clusterData.getUnknownInstances().isEmpty()
-        || currentStateOutput.getPendingMessages().values().stream()
-        .anyMatch(byPartition -> byPartition.values().stream().anyMatch(m -> !m.isEmpty()))) {
-      return;
-    }
-    Map<String, ResourceAssignment> plans = _assignmentMetadataStore.getBestPossibleAssignment();
-    Map<String, ResourceAssignment> baselines = _assignmentMetadataStore.getBaseline();
-    WagedResourceWeightsProvider weights = null;
-    WagedInstanceCapacity capacity = null;
-    Map<String, Map<Partition, Map<String, String>>> stuck = new HashMap<>();
-    Map<String, Map<Partition, Map<String, String>>> aligned = new HashMap<>();
-    for (IdealState idealState : idealStates.values()) {
-      String resource = idealState.getResourceName();
-      StateModelDefinition stateModel =
-          clusterData.getStateModelDef(idealState.getStateModelDefRef());
-      ResourceAssignment plan = plans.get(resource);
-      ResourceAssignment baselinePlan = baselines.get(resource);
-      Map<Partition, Map<String, String>> current = currentStateOutput.getCurrentStateMap(resource);
-      if (stateModel == null || plan == null || !current.keySet().stream()
-          .allMatch(p -> idealState.getPartitionSet().contains(p.getPartitionName()))) {
-        return;
-      }
-      for (String partitionName : idealState.getPartitionSet()) {
-        Partition partition = new Partition(partitionName);
-        Map<String, String> holders = current.getOrDefault(partition, Collections.emptyMap());
-        Map<String, String> target = idealState.getInstanceStateMap(partitionName);
-        List<String> preference = idealState.getPreferenceList(partitionName);
-        preference = preference == null ? Collections.emptyList() : preference;
-        Set<String> planned = plan.getReplicaMap(partition).keySet();
-        // Only a plan that places the copies the hosts hold elsewhere is reset; one short of a copy
-        // in either plan keeps it, so the copy comes back once a host frees up.
-        boolean sameCopies = holders.size() == planned.size() && baselinePlan != null
-            && baselinePlan.getReplicaMap(partition).size() == planned.size();
-        // Only replicas that all serve are kept as they are; ERROR and initial-state ones need
-        // their own transitions first.
-        if (!isAtTarget(holders, target == null ? Collections.emptyMap() : target,
-            stateModel.getInitialState()) || holders.containsValue(stateModel.getInitialState())
-            || !settled.containsAll(holders.keySet()) || !settled.containsAll(preference)) {
-          return;
-        }
-        List<String> missing = preference.stream().filter(host -> !holders.containsKey(host))
-            .collect(Collectors.toList());
-        if (missing.isEmpty()) {
-          if (sameCopies && planned.equals(holders.keySet())) {
-            aligned.computeIfAbsent(resource, key -> new HashMap<>())
-                .put(partition, plan.getReplicaMap(partition));
-          }
-          continue;
-        }
-        // The targets must come from the saved plan, and the mapping only tries the first
-        // missing hosts in preference order, one more than the replicas it is short of.
-        int tried = preference.size() + StateTransitionThrottleConfig.DEFAULT_NUM_TRANSIT_REPLICAS
-            - holders.size();
-        if (tried <= 0 || !new HashSet<>(preference).equals(planned)) {
-          return;
-        }
-        if (capacity == null) {
-          // What each host can still take given what it holds now, not the map this pipeline
-          // already charged.
-          weights = new WagedResourceWeightsProvider(clusterData);
-          capacity = new WagedInstanceCapacity(clusterData);
-          capacity.process(clusterData, currentStateOutput, resourceMap, weights);
-        }
-        // The mapping's own gate, slot cap included. The probe is private, and an admit returns.
-        Map<String, Integer> weight = weights.getPartitionWeights(resource, partitionName);
-        for (String host : missing.subList(0, Math.min(tried, missing.size()))) {
-          if (capacity.checkAndReduceInstanceCapacity(host, resource, partitionName,
-              weight == null ? Collections.emptyMap() : weight)) {
-            return;
-          }
-        }
-        if (sameCopies && !_reseeded.contains(resource + "/" + partitionName)) {
-          stuck.computeIfAbsent(resource, key -> new HashMap<>())
-              .put(partition, new HashMap<>(holders));
-        }
-      }
-    }
-    // A stuck resource's aligned partitions get their baseline reset too, so no stale baseline
-    // pulls them toward the old plan once a host frees up.
-    Map<String, Map<Partition, Map<String, String>>> baseline = new HashMap<>();
-    stuck.forEach((resource, partitions) -> {
-      baseline.put(resource, new HashMap<>(aligned.getOrDefault(resource, Collections.emptyMap())));
-      baseline.get(resource).putAll(partitions);
-    });
-    try {
-      // A controller that lost leadership while computing must not write its view.
-      if (stuck.isEmpty() || _manager != null && !_manager.isLeader()
-          || !_assignmentMetadataStore.overwritePartitionsIfUnchanged(baseline, stuck,
-          baselineVersion, bestPossibleVersion)) {
-        return;
-      }
-    } catch (Exception e) {
-      LOG.error("Failed to reset the stuck WAGED plan of {} in cluster {}.", stuck.keySet(),
-          clusterData.getClusterName(), e);
-      return;
-    }
-    Set<String> reseeded = new HashSet<>(_reseeded);
-    stuck.forEach((resource, partitions) -> partitions.keySet()
-        .forEach(partition -> reseeded.add(resource + "/" + partition.getPartitionName())));
-    _reseeded = reseeded;
-    _reseedHosts = new HashSet<>(settled);
-    _reseedBaselineVersion = _assignmentMetadataStore.getBaselineVersion();
-    LOG.warn("Reset BEST_POSSIBLE of {} in cluster {}, and BASELINE where it differed, to the "
-        + "current state: no transition can carry out their plan and nothing else in the cluster "
-        + "can move.",
-        stuck.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
-            entry -> entry.getValue().size() + " partitions")), clusterData.getClusterName());
-    if (_manager != null) {
-      RebalanceUtil.scheduleOnDemandPipeline(clusterData.getClusterName(), 0L, false);
-    }
-  }
-
   // A what-if rebalancer must not rewrite the plan it was asked about.
   protected boolean shouldReseedStuckPlans() {
     return true;
-  }
-
-  // True when the controller has nothing to send for the partition: no ERROR, every current
-  // replica is in the target, and every target state is already reached, a replica missing from
-  // the current state counting as the initial state.
-  private static boolean isAtTarget(Map<String, String> holders, Map<String, String> target,
-      String initialState) {
-    if (holders.containsValue(HelixDefinedState.ERROR.name())
-        || !target.keySet().containsAll(holders.keySet())) {
-      return false;
-    }
-    return target.entrySet().stream()
-        .allMatch(e -> e.getValue().equals(holders.getOrDefault(e.getKey(), initialState)));
   }
 
   /**
