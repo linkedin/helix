@@ -263,4 +263,33 @@ public class TestLocalClusterEngine {
     String note = LocalClusterEngine.startDrift(copied, started, java.util.Collections.singleton("db"));
     Assert.assertTrue(note.startsWith("the local start differs from the copy for 1 of 2 partitions (db)"), note);
   }
+
+  @Test(timeOut = 60_000)
+  public void testCloseDoesNotWaitForAHangingParticipant() throws Exception {
+    java.util.concurrent.CountDownLatch never = new java.util.concurrent.CountDownLatch(1);
+    org.apache.helix.HelixManager hanging = (org.apache.helix.HelixManager) java.lang.reflect.Proxy.newProxyInstance(
+        getClass().getClassLoader(), new Class<?>[] {org.apache.helix.HelixManager.class}, (proxy, method, args) -> {
+          if (method.getName().equals("disconnect")) {
+            never.await();
+          }
+          return null;
+        });
+    java.nio.file.Path work = Files.createTempDirectory("helix-sim-close");
+    try {
+      LocalCluster cluster = new LocalCluster(work, 0);
+      java.lang.reflect.Field field = LocalCluster.class.getDeclaredField("_participants");
+      field.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      Map<String, org.apache.helix.HelixManager> participants =
+          (Map<String, org.apache.helix.HelixManager>) field.get(cluster);
+      participants.put("hanging", hanging);
+      long start = System.currentTimeMillis();
+      Assert.assertEquals(cluster.stopParticipants(1), 1);
+      Assert.assertTrue(System.currentTimeMillis() - start < 10_000);
+      Assert.assertTrue(cluster.participants().isEmpty());
+      cluster.close();
+    } finally {
+      LocalCluster.deleteRecursively(work);
+    }
+  }
 }

@@ -82,7 +82,8 @@ under the License.
         </configuration>
       </plugin>
       <plugin>
-        <!-- appassembler 1.1.1 writes the launcher without the execute bit. -->
+        <!-- appassembler 1.1.1 writes the launcher without the execute bit, and copies src/main/config only
+             when conf/ does not exist yet, so a rebuild would keep a stale configuration. -->
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-antrun-plugin</artifactId>
         <version>1.8</version>
@@ -95,6 +96,9 @@ under the License.
             </goals>
             <configuration>
               <target>
+                <copy todir="${project.build.directory}/${project.artifactId}-pkg/conf" overwrite="true">
+                  <fileset dir="${basedir}/src/main/config"/>
+                </copy>
                 <chmod perm="755" failonerror="false">
                   <fileset dir="${project.build.directory}/${project.artifactId}-pkg/bin" includes="*.sh"
                       erroronmissingdir="false"/>

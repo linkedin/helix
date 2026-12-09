@@ -38,6 +38,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -70,6 +73,9 @@ import org.apache.zookeeper.server.ZooKeeperServer;
  * localhost only and keeps its data under the work folder.
  */
 public class LocalCluster implements AutoCloseable {
+  /** How long close() waits for participants to disconnect before it stops ZooKeeper anyway. */
+  static final long PARTICIPANT_CLOSE_SECONDS = 60;
+
   private final Path _work;
   private final ZooKeeperServer _zk;
   private final NIOServerCnxnFactory _zkConnections;
@@ -367,6 +373,42 @@ public class LocalCluster implements AutoCloseable {
     }
   }
 
+  /**
+   * Disconnects every participant in parallel and waits at most the timeout. A disconnect waits for
+   * ZooKeeper to close its session; one that hangs is left to ZooKeeper's shutdown, which ends it.
+   *
+   * @return the number of participants still disconnecting when the wait ended
+   */
+  int stopParticipants(long timeoutSeconds) {
+    List<HelixManager> managers = new ArrayList<>(_participants.values());
+    _participants.clear();
+    if (managers.isEmpty()) {
+      return 0;
+    }
+    ExecutorService pool = Executors.newFixedThreadPool(Math.min(8, managers.size()), runnable -> {
+      Thread thread = new Thread(runnable, "helix-sim-participant-close");
+      thread.setDaemon(true);
+      return thread;
+    });
+    List<Future<?>> disconnects = new ArrayList<>();
+    for (HelixManager manager : managers) {
+      disconnects.add(pool.submit(manager::disconnect));
+    }
+    pool.shutdown();
+    try {
+      pool.awaitTermination(timeoutSeconds, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    int pending = (int) disconnects.stream().filter(f -> !f.isDone()).count();
+    if (pending > 0) {
+      System.err.println(pending + " participant(s) still disconnecting after " + timeoutSeconds
+          + "s; stopping ZooKeeper anyway");
+      pool.shutdownNow();
+    }
+    return pending;
+  }
+
   public Set<String> participants() {
     return new TreeSet<>(_participants.keySet());
   }
@@ -440,10 +482,9 @@ public class LocalCluster implements AutoCloseable {
 
   @Override
   public void close() {
-    for (String instance : new ArrayList<>(_participants.keySet())) {
-      stopParticipant(instance);
-    }
+    // The controller goes first, so it doesn't rebalance and send messages while participants leave.
     stopController();
+    stopParticipants(PARTICIPANT_CLOSE_SECONDS);
     if (_buckets != null) {
       _buckets.disconnect();
     }
