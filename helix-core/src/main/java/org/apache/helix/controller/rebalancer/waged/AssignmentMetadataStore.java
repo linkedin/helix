@@ -29,6 +29,7 @@ import org.apache.helix.BucketDataAccessor;
 import org.apache.helix.HelixException;
 import org.apache.helix.HelixProperty;
 import org.apache.helix.manager.zk.ZkBucketDataAccessor;
+import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordJacksonSerializer;
@@ -54,6 +55,7 @@ public class AssignmentMetadataStore {
   protected volatile Map<String, ResourceAssignment> _bestPossibleAssignment;
   protected volatile int _bestPossibleVersion = 0;
   protected volatile int _lastPersistedBestPossibleVersion = 0;
+  protected volatile int _baselineVersion = 0;
 
   AssignmentMetadataStore(String metadataStoreAddrs, String clusterName) {
     this(new ZkBucketDataAccessor(metadataStoreAddrs), clusterName);
@@ -165,6 +167,7 @@ public class AssignmentMetadataStore {
     // write to memory
     getBaseline().clear();
     getBaseline().putAll(baselineCopy);
+    _baselineVersion++;
   }
 
   /**
@@ -208,6 +211,51 @@ public class AssignmentMetadataStore {
 
   public int getBestPossibleVersion() {
     return _bestPossibleVersion;
+  }
+
+  public int getBaselineVersion() {
+    return _baselineVersion;
+  }
+
+  /**
+   * Writes the given partitions (resource -> partition -> instance state map) into the baseline and
+   * the best possible assignment, in one step against the async baseline and partial runners,
+   * unless either was written since the given versions were read.
+   * @return true if it wrote anything
+   */
+  public synchronized boolean overwritePartitionsIfUnchanged(
+      Map<String, Map<Partition, Map<String, String>>> baselinePartitions,
+      Map<String, Map<Partition, Map<String, String>>> bestPossiblePartitions,
+      int baselineVersion, int bestPossibleVersion) {
+    if (baselineVersion != _baselineVersion || bestPossibleVersion != _bestPossibleVersion) {
+      return false;
+    }
+    Map<String, ResourceAssignment> baseline = withPartitions(getBaseline(), baselinePartitions);
+    Map<String, ResourceAssignment> bestPossible =
+        withPartitions(getBestPossibleAssignment(), bestPossiblePartitions);
+    boolean baselineChanged = isBaselineChanged(baseline);
+    boolean bestPossibleChanged = isBestPossibleChanged(bestPossible);
+    if (baselineChanged) {
+      persistBaseline(baseline);
+    }
+    if (bestPossibleChanged) {
+      persistBestPossibleAssignment(bestPossible);
+    }
+    return baselineChanged || bestPossibleChanged;
+  }
+
+  private static Map<String, ResourceAssignment> withPartitions(
+      Map<String, ResourceAssignment> assignments,
+      Map<String, Map<Partition, Map<String, String>>> partitions) {
+    Map<String, ResourceAssignment> result = new HashMap<>(assignments);
+    partitions.forEach((resource, stateMaps) -> {
+      ResourceAssignment old = result.get(resource);
+      ResourceAssignment updated = old == null ? new ResourceAssignment(resource)
+          : new ResourceAssignment(old.getRecord());
+      stateMaps.forEach(updated::addReplicaMap);
+      result.put(resource, updated);
+    });
+    return result;
   }
 
   public synchronized void clearAssignmentMetadata() {

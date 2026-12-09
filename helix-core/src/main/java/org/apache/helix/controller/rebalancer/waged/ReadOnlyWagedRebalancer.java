@@ -61,6 +61,11 @@ public class ReadOnlyWagedRebalancer extends WagedRebalancer {
     return false;
   }
 
+  @Override
+  protected boolean shouldReseedStuckPlans() {
+    return false;
+  }
+
   public void updateChangeDetectorSnapshots(ResourceControllerDataProvider dataProvider) {
     getChangeDetector().updateSnapshots(dataProvider);
   }
