@@ -215,8 +215,11 @@ for a leader failover, not for the window length, so a longer controller outage 
 condition look continuous. These writes add ZooKeeper load during an outage and should be
 monitored.
 
-- A failed state read or write aborts this pipeline run and schedules a retry. There is no
-  in-memory fallback for an unpersisted window.
+- A failed state read, or a failed write that opens or closes a window or changes a latch, aborts
+  this pipeline run and schedules a retry. There is no in-memory fallback for an unpersisted window.
+  A failed heartbeat-only write is logged and counted and the run continues: nothing a later
+  controller relies on changed, and enough consecutive failures only make a later controller
+  discard the window.
 - Detection runs that are skipped as unhealthy neither write nor clear a window.
 - A new leader reads the stored breach start and re-checks the condition. If the last evaluation
   is within the 2 minute gap, it can adopt that start; otherwise it starts a new window. A
