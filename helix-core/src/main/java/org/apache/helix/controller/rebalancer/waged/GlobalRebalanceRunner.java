@@ -221,6 +221,11 @@ class GlobalRebalanceRunner implements AutoCloseable {
     }
   }
 
+  boolean isBaselineInFlight() {
+    Future<Boolean> lastBaseline = _lastBaseline;
+    return lastBaseline != null && !lastBaseline.isDone();
+  }
+
   /**
    * Calculate and update the Baseline assignment
    * @param shouldTriggerMainPipeline True if the call should trigger a following main pipeline rebalance
