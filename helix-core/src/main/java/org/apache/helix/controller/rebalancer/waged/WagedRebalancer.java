@@ -105,6 +105,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   private final AssignmentManager _assignmentManager;
   private final PartialRebalanceRunner _partialRebalanceRunner;
   private final GlobalRebalanceRunner _globalRebalanceRunner;
+  private final StuckPlanReseeder _stuckPlanReseeder;
 
   // Note, the rebalance algorithm field is mutable so it should not be directly referred except for
   // the public method computeNewIdealStates.
@@ -246,6 +247,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     _globalRebalanceRunner = new GlobalRebalanceRunner(_assignmentManager, assignmentMetadataStore, metricCollector,
         _writeLatency, this::reportBaselineAsyncFailure, this::reportBaselineComputeStatus,
         isAsyncGlobalRebalanceEnabled);
+    _stuckPlanReseeder =
+        new StuckPlanReseeder(assignmentMetadataStore, _globalRebalanceRunner, manager);
   }
 
   /**
@@ -569,6 +572,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       _servingOutcomeKnown = false;
       _lastRun = LastRun.CLEAN;
       _lastLoggedRetainedPartitions = Collections.emptySet();
+      _stuckPlanReseeder.forgetResets();
     }
   }
 
@@ -612,10 +616,17 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     Map<String, IdealState> newIdealStates;
     boolean usedFallback = false;
     HelixRebalanceException.FailureCategory failure = null;
+    // Read before computing, so a reseed never overwrites a baseline written during this pipeline.
+    int baselineVersion =
+        _assignmentMetadataStore == null ? 0 : _assignmentMetadataStore.getBaselineVersion();
+    int bestPossibleVersion = 0;
     try {
       // Calculate the target assignment based on the current cluster status.
       newIdealStates = computeBestPossibleStates(clusterData, resourceMap, currentStateOutput,
           algorithm);
+      // The targets come from the plan saved so far; a later write must stop a reseed.
+      bestPossibleVersion =
+          _assignmentMetadataStore == null ? 0 : _assignmentMetadataStore.getBestPossibleVersion();
     } catch (HelixRebalanceException ex) {
       failure = ex.getFailureCategory();
       LOG.error("Failed to calculate the new assignments. category={} customerActionable={}",
@@ -689,7 +700,23 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     });
     LOG.info("Finish computing new ideal states for resources: {}",
         resourceMap.keySet().toString());
+    if (!usedFallback && _assignmentMetadataStore != null && shouldReseedStuckPlans()
+        && clusterData.getClusterConfig() != null
+        && clusterData.getClusterConfig().isWagedStuckPlanReseedEnabled()) {
+      try {
+        _stuckPlanReseeder.reseed(clusterData, resourceMap, newIdealStates, currentStateOutput,
+            baselineVersion, bestPossibleVersion);
+      } catch (RuntimeException e) {
+        LOG.error("Failed to check for a stuck WAGED plan in cluster {}.",
+            clusterData.getClusterName(), e);
+      }
+    }
     return newIdealStates;
+  }
+
+  // A what-if rebalancer must not rewrite the plan it was asked about.
+  protected boolean shouldReseedStuckPlans() {
+    return true;
   }
 
   /**
