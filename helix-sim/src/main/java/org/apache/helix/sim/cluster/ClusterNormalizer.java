@@ -80,47 +80,57 @@ public final class ClusterNormalizer {
       }
     });
     live = state.getLiveInstances();
-    for (String path : new ArrayList<>(state.getZnodes().keySet())) {
-      if (path.startsWith(ClusterState.EXTERNALVIEW + "/") || path.contains("/CURRENTSTATES/")) {
-        state.get(path).getSimpleFields().remove(BUCKET_SIZE);
-      }
-    }
-    if (state.getCurrentStates().isEmpty()) {
-      Map<String, Map<String, Map<String, String>>> derived = new TreeMap<>();
-      Map<String, ExternalView> views = state.getExternalViews();
-      if (!views.isEmpty()) {
-        views.forEach((resource, view) -> {
-          Map<String, Map<String, String>> partitions = new TreeMap<>();
-          for (String partition : view.getPartitionSet()) {
-            partitions.put(partition, new TreeMap<>(view.getStateMap(partition)));
-          }
-          derived.put(resource, partitions);
+    unbucketize(state, manifest);
+    Map<String, Map<String, CurrentState>> currentStates = state.getCurrentStates();
+    Map<String, LiveInstance> liveNow = live;
+    currentStates.forEach((instance, resources) -> {
+      LiveInstance liveInstance = liveNow.get(instance);
+      if (liveInstance != null) {
+        resources.values().forEach(cs -> {
+          cs.setSessionId(liveInstance.getEphemeralOwner());
+          state.putCurrentState(instance, cs);
         });
-        if (captured) {
-          manifest.addFidelity(Manifest.CURRENT_STATES_FROM_EXTERNAL_VIEW);
+      }
+    });
+    // Live instances without current states (none copied, or a source without them) get them from the
+    // external view, else from WAGED's best possible assignment. Checked per instance, so a leftover
+    // current state of one instance does not leave the others empty.
+    java.util.Set<String> missing = new java.util.TreeSet<>(live.keySet());
+    missing.removeAll(currentStates.keySet());
+    if (!missing.isEmpty()) {
+      Map<String, ExternalView> views = state.getExternalViews();
+      Map<String, Map<String, Map<String, String>>> source = null;
+      String flag = null;
+      if (!views.isEmpty()) {
+        source = new TreeMap<>();
+        for (Map.Entry<String, ExternalView> view : views.entrySet()) {
+          Map<String, Map<String, String>> partitions = new TreeMap<>();
+          for (String partition : view.getValue().getPartitionSet()) {
+            partitions.put(partition, new TreeMap<>(view.getValue().getStateMap(partition)));
+          }
+          source.put(view.getKey(), partitions);
         }
+        flag = Manifest.CURRENT_STATES_FROM_EXTERNAL_VIEW;
       } else if (state.getBestPossible() != null) {
-        derived.putAll(Layouts.copy(state.getBestPossible()));
-        if (captured) {
-          manifest.addFidelity(Manifest.CURRENT_STATES_FROM_BEST_POSSIBLE);
+        source = Layouts.copy(state.getBestPossible());
+        flag = Manifest.CURRENT_STATES_FROM_BEST_POSSIBLE;
+      }
+      if (source != null) {
+        Map<String, Map<String, Map<String, String>>> derived = Layouts.only(source, missing);
+        if (Layouts.replicaCount(derived) > 0) {
+          state.addCurrentStates(derived);
+          if (captured) {
+            manifest.addFidelity(flag);
+            if (!currentStates.isEmpty()) {
+              manifest.notes.add(missing.size() + " live instance(s) had no current states; theirs come from the "
+                  + (flag.equals(Manifest.CURRENT_STATES_FROM_EXTERNAL_VIEW) ? "external view" : "best possible")
+                  + ": " + describe(missing));
+            }
+          }
         }
       }
-      if (!derived.isEmpty()) {
-        state.replaceCurrentStates(derived);
-      }
-    } else {
-      Map<String, Map<String, CurrentState>> currentStates = state.getCurrentStates();
-      Map<String, LiveInstance> liveNow = live;
-      currentStates.forEach((instance, resources) -> {
-        LiveInstance liveInstance = liveNow.get(instance);
-        if (liveInstance != null) {
-          resources.values().forEach(cs -> {
-            cs.setSessionId(liveInstance.getEphemeralOwner());
-            state.putCurrentState(instance, cs);
-          });
-        }
-      });
     }
+    noteDisabledResources(state, manifest);
     if (captured && !state.getWagedIdealStates().isEmpty() && state.getBaseline() == null
         && state.getBestPossible() == null) {
       manifest.addFidelity(Manifest.NO_ASSIGNMENT_METADATA);
@@ -216,9 +226,59 @@ public final class ClusterNormalizer {
     return problems;
   }
 
-  /** Removes a znode record's stat-like fields that should not travel between clusters. */
-  public static ZNRecord clean(ZNRecord record) {
-    record.getSimpleFields().remove(BUCKET_SIZE);
-    return record;
+  /**
+   * Drops BUCKET_SIZE from ideal states, external views and current states: the engines read them
+   * through Helix accessors, which would otherwise look for bucket znodes. Sources merge the buckets
+   * first; a bucketized record that came without them is flagged, since its partitions are missing.
+   */
+  static void unbucketize(ClusterState state, Manifest manifest) {
+    List<String> unmerged = new ArrayList<>();
+    for (Map.Entry<String, ZNRecord> entry : state.getZnodes().entrySet()) {
+      String path = entry.getKey();
+      if (!path.startsWith(ClusterState.IDEALSTATES + "/") && !path.startsWith(ClusterState.EXTERNALVIEW + "/")
+          && !path.contains("/CURRENTSTATES/")) {
+        continue;
+      }
+      ZNRecord record = entry.getValue();
+      String bucketSize = record.getSimpleFields().remove(BUCKET_SIZE);
+      if (isPositive(bucketSize) && record.getMapFields().isEmpty() && record.getListFields().isEmpty()) {
+        unmerged.add(path);
+      }
+    }
+    if (!unmerged.isEmpty()) {
+      manifest.addFidelity(Manifest.UNMERGED_BUCKETS);
+      manifest.notes.add(unmerged.size() + " bucketized record(s) came without their bucket znodes, so their "
+          + "partitions are missing: " + describe(unmerged));
+    }
+  }
+
+  /**
+   * Notes disabled resources: the controller keeps their replicas in the initial state, and the health
+   * stats do not count them.
+   */
+  private static void noteDisabledResources(ClusterState state, Manifest manifest) {
+    List<String> disabled = state.getSimulatedIdealStates().values().stream().filter(i -> !i.isEnabled())
+        .map(IdealState::getResourceName).collect(java.util.stream.Collectors.toList());
+    if (!disabled.isEmpty()) {
+      manifest.notes.add(disabled.size() + " resource(s) disabled: the controller keeps their replicas in the "
+          + "initial state, and the health stats (missing top states, under-replicated) skip them: "
+          + describe(disabled));
+    }
+  }
+
+  private static boolean isPositive(String number) {
+    try {
+      return number != null && Integer.parseInt(number.trim()) > 0;
+    } catch (NumberFormatException e) {
+      return false;
+    }
+  }
+
+  /** @return the first few items, and how many more */
+  static String describe(java.util.Collection<String> items) {
+    List<String> list = new ArrayList<>(items);
+    int shown = Math.min(5, list.size());
+    return String.join(", ", list.subList(0, shown)) + (list.size() > shown ? " and " + (list.size() - shown)
+        + " more" : "");
   }
 }

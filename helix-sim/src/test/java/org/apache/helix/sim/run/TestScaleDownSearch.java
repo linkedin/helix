@@ -622,6 +622,41 @@ public class TestScaleDownSearch {
   }
 
   @Test
+  public void testNonServingWithoutASavedAssignmentAndOtherOperations() throws Exception {
+    // A helix-rest copy has no best possible: one controller round tells which down instances WAGED still
+    // counts on (both disabled ones, within the one-hour window). An evacuating instance keeps its operation.
+    Map<String, Object> spec = spec("TEST_WINDOW_REST");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> cluster = (Map<String, Object>) spec.get("cluster");
+    cluster.put("delayRebalance", TestClusters.map("enabled", true, "time", "1h"));
+    ClusterState state = SpecSource.build(spec);
+    state.setBestPossible(null);
+    state.setBaseline(null);
+    // Disabled just now, with their replicas: within the delay window WAGED keeps them.
+    List<String> disabled = Arrays.asList("node_01", "node_02");
+    for (String instance : disabled) {
+      org.apache.helix.sim.engine.StateOps.setOperation(state, instance,
+          org.apache.helix.constants.InstanceConstants.InstanceOperation.DISABLE);
+    }
+    String evacuating = "node_03";
+    org.apache.helix.sim.engine.StateOps.setOperation(state, evacuating,
+        org.apache.helix.constants.InstanceConstants.InstanceOperation.EVACUATE);
+    Runner.VariantResult window = run(state, scenario(String.join("\n",
+        "name: window-rest",
+        "search: {nonServing: window}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-ns")).get("plan");
+    Assert.assertEquals(window.search.get("nonServingRevived"), disabled, window.search.toString());
+    Assert.assertEquals(window.search.get("nonServingRemoved"), Collections.emptyList());
+    Runner.VariantResult revive = run(state, scenario(String.join("\n",
+        "name: revive",
+        "search: {nonServing: revive}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-ns")).get("plan");
+    Assert.assertEquals(revive.search.get("nonServingRevived"), disabled, revive.search.toString());
+  }
+
+  @Test
   public void testRemovalOrderSelectorsInEvents() throws Exception {
     ClusterState state = SpecSource.build(spec("TEST_SELECTOR"));
     Scenario scenario = scenario(String.join("\n",
@@ -740,6 +775,113 @@ public class TestScaleDownSearch {
         Files.createTempDirectory("helix-sim-drain")).get("plan");
     Assert.assertEquals(unknown.verdict.status, Verdict.Status.ERROR);
     Assert.assertTrue(unknown.verdict.reason.contains("node_99 is not a serving instance"), unknown.verdict.reason);
+  }
+
+  @Test
+  public void testOnlyTheBatchThatStalledIsListed() throws Exception {
+    // Batches of 2 (at most 2 instances unable to take replicas): node_00 and node_01, then node_02. An
+    // ERROR replica on node_00 stalls the first batch; node_02 was never evacuated, so nothing of it is listed.
+    Map<String, Object> spec = spec("TEST_DRAIN_BATCH");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> cluster = (Map<String, Object>) spec.get("cluster");
+    cluster.put("maxOfflineInstancesAllowed", 2);
+    ClusterState state = SpecSource.build(spec);
+    String partition = state.getServedLayout().get("db0").entrySet().stream()
+        .filter(p -> p.getValue().containsKey("node_00")).findFirst().get().getKey();
+    ZNRecord currentState = state.get(ClusterState.currentStatePath("node_00", "db0"));
+    currentState.getMapField(partition).put("CURRENT_STATE", "ERROR");
+    state.put(ClusterState.currentStatePath("node_00", "db0"), currentState);
+    Runner.VariantResult result = run(state, scenario(String.join("\n",
+        "name: drain-batch",
+        "search: {removeNodes: {nodes: [node_00, node_01, node_02], method: linear, step: 3}}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-drain")).get("plan");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> failure = (Map<String, Object>) result.search.get("firstInfeasible");
+    Assert.assertEquals(number(failure.get("k")), 3L, failure.toString());
+    @SuppressWarnings("unchecked")
+    List<Map<String, String>> left = (List<Map<String, String>>) failure.get("leftOnEvacuating");
+    Assert.assertFalse(left.isEmpty());
+    Assert.assertTrue(left.stream().noneMatch(r -> r.get("instance").equals("node_02")), left.toString());
+  }
+
+  @Test
+  public void testPeerInErrorIsADrainBlocker() {
+    ClusterState state = new ClusterState("TEST_PEER_ERROR");
+    org.apache.helix.model.LiveInstance live = new org.apache.helix.model.LiveInstance("n1");
+    live.setSessionId("s1");
+    state.putLiveInstance(live);
+    org.apache.helix.model.LiveInstance live0 = new org.apache.helix.model.LiveInstance("n0");
+    live0.setSessionId("s0");
+    state.putLiveInstance(live0);
+    Map<String, Map<String, Map<String, String>>> layout = new java.util.TreeMap<>();
+    TestClusters.place(layout, "db", "db_0", "n0", "SLAVE");
+    TestClusters.place(layout, "db", "db_0", "n1", "ERROR");
+    TestClusters.place(layout, "db", "db_1", "n0", "SLAVE");
+    state.replaceCurrentStates(layout);
+    List<Map<String, String>> left = ScaleDownSearch.leftOn(state, Collections.singletonList("n0"));
+    Assert.assertEquals(left.size(), 2);
+    Assert.assertEquals(left.get(0).get("peerError"), "n1");
+    Assert.assertTrue(ScaleDownSearch.isDrainBlocker(left.get(0)));
+    Assert.assertFalse(ScaleDownSearch.isDrainBlocker(left.get(1)));
+  }
+
+  @Test
+  public void testMixedClusterOperatorPlacedReplicas() throws Exception {
+    // A SEMI_AUTO resource next to the WAGED ones: its replicas stay on an evacuating instance (the operator
+    // places them), so they neither stall the evacuation nor count as unhealthy at the start.
+    Map<String, Object> spec = spec("TEST_MIXED_DRAIN");
+    @SuppressWarnings("unchecked")
+    List<Object> resources = new ArrayList<>((List<Object>) spec.get("resources"));
+    resources.add(TestClusters.map("name", "semi", "partitions", 12, "replicas", 3, "rebalancer", "semi-auto",
+        "weights", TestClusters.map("CU", 0)));
+    spec.put("resources", resources);
+    ClusterState state = SpecSource.build(spec);
+    Assert.assertTrue(state.getServedLayout().get("semi").values().stream().anyMatch(r -> r.containsKey("node_00")));
+    Runner.VariantResult result = run(state, scenario(String.join("\n",
+        "name: mixed",
+        "search: {removeNodes: {nodes: [node_00]}}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-mixed")).get("plan");
+    Assert.assertEquals(result.search.get("maxRemovable"), 1, result.search.toString());
+    Assert.assertEquals(number(result.start.get("missingTopState")), 0L, result.start.toString());
+    Assert.assertEquals(number(result.start.get("underReplicated")), 0L, result.start.toString());
+    Assert.assertTrue(number(result.end.get("evacuation.operatorPlacedReplicas")) > 0, result.end.toString());
+  }
+
+  @Test
+  public void testCapacityBoundPerTagAndScaledInstanceCapacity() throws Exception {
+    // Two tag groups of 3 instances of 100 CU: group A needs 250 CU, group B 50. Over all six there is
+    // room for 2 removals (300 spare), but taking two A instances leaves A 100 CU for 250.
+    Map<String, NodeStats> nodes = new LinkedHashMap<>();
+    Map<String, List<String>> tags = new LinkedHashMap<>();
+    for (String name : new String[]{"a0", "a1", "a2", "b0", "b1", "b2"}) {
+      NodeStats node = new NodeStats();
+      node.instance = name;
+      node.assignable = true;
+      node.capacity.put("CU", 100);
+      nodes.put(name, node);
+      tags.put(name, Collections.singletonList(name.substring(0, 1).toUpperCase()));
+    }
+    Map<String, Map<String, Long>> required = new LinkedHashMap<>();
+    Map<String, Long> cu = new LinkedHashMap<>();
+    cu.put("", 300L);
+    cu.put("A", 250L);
+    cu.put("B", 50L);
+    required.put("CU", cu);
+    Assert.assertEquals(ScaleDownSearch.capacityBound(java.util.Arrays.asList("a0", "a1", "b0"), nodes, required,
+        tags, Collections.emptySet()), 0);
+    Assert.assertEquals(ScaleDownSearch.capacityBound(java.util.Arrays.asList("b0", "b1", "a0"), nodes, required,
+        tags, Collections.emptySet()), 2);
+
+    // A resize sets the instances that have their own capacity on the key too.
+    ClusterState state = SpecSource.build(spec("TEST_SCALE_OWN", 3, 3));
+    InstanceConfig own = state.getInstanceConfig("node_0");
+    own.setInstanceCapacityMap(Collections.singletonMap("CU", 5000));
+    state.putInstanceConfig(own);
+    ClusterState resized = ScaleDownSearch.withDefaultCapacity(state, "CU", 1234);
+    Assert.assertEquals(resized.getClusterConfig().getDefaultInstanceCapacityMap().get("CU"), Integer.valueOf(1234));
+    Assert.assertEquals(resized.getInstanceConfig("node_0").getInstanceCapacityMap().get("CU"), Integer.valueOf(1234));
   }
 
   @Test

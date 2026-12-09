@@ -30,8 +30,7 @@ import java.util.Set;
 /** Minimal command-line parsing: positionals, {@code --name value}, {@code --name=value} and flags. */
 final class Args {
   private static final Map<String, String> SHORT = new LinkedHashMap<>();
-  private static final Set<String> FLAGS = new HashSet<>(Arrays.asList("current-states", "help",
-      "keep-running", "no-report", "force", "verbose"));
+  private static final Set<String> FLAGS = new HashSet<>(Arrays.asList("current-states", "help", "no-report"));
 
   static {
     SHORT.put("-o", "out");
@@ -72,6 +71,16 @@ final class Args {
         }
       }
       _options.computeIfAbsent(name, k -> new ArrayList<>()).add(value);
+    }
+  }
+
+  /** @throws IllegalArgumentException when an option is not one of {@code allowed} */
+  void allowOnly(java.util.Collection<String> allowed, String where) {
+    for (String name : _options.keySet()) {
+      if (!allowed.contains(name)) {
+        throw new IllegalArgumentException("Unknown option --" + name + " for " + where + "; options: --"
+            + String.join(", --", new java.util.TreeSet<>(allowed)));
+      }
     }
   }
 

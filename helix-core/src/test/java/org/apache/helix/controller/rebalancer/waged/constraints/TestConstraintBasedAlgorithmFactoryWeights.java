@@ -83,6 +83,25 @@ public class TestConstraintBasedAlgorithmFactoryWeights {
         Collections.singletonMap("NoSuchConstraint", 1f));
   }
 
+  @Test
+  public void testInvalidWeightsAreRejected() {
+    Map<String, Float> nullWeight = new HashMap<>();
+    nullWeight.put(TOP_STATE, null);
+    for (Map<String, Float> overrides : java.util.Arrays.asList(nullWeight,
+        Collections.singletonMap(TOP_STATE, Float.NaN),
+        Collections.singletonMap(TOP_STATE, Float.POSITIVE_INFINITY),
+        Collections.singletonMap(TOP_STATE, -1f),
+        // Configurable through the properties file, but not a constraint this algorithm uses.
+        Collections.singletonMap(ResourceTopStateAntiAffinityConstraint.class.getSimpleName(), 1f))) {
+      try {
+        ConstraintBasedAlgorithmFactory.getInstance(PREFERENCES, overrides);
+        Assert.fail("Expected " + overrides + " to be rejected");
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
+  }
+
   @Test(expectedExceptions = UnsupportedOperationException.class)
   public void testConfiguredWeightsAreReadOnly() {
     ConstraintBasedAlgorithmFactory.getConstraintWeights().put(TOP_STATE, 1f);

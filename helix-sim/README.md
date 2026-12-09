@@ -15,6 +15,10 @@ export JAVA_HOME=$(/usr/libexec/java_home)        # macOS; any JDK 11+
 helix-sim/target/helix-sim-pkg/bin/helix-sim.sh presets
 ```
 
+`skill/scripts/helix-sim` runs the same command line and rebuilds the package when the sources are newer
+than it (after a pull or a branch switch). `HELIX_SIM_REBUILD=1` forces a build, `HELIX_SIM_REBUILD=0`
+never rebuilds an existing one.
+
 For large clusters give the JVM more heap: `JAVA_OPTS=-Xmx8g helix-sim.sh ...`.
 
 The Copilot skill in [skill/](skill/) wraps the command line: `helix-sim/skill/install.sh` copies it
@@ -34,10 +38,9 @@ open ~/.helix-sim/runs/SIM_SMALL-*/report.html
 | Command | What it does |
 |---|---|
 | `setup --from spec --spec FILE` | Generates a cluster from given constraints (nodes, resources, partitions, weights, configs) |
-| `setup --from folder --path PATH` | Opens copied data: a cluster folder, a Pensieve dump folder, or a legacy single-file snapshot |
+| `setup --from folder --path PATH` | Opens copied data: a cluster folder, a ZooKeeper dump folder, or a legacy single-file snapshot |
 | `setup --from rest --url BASE --cluster NAME` | Copies a cluster through helix-rest (`BASE` is the URL part before `/clusters`); `--current-states` fetches per-instance current states instead of deriving them from external views; `--header 'Name: value'` for auth. Also copies the maintenance signal, counts pending messages and flags a copy taken while the cluster changed (through helix-rest's ZooKeeper endpoint) |
-| `setup --from pensieve --dump DIR` | Imports a Pensieve pull (see `pensieve-script`), including the WAGED baseline and best possible, the maintenance signal and, with `INCLUDE_INSTANCES=1`, pending messages |
-| `pensieve-script --cluster NAME --time 'YYYY-MM-DD HH:MM:SS' --backup-dir DIR` | Prints the pod-side pull script for a ZooKeeper backup pod |
+| `setup --from zk-dump --dump DIR` | Imports a ZooKeeper dump of the cluster (format below), including the WAGED baseline and best possible, the maintenance signal and pending messages; `--cluster NAME` when it holds several, `--captured-at TIME` to set the capture time |
 | `inspect DIR` | Stats of the cluster as it is, with no simulation |
 | `run DIR --scenario FILE\|preset:NAME` | Runs every variant of a scenario; `--mode local` for a real local cluster; `-j N` runs variants in parallel |
 | `report RUN_DIR` | Re-renders the reports from the raw results |
@@ -46,8 +49,33 @@ open ~/.helix-sim/runs/SIM_SMALL-*/report.html
 
 `setup` takes `-o DIR` (default `~/.helix-sim/clusters/<cluster>`) and `--set key=value` for cluster config
 overrides. `run` takes `--until COND`, `--fail-if COND`, `--max-rounds N`, `--timeout 20m`, `--variant NAME`,
-`--focus-key KEY`, `--format md,html` and `-o RUN_DIR` (default `~/.helix-sim/runs/...`). Exit codes for
-`run`: 0 every variant passed, 1 a variant failed, 2 an error. Set `HELIX_SIM_HOME` to move the workspace.
+`--focus-key KEY`, `--format md,html` and `-o RUN_DIR` (default `~/.helix-sim/runs/...`; a folder used
+before loses the earlier run's output files). Exit codes for `run`: 0 every variant passed, 1 a variant
+failed, 2 an error. An option a command does not take, a `--mode` other than `dry-run` or `local`, or an
+unknown report format is an error before anything runs. Set `HELIX_SIM_HOME` to move the workspace.
+
+## ZooKeeper dump format
+
+`setup --from zk-dump` reads one Helix cluster's znodes at one point in time, written by any tool that
+can read ZooKeeper or its snapshots:
+
+- One or more `*.jsonl` files, read in name order. Each line is one znode:
+  `{"path": "/MyCluster/IDEALSTATES/db", "data": "<text>"}`, or `"dataBase64"` for binary data. Data may
+  be gzip-compressed, as Helix writes large records. A path may appear once. A live instance may carry
+  its session as `"ephemeralOwner"` (the znode's stat, decimal or `0x` hex); otherwise its `SESSION_ID`.
+- An optional `dump.json`: `{"cluster": "MyCluster", "capturedAt": "2026-12-01T10:00:00Z", "covers":
+  ["/MyCluster/CONTROLLER", "/MyCluster/INSTANCES"]}`. `covers` lists the subtrees the dump holds
+  completely, so a znode missing there did not exist: without the maintenance signal under a covered
+  `CONTROLLER`, the cluster was not in maintenance mode; otherwise the copy says it cannot tell.
+
+It reads, under `/<cluster>`: `CONFIGS` (cluster, participants, resources), `IDEALSTATES`, `EXTERNALVIEW`,
+`STATEMODELDEFS`, `LIVEINSTANCES`, `INSTANCES/<instance>/HISTORY`, the current states of each live
+instance's live session (other sessions' are left-overs and skipped), `INSTANCES/<instance>/MESSAGES`
+(counted), `CONTROLLER/LEADER` and `CONTROLLER/MAINTENANCE`, and the WAGED assignments under
+`ASSIGNMENT_METADATA/BASELINE` and `BEST_POSSIBLE` as ZkBucketDataAccessor writes them
+(`LAST_SUCCESSFUL_WRITE`, `<version>/METADATA`, buckets `0..n-1`). Bucketized ideal states, external views
+and current states are merged from their bucket znodes. Znodes it cannot read as Helix records are
+skipped and flagged.
 
 ## Cluster folder
 
@@ -60,10 +88,14 @@ resource → partition → instance → state maps, and `manifest.json` (source,
 fidelity flags, content hash). Names that are not file-safe are percent-encoded.
 
 Fidelity flags say what the source could not provide: no WAGED assignments (helix-rest), current states
-derived from external views, or no participant history (offline times unknown). They also say when
-messages were pending at capture (the copy starts with no transition in flight), when the source could
-not tell whether the cluster was in maintenance mode, and when a helix-rest copy saw the cluster change
-while it ran. A helix-rest copy is many requests, not one point in time; a Pensieve pull is one.
+derived from external views (for every live instance, or for the ones the source had none for), or no
+participant history (offline times unknown). They also say when messages were pending at capture (the
+copy starts with no transition in flight), when the source could not tell whether the cluster was in
+maintenance mode, when bucketized records came without their bucket znodes or znodes could not be read,
+and when a helix-rest copy saw the cluster change while it ran. A helix-rest copy is many requests, not
+one point in time; it reads the version of every config, ideal state and external view before reading
+it and again at the end, and the live instances' child version for restarts (about four extra requests
+per resource and two per instance). A dump of a ZooKeeper snapshot is one point in time.
 
 A copy in maintenance mode stays in it: the controller moves nothing until a `maintenance: off` event.
 
@@ -73,29 +105,43 @@ A copy in maintenance mode stays in it: the controller moves nothing until a `ma
 |---|---|---|
 | What runs | The controller's resource, current-state and best-possible stages with each resource's own rebalancer, on an in-memory copy | Embedded ZooKeeper, the production controller in a child JVM, in-process participants |
 | One round | Apply the events due, run the stages once, complete every transition instantly | Apply the events, then wait until no messages are pending and nothing changes for the settle window |
-| Time | Virtual clock starting at the capture time; `advanceClock` shifts the recorded offline and disable times | Delay settings divided by `timeCompression`; `advanceClock` waits the compressed time |
+| Time | Virtual clock starting at the capture time, still between `advanceClock` events (the recorded offline and disable times move with the wall clock, so computing time does not count) | Delay settings divided by `timeCompression`; `advanceClock` waits the compressed time |
 | Constraint weights | Explicit per variant, in process | `soft-constraint-weight.properties` on the controller's classpath; a change restarts the controller, as in production |
 | Use for | Placement and evenness questions; large clusters; repeatable results (the same copy and scenario give the same result) | Checking a result with real messages, transitions and throttling (rounds report the settled layout, not message counts); clusters up to about 100 instances |
 
-Both engines simulate every resource except task framework resources. In a dry run a round runs the
+Both engines simulate every resource except task framework resources. A disabled resource is simulated
+(the controller keeps its replicas in the initial state) but the health stats skip it. In a dry run a round runs the
 stages up to best possible, which is served at once: no intermediate states, throttling or messages, so
 rounds are not production time. Rebalancers that hand over in steps take a few rounds to settle. A forced pass
 (`settings.pass: partial | global | cold`) runs one WAGED pass directly, which is how the `rca` preset
 probes the causes of top-state skew.
 
 WAGED's own failure logs are off (see `src/main/config/log4j2.properties`): every failure is recorded
-per round in `rounds.jsonl` and in the report.
+per round in `rounds.jsonl` and in the report. Rebalance failures are WAGED's failures, resources the
+controller computed no assignment for (`RESOURCE_NOT_COMPUTED`, for example a user-defined rebalancer class
+that is missing) and resources instance tag isolation skipped (`ISOLATION_SKIPPED`). The dry run also
+leaves a maintenance mode the controller entered by itself once `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT`
+allows, as the controller does.
+
+Local mode registers a simulated state model for every state model and `STATE_MODEL_FACTORY_NAME` the
+resources use, including resources added during the run. Its participants start with no current states,
+so WAGED starts from the copied assignment (the served layout when the source has none); other
+rebalancers place again, and round 1 notes when the start differs from the copy. A local run cleans up
+its temporary ZooKeeper data on Ctrl-C too.
 
 ## Scenarios
 
 See [skill/SKILL.md](skill/SKILL.md) for the full scenario format, the event and selector vocabulary, and
 the stat names usable in `until` and `failIf`. Exit criteria:
 
-- `until` (+ `stableFor`, `minRounds`): PASS when the condition holds; FAIL if `maxRounds` comes first.
-- `stableFor` without `until`: PASS when nothing moved for that many rounds.
+- `until` (+ `stableFor`, `minRounds`): PASS when the condition holds for `stableFor` rounds counted from
+  `minRounds` (default: the last event's round) on; FAIL if `maxRounds` comes first.
+- `stableFor` without `until`: PASS when nothing moved for that many rounds, counted the same way.
 - Neither: exactly `maxRounds` rounds; PASS when they complete.
-- Always: FAIL on `failIf`, a WAGED rebalance failure (unless `failOnRebalanceFailure: false`), `timeout`
-  (wall clock) or `maxSimTime` (virtual time).
+- Always: FAIL on `failIf`, a rebalance failure (unless `failOnRebalanceFailure: false`), a round that
+  did not settle, `timeout` (wall clock) or `maxSimTime` (virtual time).
+- A comparison with a stat that is missing is false. When `until` or `failIf` reads a stat no round
+  reported (a misspelled name), a PASS becomes an ERROR that names it.
 
 ## Scale-down search
 
@@ -137,13 +183,17 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
   - WAGED can give a replacement to an instance that is down but still within its delay window. The
     replacement cannot come up there, so the evacuation waits out the window once (the virtual clock
     jumps past it) and reports that it had to.
+  - Only replicas of FULL_AUTO resources must leave an evacuating instance. SEMI_AUTO and CUSTOMIZED
+    replicas stay where the operator put them; they go with the instance, and the probe counts them
+    (`evacuation.operatorPlacedReplicas`).
   - An evacuation that still never empties the instances counts against the probe (`evacuationStuck`).
-    The replicas left on the evacuating instances are listed with resource, partition and state. ERROR
-    replicas are drain blockers: the controller never moves them, so the instance cannot go until they
-    are reset or dropped, whatever the capacity. The failure reason says so and names them.
+    The replicas left on the batch that did not finish are listed with resource, partition and state.
+    Drain blockers are replicas in ERROR and replicas whose partition has a replica in ERROR elsewhere:
+    the controller does not move them, so the instance cannot go until that is reset or dropped,
+    whatever the capacity. The failure reason says so and names them.
   - `as: delete` removes the instances at once instead: faster, and the same placement answer.
 - **Feasible** (default `feasibleIf`): no rebalance failure, the evacuation finishes, and WAGED's
-  assignment (its best possible state) puts every replica on an instance, within capacity, with no two
+  assignment (its best possible state; other resources as served) puts every replica on an instance, within capacity, with no two
   replicas of a partition in one fault zone: `rebalanceFailures == 0 and evacuationStuck == 0 and
   unplacedReplicas.added == 0 and overCapacityInstances.added == 0 and zoneConflicts.added == 0`.
   `.added` counts only problems the probe that removes nothing did not have, per instance and per
@@ -151,16 +201,18 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
   assignment, not the transient layout while replicas move.
 - **Hottest instance and in-flight load.** Next to the answer: the instance with the highest utilization
   after the removal, and the highest utilization any instance reaches while replicas move, when it holds
-  both what it served at the start and what WAGED assigns it (`inflight.maxUtil.all.<key>`, also a stat
-  for `feasibleIf`). Utilizations are against full capacity.
+  both what it served before and what WAGED assigns it, the highest over every evacuation batch and the
+  whole removal (`inflight.maxUtil.all.<key>`, also a stat for `feasibleIf`). Utilizations are against full
+  capacity.
 - **Reserve.** `reserve: {KEY: percent}` (search or variant) lowers every instance's capacity of the key
   by that percent before WAGED places anything, so the answer keeps that headroom on every instance: the
   capacity WAGED places against, not a check afterwards.
 - **A fixed list.** `removeNodes.nodes: [a, b, c]` removes those instances in that order instead of a
   removal strategy: the search answers how many of them, from the start of the list, can go.
 - **Search.** Binary search assumes that if removing k fails, removing more fails too. Its first guess
-  is the most instances the remaining capacity allows (WAGED's own cluster-wide capacity check), then
-  one more to confirm, so a capacity-bound cluster takes about three probes. `linear` checks every step.
+  is the most instances the remaining capacity allows, over all instances and for each instance group
+  tag's resources on that tag's instances, then one more to confirm, so a capacity-bound cluster takes
+  about three probes. `linear` checks every step. The removal orders look at fault zones, not tags.
 - **Removal orders.**
   - `mz-balanced` (default): the next instance comes from the zone that stays least utilized without
     it, smallest instance first, so zones stay even. This is the best case.
@@ -203,7 +255,7 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
       instances that are up. Partitions already short because another instance is down can make an
       outage fail early.
     - The top-state utilization on the instances that stay up is reported too, since they take over
-      the down zone's top states.
+      the down zone's top states: with `every`, from the zone where it is highest.
   - `tolerateZoneLoss`: the zone stays down past the window, or never comes back. Its instances are
     removed on top of the k, and WAGED must re-place all of their replicas. With as many zones as
     replicas no zone can be lost, and the search says so.
@@ -214,15 +266,18 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
   - `nonServing: revive` brings them back up and enables them first, for nodes that are briefly down
     (for example in an automated maintenance).
   - `nonServing: window` follows WAGED: it revives the ones WAGED still assigns replicas to (down within
-    the delay window) and removes the ones it has moved replicas off (down longer).
+    the delay window) and removes the ones it has moved replicas off (down longer). Without a saved best
+    possible (a helix-rest copy), one controller round computes it.
+  - `revive` and `window` leave instances that are evacuating, not yet admitted (`UNKNOWN`) or swapping
+    in as they are: neither revived nor removed.
 
 - **Capacity resized with the scale-down.** Some operators recompute instance capacity when instances
   go, so that the same total requirement spreads over fewer instances. `scaleCapacity: {key, factor,
   min}` does that per probe: before taking out k instances, the cluster's default capacity of `key`
   becomes max(`min`, floor(`factor` x total requirement of `key` / instances left)). The instances left
-  are the serving ones plus those brought back by `nonServing`, minus k. Instance configs that set the
-  key keep their own value. Each probe records the value as `capacity.resized.<key>`, and the capacity
-  bound ignores the key.
+  are the serving ones plus those brought back by `nonServing`, minus k. Instances that set their own
+  capacity of the key get the same value. Each probe records the value as `capacity.resized.<key>`, and
+  the capacity bound ignores the key.
 
 The report's "Scale-down search" section has the answer per variant, why the next removal fails (the
 WAGED failure and the hard constraints that blocked it), every probe, and instances and utilization per
@@ -237,7 +292,14 @@ colour-coded `report.xlsx`.
 
 Capacity-weighted stats cover WAGED resources and use the same WAGED code that resolves weights and
 capacities; replica and leader counts cover every resource. Skew is max/mean of utilization (load ÷
-capacity) over serving instances (enabled, live, assignable), including empty ones.
+capacity) over serving instances (enabled, live, assignable), including empty ones. Health stats count
+the states a resource's `ACTIVE_STATES_FOR_MIN_ACTIVE_REPLICA_CHECK` lists (by default every state but
+the initial state, ERROR and DROPPED); a partition with no instance left to serve it is under-replicated.
+The top-state floor is reported only when the serving instances have equal capacity on the focus key.
+
+The report's setup section lists the copy's notes and, per variant, the rounds in maintenance mode and
+the round notes. Its "Cluster at start" is the cluster before any variant's changes (overrides,
+weights, a scale-down reserve).
 
 ## Data hygiene
 

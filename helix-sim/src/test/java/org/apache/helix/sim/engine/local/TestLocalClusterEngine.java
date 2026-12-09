@@ -73,6 +73,9 @@ public class TestLocalClusterEngine {
       StateOps.kill(engine.state(), "node_0");
       RoundResult killed = engine.runRound(1);
       Assert.assertTrue(killed.settled, killed.notes.toString());
+      // The start's own global pass is not counted in round 1, which only loses an instance.
+      Assert.assertEquals((long) killed.passes.get("global"), 0L, killed.passes.toString());
+      Assert.assertTrue(killed.failures.isEmpty(), killed.failures.toString());
       Assert.assertEquals(engine.participants().size(), 5);
       Assert.assertTrue(engine.state().getBestPossible().values().stream()
           .flatMap(p -> p.values().stream()).anyMatch(r -> r.containsKey("node_0")));
@@ -201,5 +204,63 @@ public class TestLocalClusterEngine {
       StateOps.revive(engine.state(), "node_0", 1);
       Assert.assertEquals(settle(engine), local.get(2));
     }
+  }
+
+  @Test
+  public void testCustomStateModelFactoryNames() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_FACTORIES", 3, false,
+        TestClusters.map("name", "leader", "partitions", 1, "replicas", 3, "stateModel", "LeaderStandby",
+            "rebalancer", "delayed-auto")));
+    org.apache.helix.model.IdealState leader = state.getIdealStates().get("leader");
+    leader.setStateModelFactoryName("PARTICIPANT_LEADER_Test");
+    state.put(ClusterState.idealStatePath("leader"), leader.getRecord());
+    try (LocalClusterEngine engine = new LocalClusterEngine()) {
+      engine.start(state, settings());
+      Map<String, Map<String, String>> served = engine.state().getServedLayout().get("leader");
+      Assert.assertNotNull(served, engine.state().getServedLayout().toString());
+      Assert.assertTrue(served.get("leader_0").containsValue("LEADER"), served.toString());
+
+      // A resource added during the run with another factory name comes up too.
+      org.apache.helix.model.IdealState other = new org.apache.helix.model.IdealState(
+          new org.apache.helix.zookeeper.datamodel.ZNRecord(leader.getRecord(), "other"));
+      other.setStateModelFactoryName("PARTICIPANT_LEADER_Other");
+      other.getRecord().getMapFields().clear();
+      other.getRecord().getListFields().clear();
+      other.setPreferenceList("other_0", new ArrayList<>());
+      engine.state().put(ClusterState.idealStatePath("other"), other.getRecord());
+      RoundResult round = engine.runRound(1);
+      Assert.assertTrue(round.settled, round.notes.toString());
+      Assert.assertTrue(engine.state().getServedLayout().get("other").get("other_0").containsValue("LEADER"));
+    }
+  }
+
+  @Test
+  public void testControllerErrorsAreCountedPerLogRecord() {
+    String log = String.join("\n",
+        "10:00:01 ERROR WagedRebalancer - Failed to calculate the new assignment.",
+        "org.apache.helix.HelixRebalanceException: Failed to calculate for the new best possible.",
+        "\tat org.apache.helix.controller.rebalancer.waged.WagedRebalancer.computeBestPossibleStates(WagedRebalancer.java:1)",
+        "Caused by: org.apache.helix.HelixRebalanceException: CAPACITY_DEFICIT",
+        "\tat org.apache.helix.Foo.bar(Foo.java:2)",
+        "10:00:02 WARN  WagedRebalanceUtil - Instance tag isolation skipped 2 resource(s) during the GLOBAL_BASELINE"
+            + " rebalance of cluster C.",
+        "10:00:03 ERROR ZkClient - unrelated");
+    List<String> errors = LocalClusterEngine.controllerErrors(log);
+    Assert.assertEquals(errors.size(), 2, errors.toString());
+    Assert.assertTrue(errors.get(0).startsWith("10:00:01 ERROR WagedRebalancer"), errors.toString());
+    Assert.assertTrue(errors.get(1).startsWith("ISOLATION_SKIPPED: "), errors.toString());
+  }
+
+  @Test
+  public void testStartDrift() {
+    Map<String, Map<String, Map<String, String>>> copied = new java.util.TreeMap<>();
+    TestClusters.place(copied, "db", "db_0", "n0", "MASTER");
+    TestClusters.place(copied, "db", "db_1", "n1", "MASTER");
+    Map<String, Map<String, Map<String, String>>> started = Layouts.copy(copied);
+    Assert.assertNull(LocalClusterEngine.startDrift(copied, started, java.util.Collections.singleton("db")));
+    started.get("db").get("db_1").clear();
+    TestClusters.place(started, "db", "db_1", "n2", "MASTER");
+    String note = LocalClusterEngine.startDrift(copied, started, java.util.Collections.singleton("db"));
+    Assert.assertTrue(note.startsWith("the local start differs from the copy for 1 of 2 partitions (db)"), note);
   }
 }

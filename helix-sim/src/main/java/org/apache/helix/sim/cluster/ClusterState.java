@@ -322,6 +322,14 @@ public final class ClusterState {
     for (String instance : instanceNamesUnderInstances()) {
       removeTree(INSTANCES + "/" + instance + "/CURRENTSTATES");
     }
+    addCurrentStates(layout);
+  }
+
+  /**
+   * Writes current states for the live instances of the layout, replacing their records of the same
+   * resources and keeping the others.
+   */
+  public void addCurrentStates(Map<String, Map<String, Map<String, String>>> layout) {
     Map<String, LiveInstance> live = getLiveInstances();
     Map<String, IdealState> idealStates = getIdealStates();
     Map<String, Map<String, CurrentState>> byInstance = new TreeMap<>();

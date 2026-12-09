@@ -22,8 +22,15 @@ package org.apache.helix.sim.stats;
 import java.util.Map;
 import java.util.TreeMap;
 
+import org.apache.helix.model.BuiltInStateModelDefinitions;
+import org.apache.helix.model.ClusterConfig;
+import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.model.ResourceConfig;
+import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cluster.ClusterState;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -119,5 +126,86 @@ public class TestStatsCollector {
     // n0 led db_0 and db_1; each keeps one of its two replicas.
     Assert.assertEquals(stats.get("missingTopState"), 2);
     Assert.assertEquals(stats.get("underReplicated"), 2);
+  }
+
+  private static Map<String, Object> statsOf(ClusterState state, Map<String, Map<String, Map<String, String>>> layout) {
+    state.replaceCurrentStates(layout);
+    Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+    StatsCollector collector = new StatsCollector(state, "CU");
+    return collector.stats(served, null, null, collector.nodes(served));
+  }
+
+  @Test
+  public void testHealthOnADeadCluster() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_DEAD");
+    for (int i = 0; i < 4; i++) {
+      state.remove(ClusterState.liveInstancePath("n" + i));
+    }
+    Map<String, Object> stats = statsOf(state, layout());
+    Assert.assertEquals(stats.get("nodes.serving"), 0);
+    // Every partition of db and semi has no instance left: missing its top state and under-replicated.
+    Assert.assertEquals(stats.get("missingTopState"), 4);
+    Assert.assertEquals(stats.get("underReplicated"), 4);
+  }
+
+  @Test
+  public void testDisabledResourcesAreNotUnhealthy() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_DISABLED_RESOURCE");
+    IdealState db = state.getIdealStates().get("db");
+    db.enable(false);
+    state.put(ClusterState.idealStatePath("db"), db.getRecord());
+    Map<String, Map<String, Map<String, String>>> offline = new TreeMap<>();
+    layout().get("db").forEach((partition, replicas) -> replicas.keySet()
+        .forEach(instance -> TestClusters.place(offline, "db", partition, instance, "OFFLINE")));
+    TestClusters.place(offline, "semi", "semi_0", "n2", "ONLINE");
+    Map<String, Object> stats = statsOf(state, offline);
+    Assert.assertEquals(stats.get("missingTopState"), 0);
+    Assert.assertEquals(stats.get("underReplicated"), 0);
+  }
+
+  @Test
+  public void testConfiguredActiveStates() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_ACTIVE_STATES");
+    ResourceConfig config = new ResourceConfig(state.get(ClusterState.resourceConfigPath("db")));
+    config.setActiveStatesForMinActiveReplicaCheck(java.util.Collections.singletonList("MASTER"));
+    state.put(ClusterState.resourceConfigPath("db"), config.getRecord());
+    // Only MASTER counts as active for db, so each of its 3 partitions has 1 of the 2 replicas wanted.
+    Assert.assertEquals(statsOf(state, layout()).get("underReplicated"), 3);
+  }
+
+  @Test
+  public void testTopStateSkipsDroppedListedFirst() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_DROPPED_FIRST");
+    StateModelDefinition model = BuiltInStateModelDefinitions.OnlineOffline.getStateModelDefinition();
+    ZNRecord record = new ZNRecord(model.getRecord());
+    record.setListField("STATE_PRIORITY_LIST", java.util.Arrays.asList("DROPPED", "ONLINE", "OFFLINE"));
+    state.put(ClusterState.stateModelDefPath("OnlineOffline"), record);
+    Assert.assertEquals(statsOf(state, layout()).get("missingTopState"), 0);
+  }
+
+  @Test
+  public void testYardstickUsesTopStateScoringKeysFirst() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_SCORING_KEYS");
+    ClusterConfig config = state.getClusterConfig();
+    config.setInstanceCapacityKeys(java.util.Arrays.asList("CU", "DISK"));
+    Map<String, Integer> capacity = new TreeMap<>();
+    capacity.put("CU", 100);
+    capacity.put("DISK", 100);
+    config.setDefaultInstanceCapacityMap(capacity);
+    config.setDefaultPartitionWeightMap(capacity);
+    config.setPreferredScoringKeys(java.util.Collections.singletonList("DISK"));
+    config.setTopStateScoringKeys(java.util.Collections.singletonList("CU"));
+    state.setClusterConfig(config);
+    Assert.assertEquals(statsOf(state, layout()).get("yardstick.targetKey"), "CU");
+  }
+
+  @Test
+  public void testFloorOnlyForEqualCapacities() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_FLOOR");
+    Assert.assertNotNull(statsOf(state, layout()).get("floor.top.CU"));
+    InstanceConfig big = state.getInstanceConfig("n3");
+    big.setInstanceCapacityMap(java.util.Collections.singletonMap("CU", 400));
+    state.putInstanceConfig(big);
+    Assert.assertNull(statsOf(state, layout()).get("floor.top.CU"));
   }
 }

@@ -107,11 +107,22 @@ public final class StateOps {
 
   public static void setOperation(ClusterState state, String instance,
       InstanceConstants.InstanceOperation operation) {
+    setOperation(state, instance, operation, InstanceConstants.InstanceOperationSource.DEFAULT);
+  }
+
+  /**
+   * Sets an instance operation from the given source, as Helix does: an ADMIN operation replaces the
+   * operations of every source; another source replaces only its own, and an ENABLE does not override
+   * another source's DISABLE or EVACUATE.
+   */
+  public static void setOperation(ClusterState state, String instance,
+      InstanceConstants.InstanceOperation operation, InstanceConstants.InstanceOperationSource source) {
     InstanceConfig config = state.getInstanceConfig(instance);
     if (config == null) {
       throw new IllegalArgumentException("No instance " + instance);
     }
-    config.setInstanceOperation(operation);
+    config.setInstanceOperation(new InstanceConfig.InstanceOperation.Builder().setOperation(operation)
+        .setSource(source).build());
     state.putInstanceConfig(config);
   }
 

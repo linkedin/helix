@@ -24,11 +24,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinPool.ForkJoinWorkerThreadFactory;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
@@ -103,17 +106,12 @@ public class ConstraintBasedAlgorithmFactory {
    *
    * @param preferences the global rebalance preferences
    * @param constraintWeightOverrides base weight per soft constraint class simple name
-   * @throws IllegalArgumentException if a key does not name a configured soft constraint
+   * @throws IllegalArgumentException if a key does not name a soft constraint this algorithm uses, or
+   *         a weight is null, not finite or negative
    */
   public static RebalanceAlgorithm getInstance(
       Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> preferences,
       Map<String, Float> constraintWeightOverrides) {
-    for (String constraintName : constraintWeightOverrides.keySet()) {
-      if (!MODEL.containsKey(constraintName)) {
-        throw new IllegalArgumentException(
-            "Unknown soft constraint " + constraintName + "; known: " + MODEL.keySet());
-      }
-    }
     List<HardConstraint> hardConstraints =
         ImmutableList.of(new FaultZoneAwareConstraint(), new NodeCapacityConstraint(),
             new ReplicaActivateConstraint(), new NodeMaxPartitionLimitConstraint(),
@@ -140,6 +138,7 @@ public class ConstraintBasedAlgorithmFactory {
             new InstancePartitionsCountConstraint(), new ResourcePartitionAntiAffinityConstraint(),
             new TopStateMaxCapacityUsageInstanceConstraint(),
             new MaxCapacityUsageInstanceConstraint());
+    checkWeightOverrides(softConstraints, constraintWeightOverrides);
     Map<SoftConstraint, Float> softConstraintsWithWeight = Maps.toMap(softConstraints, key -> {
       if (key instanceof BaselineInfluenceConstraint && forceBaselineConverge) {
         return FORCE_BASELINE_CONVERGE_WEIGHT;
@@ -163,6 +162,23 @@ public class ConstraintBasedAlgorithmFactory {
 
     ForkJoinPool constraintEvaluationPool = getSharedConstraintEvaluationPool();
     return new ConstraintBasedAlgorithm(hardConstraints, softConstraintsWithWeight, constraintEvaluationPool);
+  }
+
+  private static void checkWeightOverrides(List<SoftConstraint> softConstraints,
+      Map<String, Float> constraintWeightOverrides) {
+    Set<String> used = softConstraints.stream().map(c -> c.getClass().getSimpleName())
+        .collect(Collectors.toCollection(TreeSet::new));
+    for (Map.Entry<String, Float> override : constraintWeightOverrides.entrySet()) {
+      if (!used.contains(override.getKey())) {
+        throw new IllegalArgumentException(
+            "Unknown soft constraint " + override.getKey() + "; the algorithm uses: " + used);
+      }
+      Float weight = override.getValue();
+      if (weight == null || !Float.isFinite(weight) || weight < 0) {
+        throw new IllegalArgumentException("Weight of " + override.getKey()
+            + " must be a finite number of at least 0, got " + weight);
+      }
+    }
   }
 
   /**

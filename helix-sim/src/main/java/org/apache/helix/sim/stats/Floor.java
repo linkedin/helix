@@ -33,13 +33,14 @@ public final class Floor {
   }
 
   /**
-   * @return the bound as max/mean on {@code key}, or null when undefined. Exact for equal
-   *         capacities; uses the mean capacity otherwise.
+   * @return the bound as max/mean on {@code key}, or null when undefined: no serving instances, no
+   *         top-state load, or serving instances of different capacities on the key (a load bound is
+   *         then not a utilization bound)
    */
   public static Double topStateFloor(Map<String, Map<String, Map<String, String>>> layout,
       List<NodeStats> serving, StatsCollector collector, String key) {
     int nodes = serving.size();
-    if (nodes == 0) {
+    if (nodes == 0 || serving.stream().map(n -> n.capacity.get(key)).distinct().count() > 1) {
       return null;
     }
     List<Long> weights = collector.topWeights(layout, key);

@@ -29,7 +29,7 @@ import org.apache.helix.sim.cluster.ClusterNormalizer;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.util.Json;
 
-/** Opens a cluster from a folder of copied data: a cluster folder, a legacy snapshot or a spec. */
+/** Opens a cluster from copied data: a cluster folder, a ZooKeeper dump folder, a legacy snapshot or a spec. */
 public final class FolderSource {
   private FolderSource() {
   }
@@ -41,10 +41,10 @@ public final class FolderSource {
         ClusterNormalizer.normalize(state, !"spec".equals(state.getManifest().source));
         return state;
       }
-      if (PensieveImporter.looksLikeDump(path)) {
-        return PensieveImporter.importDump(path, null, null);
+      if (ZkDumpImporter.looksLikeDump(path)) {
+        return ZkDumpImporter.importDump(path, null, null);
       }
-      throw new IOException(path + " is neither a cluster folder (manifest.json) nor a Pensieve dump");
+      throw new IOException(path + " is neither a cluster folder (manifest.json) nor a ZooKeeper dump (.jsonl)");
     }
     String name = path.getFileName().toString().toLowerCase();
     if (name.endsWith(".yaml") || name.endsWith(".yml")) {
@@ -57,6 +57,6 @@ public final class FolderSource {
       }
     }
     throw new IOException("Unrecognized cluster input " + path
-        + ": expected a cluster folder, a Pensieve dump folder, a legacy snapshot (.json) or a spec (.yaml)");
+        + ": expected a cluster folder, a ZooKeeper dump folder, a legacy snapshot (.json) or a spec (.yaml)");
   }
 }

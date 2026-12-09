@@ -34,7 +34,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,6 +60,8 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
  * while the cluster changed (a copy is many requests, not one point in time).
  */
 public class RestSource {
+  /** Version recorded for a znode that did not exist. */
+  private static final Long ABSENT = -1L;
   private final String _base;
   private final Map<String, String> _headers;
   private final HttpClient _client;
@@ -81,6 +85,10 @@ public class RestSource {
     String root = "/clusters/" + encode(cluster);
     ClusterState state = new ClusterState(cluster);
     long start = System.currentTimeMillis();
+    // Versions read before what they guard, so a change between the two is caught at the end.
+    String configZnode = cluster + "/CONFIGS/CLUSTER/" + cluster;
+    Long configBefore = version(configZnode);
+    Long liveBefore = childVersion(cluster + "/LIVEINSTANCES");
     state.put(ClusterState.clusterConfigPath(cluster), record(get(root + "/configs")));
 
     JsonNode models = get(root + "/statemodeldefs");
@@ -98,9 +106,7 @@ public class RestSource {
     log("copying " + instanceNames.size() + " instances (" + online.size() + " online) and "
         + idealStates.size() + " resources from " + _base);
     Manifest manifest = state.getManifest();
-    String configZnode = cluster + "/CONFIGS/CLUSTER/" + cluster;
-    Long configBefore = version(configZnode);
-    Map<String, Long> viewsBefore = new ConcurrentHashMap<>();
+    Map<String, Long> versionsBefore = new ConcurrentHashMap<>();
     Map<String, Future<JsonNode>> messages = new LinkedHashMap<>();
 
     ExecutorService pool = Executors.newFixedThreadPool(_parallelism);
@@ -108,25 +114,22 @@ public class RestSource {
       Map<String, Future<JsonNode>> pending = new LinkedHashMap<>();
       for (String instance : instanceNames) {
         String path = root + "/instances/" + encode(instance);
-        pending.put(ClusterState.instanceConfigPath(instance), pool.submit(() -> get(path + "/configs")));
+        pending.put(ClusterState.instanceConfigPath(instance), pool.submit(watched(versionsBefore,
+            cluster + "/CONFIGS/PARTICIPANT/" + instance, () -> get(path + "/configs"))));
         pending.put(ClusterState.historyPath(instance), pool.submit(() -> getOrNull(path + "/history")));
         messages.put(instance, pool.submit(() -> stat(cluster + "/INSTANCES/" + instance + "/MESSAGES")));
       }
       for (String resource : idealStates) {
         String path = root + "/resources/" + encode(resource);
-        pending.put(ClusterState.idealStatePath(resource), pool.submit(() -> get(path + "/idealState")));
-        pending.put(ClusterState.resourceConfigPath(resource), pool.submit(() -> getOrNull(path + "/configs")));
+        pending.put(ClusterState.idealStatePath(resource), pool.submit(watched(versionsBefore,
+            cluster + "/IDEALSTATES/" + resource, () -> get(path + "/idealState"))));
+        pending.put(ClusterState.resourceConfigPath(resource), pool.submit(watched(versionsBefore,
+            cluster + "/CONFIGS/RESOURCE/" + resource, () -> getOrNull(path + "/configs"))));
       }
       for (String resource : externalViews) {
         String path = root + "/resources/" + encode(resource) + "/externalView";
-        pending.put(ClusterState.externalViewPath(resource), pool.submit(() -> {
-          // The view's version just before reading it; compared again once the whole copy is done.
-          Long before = version(cluster + "/EXTERNALVIEW/" + resource);
-          if (before != null) {
-            viewsBefore.put(resource, before);
-          }
-          return getOrNull(path);
-        }));
+        pending.put(ClusterState.externalViewPath(resource), pool.submit(watched(versionsBefore,
+            cluster + "/EXTERNALVIEW/" + resource, () -> getOrNull(path))));
       }
       if (currentStates) {
         for (String instance : online) {
@@ -143,8 +146,8 @@ public class RestSource {
         }
       }
       copyMessageCounts(messages, manifest);
-      checkForChanges(cluster, pool, viewsBefore, externalViews.size(), configZnode, configBefore,
-          new TreeSet<>(online), root, manifest);
+      checkForChanges(cluster, pool, versionsBefore, configZnode, configBefore, liveBefore, new TreeSet<>(online),
+          root, manifest);
     } finally {
       pool.shutdownNow();
     }
@@ -193,39 +196,68 @@ public class RestSource {
   }
 
   /**
-   * Flags a copy taken while the cluster changed: an external view whose version moved between just before
-   * it was read and the end of the copy, a changed cluster config, or a changed set of live instances.
+   * @return a read that first records the znode's version (ABSENT when it has none), to compare once
+   *         the whole copy is done
    */
-  private void checkForChanges(String cluster, ExecutorService pool, Map<String, Long> viewsBefore, int views,
-      String configZnode, Long configBefore, Set<String> onlineBefore, String root, Manifest manifest)
-      throws Exception {
+  private Callable<JsonNode> watched(Map<String, Long> versionsBefore, String znode, Callable<JsonNode> read) {
+    return () -> {
+      Long before = version(znode);
+      versionsBefore.put(znode, before == null ? ABSENT : before);
+      return read.call();
+    };
+  }
+
+  /**
+   * Flags a copy taken while the cluster changed: a cluster config, instance config, ideal state,
+   * resource config or external view whose version moved between just before it was read and the end
+   * of the copy, or live instances that joined, left or restarted (the live instances' child version).
+   * Current states are not checked one by one: transitions show in the external views.
+   */
+  private void checkForChanges(String cluster, ExecutorService pool, Map<String, Long> versionsBefore,
+      String configZnode, Long configBefore, Long liveBefore, Set<String> onlineBefore, String root,
+      Manifest manifest) throws Exception {
     if (configBefore == null) {
       manifest.addFidelity(Manifest.CHANGE_CHECK_UNAVAILABLE);
       return;
     }
-    Map<String, Future<Long>> after = new LinkedHashMap<>();
-    for (String resource : viewsBefore.keySet()) {
-      after.put(resource, pool.submit(() -> version(cluster + "/EXTERNALVIEW/" + resource)));
+    Map<String, Future<Long>> after = new TreeMap<>();
+    for (String znode : versionsBefore.keySet()) {
+      after.put(znode, pool.submit(() -> version(znode)));
     }
-    // A view whose version could not be read just before the copy read it was deleted or replaced meanwhile.
-    int changed = views - viewsBefore.size();
+    Map<String, int[]> byKind = new LinkedHashMap<>();
+    for (String kind : new String[]{"CONFIGS/PARTICIPANT", "IDEALSTATES", "CONFIGS/RESOURCE", "EXTERNALVIEW"}) {
+      byKind.put(kind, new int[2]);
+    }
     for (Map.Entry<String, Future<Long>> entry : after.entrySet()) {
-      if (!Objects.equals(entry.getValue().get(), viewsBefore.get(entry.getKey()))) {
-        changed++;
+      String znode = entry.getKey();
+      String relative = znode.substring(cluster.length() + 1);
+      int[] counts = byKind.get(relative.substring(0, relative.lastIndexOf('/')));
+      Long now = entry.getValue().get();
+      counts[1]++;
+      if (!Objects.equals(now == null ? ABSENT : now, versionsBefore.get(znode))) {
+        counts[0]++;
       }
     }
     List<String> what = new ArrayList<>();
-    if (changed > 0) {
-      what.add(changed + " of " + views + " external views");
-    }
     if (!Objects.equals(configBefore, version(configZnode))) {
       what.add("the cluster config");
     }
+    String[] names = {"instance configs", "ideal states", "resource configs", "external views"};
+    int index = 0;
+    for (int[] counts : byKind.values()) {
+      if (counts[0] > 0) {
+        what.add(counts[0] + " of " + counts[1] + " " + names[index]);
+      }
+      index++;
+    }
+    Long liveAfter = childVersion(cluster + "/LIVEINSTANCES");
     JsonNode instances = getOrNullQuietly(root + "/instances");
-    if (instances == null) {
+    if (instances == null || liveBefore == null || liveAfter == null) {
       manifest.addFidelity(Manifest.CHANGE_CHECK_UNAVAILABLE);
-    } else if (!new TreeSet<>(texts(instances.path("online"))).equals(onlineBefore)) {
-      what.add("the live instances");
+    }
+    if ((instances != null && !new TreeSet<>(texts(instances.path("online"))).equals(onlineBefore))
+        || (liveBefore != null && liveAfter != null && !liveBefore.equals(liveAfter))) {
+      what.add("the live instances (joined, left or restarted)");
     }
     if (!what.isEmpty()) {
       manifest.addFidelity(Manifest.CHANGED_DURING_COPY);
@@ -293,6 +325,12 @@ public class RestSource {
   private Long version(String znode) {
     JsonNode stat = stat(znode);
     return stat != null && stat.has("version") ? stat.get("version").asLong() : null;
+  }
+
+  /** @return the znode's child version, which every child created or deleted moves */
+  private Long childVersion(String znode) {
+    JsonNode stat = stat(znode);
+    return stat != null && stat.has("cversion") ? stat.get("cversion").asLong() : null;
   }
 
   private JsonNode get(String path) throws IOException, InterruptedException {

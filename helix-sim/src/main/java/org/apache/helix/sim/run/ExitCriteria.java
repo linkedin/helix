@@ -27,10 +27,10 @@ import org.apache.helix.sim.util.Durations;
 /**
  * When a run stops and whether it passed.
  * <ul>
- * <li>With {@code until}: PASS when it holds for {@code stableFor} consecutive rounds (1 by default),
- * at or after {@code minRounds}; FAIL if {@code maxRounds} is reached first.</li>
+ * <li>With {@code until}: PASS when it holds for {@code stableFor} consecutive rounds (1 by default)
+ * counted from {@code minRounds} on; FAIL if {@code maxRounds} is reached first.</li>
  * <li>Without {@code until} but with {@code stableFor}: PASS when no replica or top state moved for
- * that many rounds; FAIL if {@code maxRounds} is reached first.</li>
+ * that many rounds, counted from {@code minRounds} on; FAIL if {@code maxRounds} is reached first.</li>
  * <li>With neither: a fixed number of rounds; PASS when {@code maxRounds} rounds complete.</li>
  * </ul>
  * In every case FAIL when {@code failIf} holds, a WAGED rebalance fails (unless disabled), or the
@@ -40,7 +40,7 @@ public class ExitCriteria {
   public Condition until;
   public Condition failIf;
   public Integer stableFor;
-  /** Defaults to the round of the last scheduled event. */
+  /** The first round the streak counts; defaults to the round of the last scheduled event. */
   public Integer minRounds;
   public int maxRounds = 20;
   public long timeoutMillis = 30 * 60_000L;
@@ -79,8 +79,9 @@ public class ExitCriteria {
       if (conditional()) {
         boolean holds = until != null ? until.test(stats)
             : number(stats.get("moves.replicas")) == 0 && number(stats.get("moves.topState")) == 0;
-        _streak = holds ? _streak + 1 : 0;
-        if (_streak >= stableRounds() && round >= _minRounds) {
+        // Only rounds from the last event on count, so a streak cannot be complete before it reacts.
+        _streak = holds && round >= _minRounds ? _streak + 1 : 0;
+        if (_streak >= stableRounds()) {
           return Verdict.pass(round, until != null ? "until (" + until + ")"
               + (stableRounds() > 1 ? " for " + stableRounds() + " rounds" : "")
               : "stable (nothing moved) for " + stableRounds() + " rounds");

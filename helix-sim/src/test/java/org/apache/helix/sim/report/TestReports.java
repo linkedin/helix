@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -116,5 +117,40 @@ public class TestReports {
     // Rendering again from the same raw data gives the same report.
     Reports.render(dir, Arrays.asList("md"));
     Assert.assertEquals(new String(Files.readAllBytes(dir.resolve("report.md")), StandardCharsets.UTF_8), md);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testNotesMaintenanceAndRunLevelStart() throws Exception {
+    Path dir = run();
+    Map<String, Object> summary = Json.MAPPER.readValue(dir.resolve(RunOutput.RUN_JSON).toFile(),
+        new TypeReference<Map<String, Object>>() {
+        });
+    ((Map<String, Object>) summary.get("cluster")).put("notes",
+        Arrays.asList("In maintenance mode at capture (upgrade): the controller moves nothing until it leaves"));
+    Map<String, Object> start = new LinkedHashMap<>((Map<String, Object>) ((List<Map<String, Object>>)
+        summary.get("variants")).get(0).get("start"));
+    start.put("capacity.CU", 4242);
+    summary.put("start", start);
+    Json.write(dir.resolve(RunOutput.RUN_JSON), summary);
+    for (int round : new int[]{5, 6, 8}) {
+      Map<String, Object> record = new LinkedHashMap<>();
+      record.put("variant", "prod");
+      record.put("round", round);
+      record.put("notes", Arrays.asList("controller entered maintenance mode"));
+      record.put("stats", Collections.singletonMap("maintenance", 1));
+      Files.write(dir.resolve(RunOutput.ROUNDS), (Json.compact(record) + "\n").getBytes(StandardCharsets.UTF_8),
+          java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    Reports.render(dir, Arrays.asList("md"));
+    String md = new String(Files.readAllBytes(dir.resolve("report.md")), StandardCharsets.UTF_8);
+    Assert.assertTrue(md.contains("Notes from the copy:"), md);
+    Assert.assertTrue(md.contains("In maintenance mode at capture (upgrade)"), md);
+    Assert.assertTrue(md.contains("prod: in maintenance mode in rounds 5-6, 8"), md);
+    Assert.assertTrue(md.contains("prod, round 5: controller entered maintenance mode (3 times)"), md);
+    // The start table shows the run's own start stats, not the first variant's.
+    String startSection = md.split("## Cluster at start", -1)[1].split("\n## ", -1)[0];
+    Assert.assertTrue(startSection.contains("| CU | 4242 |"), startSection);
   }
 }

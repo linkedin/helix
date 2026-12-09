@@ -53,10 +53,14 @@ public class Manifest {
   public static final String CHANGED_DURING_COPY = "copy=changed-during-copy";
   /** Fidelity flag: the copy could not check whether the cluster changed while it was copied. */
   public static final String CHANGE_CHECK_UNAVAILABLE = "copy=change-check-unavailable";
+  /** Fidelity flag: bucketized records came without their bucket znodes, so partitions are missing. */
+  public static final String UNMERGED_BUCKETS = "buckets=missing";
+  /** Fidelity flag: znodes the source holds could not be read as Helix records and were skipped. */
+  public static final String UNREADABLE_ZNODES = "znodes=unreadable";
 
   public int format = FORMAT;
   public String cluster;
-  /** rest, pensieve, folder, legacy or spec. */
+  /** rest, zk-dump, folder, legacy or spec. */
   public String source;
   public String sourceDetail;
   /** Capture time in epoch millis; the dry run starts its virtual clock here. */

@@ -21,6 +21,7 @@ package org.apache.helix.sim.scenario;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -102,9 +103,13 @@ public final class Events {
         Map<String, Object> map = map(args, "setOperation");
         InstanceConstants.InstanceOperation operation =
             InstanceConstants.InstanceOperation.valueOf(map.get("operation").toString().toUpperCase());
+        // ADMIN by default, so the operation takes effect whatever other sources set, as with enable.
+        InstanceConstants.InstanceOperationSource source = map.get("source") == null
+            ? InstanceConstants.InstanceOperationSource.ADMIN
+            : InstanceConstants.InstanceOperationSource.valueOf(map.get("source").toString().toUpperCase());
         for (String instance : select(map.get("nodes"), ctx, i -> true)) {
-          StateOps.setOperation(state, instance, operation);
-          log.add("setOperation " + operation + " " + instance);
+          StateOps.setOperation(state, instance, operation, source);
+          log.add("setOperation " + operation + " " + instance + (map.get("source") == null ? "" : " source=" + source));
         }
         break;
       }
@@ -176,7 +181,8 @@ public final class Events {
         break;
       }
       case "clusterConfig":
-        for (String change : ClusterConfigOverrides.apply(state, map(args, "clusterConfig"))) {
+        for (String change : ClusterConfigOverrides.apply(state,
+            ClusterConfigOverrides.withFocusKey(map(args, "clusterConfig"), ctx.focusKey))) {
           log.add("clusterConfig " + change);
         }
         break;
@@ -270,29 +276,47 @@ public final class Events {
       return names((List<Object>) spec, state);
     }
     if (spec instanceof Map) {
+      // zone and pattern narrow the instances first; pick, count and key then choose among them.
       Map<String, Object> map = (Map<String, Object>) spec;
-      if (map.get("pick") != null) {
-        pick = map.get("pick").toString();
-      } else if (map.containsKey("names")) {
-        pick = "names";
-      } else if (map.containsKey("zone")) {
-        pick = "zone";
-      } else if (map.containsKey("pattern")) {
-        pick = "re";
-      } else if (map.containsKey("count") || map.containsKey("key")) {
-        throw new IllegalArgumentException("A selector with count or key needs a pick, for example "
-            + "{pick: hottest-top, count: 2}");
-      } else {
+      for (String field : map.keySet()) {
+        if (!Arrays.asList("pick", "count", "key", "zone", "names", "pattern").contains(field)) {
+          throw new IllegalArgumentException("Unknown selector field '" + field + "'; fields: pick, count, key, "
+              + "zone, names, pattern");
+        }
+      }
+      if (map.containsKey("names")) {
+        if (map.size() > 1) {
+          throw new IllegalArgumentException("A selector with names takes no other field: " + map);
+        }
+        return names(map.get("names") instanceof List ? (List<Object>) map.get("names")
+            : Collections.singletonList(map.get("names")), state);
+      }
+      pick = map.get("pick") == null ? null : map.get("pick").toString();
+      if ("zone".equals(pick) && map.get("zone") == null) {
+        throw new IllegalArgumentException("{pick: zone} needs zone: <zone>");
+      }
+      if (("re".equals(pick) || "regex".equals(pick)) && map.get("pattern") == null) {
+        throw new IllegalArgumentException("{pick: " + pick + "} needs pattern: <regex>");
+      }
+      if (pick == null || "zone".equals(pick) || "re".equals(pick) || "regex".equals(pick)) {
+        if (pick == null && (map.containsKey("count") || map.containsKey("key"))) {
+          throw new IllegalArgumentException("A selector with count or key needs a pick, for example "
+              + "{pick: hottest-top, count: 2}");
+        }
         pick = "all";
       }
       count = map.get("count") == null ? 1 : ((Number) map.get("count")).intValue();
       key = map.get("key") == null ? key : map.get("key").toString();
-      if (map.get("names") != null) {
-        return names(map.get("names") instanceof List ? (List<Object>) map.get("names")
-            : Collections.singletonList(map.get("names")), state);
+      if (map.get("zone") != null) {
+        String zone = map.get("zone").toString();
+        Map<String, NodeStats> zones = new StatsCollector(state, key).nodes(null);
+        universe = universe.stream().filter(i -> zones.containsKey(i) && zone.equals(zones.get(i).zone))
+            .collect(Collectors.toList());
       }
-      argument = map.get("zone") != null ? map.get("zone").toString()
-          : map.get("pattern") != null ? map.get("pattern").toString() : null;
+      if (map.get("pattern") != null) {
+        Pattern pattern = Pattern.compile(map.get("pattern").toString());
+        universe = universe.stream().filter(i -> pattern.matcher(i).matches()).collect(Collectors.toList());
+      }
     } else {
       String text = String.valueOf(spec).trim();
       int colon = text.indexOf(':');
@@ -406,8 +430,6 @@ public final class Events {
     List<String> log = new ArrayList<>();
     int count = ((Number) map.getOrDefault("count", 1)).intValue();
     String prefix = String.valueOf(map.getOrDefault("prefix", "added"));
-    ClusterConfig clusterConfig = state.getClusterConfig();
-    String faultZoneType = clusterConfig.getFaultZoneType() == null ? "zone" : clusterConfig.getFaultZoneType();
     InstanceConfig like = map.get("like") == null ? null : config(state, map.get("like").toString());
     List<String> zones = map.get("zones") != null ? ClusterConfigOverrides.strings(map.get("zones"))
         : map.get("zone") != null ? Collections.singletonList(map.get("zone").toString()) : null;
@@ -437,7 +459,7 @@ public final class Events {
         name = String.format("%s_%03d", prefix, ctx._added++);
       } while (state.get(ClusterState.instanceConfigPath(name)) != null);
       String zone = zones.get(i % zones.size());
-      SpecSource.addInstance(state, name, faultZoneType, zone, capacity, tags, live);
+      SpecSource.addInstance(state, name, zone, capacity, tags, live, like == null ? null : like.getDomainAsMap());
       log.add("addNode " + name + " zone=" + zone);
     }
     return log;

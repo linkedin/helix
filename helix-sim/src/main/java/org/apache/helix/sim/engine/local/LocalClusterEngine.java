@@ -62,6 +62,10 @@ public class LocalClusterEngine implements Engine {
   private long _logOffset;
   /** The work directory this engine created, deleted on close; null when the settings name one. */
   private Path _tempWork;
+  /** Closes the engine if the process is interrupted (Ctrl-C), so the temporary ZooKeeper data goes too. */
+  private Thread _shutdownHook;
+  /** Notes from the start (controller errors, a start that differs from the copy), reported with round 1. */
+  private final List<String> _startNotes = new ArrayList<>();
 
   @Override
   public String mode() {
@@ -74,6 +78,8 @@ public class LocalClusterEngine implements Engine {
     _settings = settings.copy();
     // A temporary work directory holds ZooKeeper data with the cluster's configs; close() deletes it.
     _tempWork = _settings.workDir != null ? null : Files.createTempDirectory("helix-sim-local-");
+    _shutdownHook = new Thread(this::close, "helix-sim-local-cleanup");
+    Runtime.getRuntime().addShutdownHook(_shutdownHook);
     Path work = _tempWork != null ? _tempWork : Paths.get(_settings.workDir);
     _cluster = new LocalCluster(work, 0);
     // Keep this engine's definition on the local clock, so events never write capture-time stamps back.
@@ -103,9 +109,52 @@ public class LocalClusterEngine implements Engine {
         withViews.add(name);
       }
     });
+    Map<String, Map<String, Map<String, String>>> copied = state.getServedLayout();
     awaitController(withViews, System.currentTimeMillis() + _settings.roundTimeoutMillis);
     settle(bootstrap);
     readBack();
+    // Round 1 counts only its own passes and errors; what the start produced is a note.
+    _versions = _cluster.assignmentVersions();
+    newControllerErrors().forEach(error -> _startNotes.add("at start: " + error));
+    if (!bootstrap.settled) {
+      _startNotes.add("the start did not settle within the round timeout");
+    }
+    String drift = startDrift(copied, _state.getServedLayout(), state.getSimulatedIdealStates().keySet());
+    if (drift != null) {
+      _startNotes.add(drift);
+    }
+  }
+
+  /**
+   * @return a note when the local cluster's layout after its start differs from the copy's, or null:
+   *         participants start with no current states, so rebalancers other than WAGED (which starts
+   *         from the copied assignment) place replicas again
+   */
+  static String startDrift(Map<String, Map<String, Map<String, String>>> copied,
+      Map<String, Map<String, Map<String, String>>> started, Set<String> resources) {
+    int partitions = 0;
+    int differ = 0;
+    Set<String> resourcesThatDiffer = new java.util.TreeSet<>();
+    for (String resource : resources) {
+      Map<String, Map<String, String>> before = copied.getOrDefault(resource, java.util.Collections.emptyMap());
+      Map<String, Map<String, String>> after = started.getOrDefault(resource, java.util.Collections.emptyMap());
+      Set<String> names = new HashSet<>(before.keySet());
+      names.addAll(after.keySet());
+      for (String partition : names) {
+        partitions++;
+        if (!Objects.equals(before.get(partition), after.get(partition))) {
+          differ++;
+          resourcesThatDiffer.add(resource);
+        }
+      }
+    }
+    if (differ == 0) {
+      return null;
+    }
+    List<String> shown = new ArrayList<>(resourcesThatDiffer).subList(0, Math.min(5, resourcesThatDiffer.size()));
+    return "the local start differs from the copy for " + differ + " of " + partitions + " partitions (" + String.join(
+        ", ", shown) + (resourcesThatDiffer.size() > shown.size() ? " and more" : "") + "): participants start "
+        + "empty, so rebalancers other than WAGED place those replicas again";
   }
 
   /**
@@ -189,6 +238,8 @@ public class LocalClusterEngine implements Engine {
   public RoundResult runRound(int round) throws Exception {
     RoundResult result = new RoundResult();
     result.round = round;
+    result.notes.addAll(_startNotes);
+    _startNotes.clear();
     long start = System.currentTimeMillis();
     applyConfiguration();
     applyLiveness(result);
@@ -210,7 +261,8 @@ public class LocalClusterEngine implements Engine {
     _versions = versions;
     result.failures.addAll(newControllerErrors());
     for (String failure : result.failures) {
-      result.failureCategories.add(failure.contains("CAPACITY") ? "CAPACITY_DEFICIT" : "CONTROLLER_ERROR");
+      result.failureCategories.add(failure.startsWith(ISOLATION_SKIPPED) ? "ISOLATION_SKIPPED"
+          : failure.contains("CAPACITY") ? "CAPACITY_DEFICIT" : "CONTROLLER_ERROR");
     }
     if (!_cluster.controllerAlive()) {
       throw new IOException("The local controller exited; see " + _cluster.controllerLog());
@@ -222,6 +274,8 @@ public class LocalClusterEngine implements Engine {
 
   /** Writes configuration znodes that changed since the last round. */
   private void applyConfiguration() {
+    // Resources added since the start may use a state model or factory name the participants lack.
+    _cluster.ensureFactories(_state);
     Map<String, ZNRecord> desired = new HashMap<>();
     Set<String> simulated = _state.getSimulatedIdealStates().keySet();
     for (Map.Entry<String, ZNRecord> entry : _state.getZnodes().entrySet()) {
@@ -327,6 +381,13 @@ public class LocalClusterEngine implements Engine {
   }
 
   /** @return controller log lines about rebalance failures written since the last call */
+  private static final String ISOLATION_SKIPPED = "ISOLATION_SKIPPED: ";
+  private static final java.util.regex.Pattern RECORD_START = java.util.regex.Pattern.compile("^\\d\\d:\\d\\d:\\d\\d ");
+
+  /**
+   * @return the rebalance failures the controller logged since the last call, one per log record (a
+   *         record's stack trace lines belong to it), at most 5
+   */
   private List<String> newControllerErrors() {
     List<String> errors = new ArrayList<>();
     Path log = _cluster.controllerLog();
@@ -334,6 +395,7 @@ public class LocalClusterEngine implements Engine {
       if (!Files.exists(log)) {
         return errors;
       }
+      String text;
       try (RandomAccessFile file = new RandomAccessFile(log.toFile(), "r")) {
         if (file.length() < _logOffset) {
           _logOffset = 0;
@@ -342,16 +404,46 @@ public class LocalClusterEngine implements Engine {
         byte[] bytes = new byte[(int) (file.length() - _logOffset)];
         file.readFully(bytes);
         _logOffset = file.length();
-        for (String line : new String(bytes, StandardCharsets.UTF_8).split("\n")) {
-          if (line.contains("Failed to calculate") || line.contains("HelixRebalanceException")) {
-            errors.add(line.length() > 300 ? line.substring(0, 300) : line);
-          }
-        }
+        text = new String(bytes, StandardCharsets.UTF_8);
       }
+      return controllerErrors(text);
     } catch (IOException e) {
       errors.add("Cannot read controller log: " + e.getMessage());
     }
+    return errors;
+  }
+
+  /** @return the rebalance failures in controller log text, one per log record, at most 5 */
+  static List<String> controllerErrors(String text) {
+    List<String> errors = new ArrayList<>();
+    List<String> records = new ArrayList<>();
+    StringBuilder current = null;
+    for (String line : text.split("\n")) {
+      if (RECORD_START.matcher(line).find() || current == null) {
+        if (current != null) {
+          records.add(current.toString());
+        }
+        current = new StringBuilder(line);
+      } else {
+        current.append('\n').append(line);
+      }
+    }
+    if (current != null) {
+      records.add(current.toString());
+    }
+    for (String record : records) {
+      String first = record.split("\n", 2)[0];
+      if (record.contains("Instance tag isolation skipped")) {
+        errors.add(ISOLATION_SKIPPED + truncate(first));
+      } else if (record.contains("Failed to calculate") || record.contains("HelixRebalanceException")) {
+        errors.add(truncate(first));
+      }
+    }
     return errors.size() > 5 ? new ArrayList<>(errors.subList(0, 5)) : errors;
+  }
+
+  private static String truncate(String line) {
+    return line.length() > 300 ? line.substring(0, 300) : line;
   }
 
   public LocalCluster cluster() {
@@ -359,7 +451,15 @@ public class LocalClusterEngine implements Engine {
   }
 
   @Override
-  public void close() {
+  public synchronized void close() {
+    if (_shutdownHook != null && Thread.currentThread() != _shutdownHook) {
+      try {
+        Runtime.getRuntime().removeShutdownHook(_shutdownHook);
+      } catch (IllegalStateException e) {
+        // The JVM is shutting down; the hook runs close() too.
+      }
+    }
+    _shutdownHook = null;
     if (_cluster != null) {
       _cluster.close();
       _cluster = null;

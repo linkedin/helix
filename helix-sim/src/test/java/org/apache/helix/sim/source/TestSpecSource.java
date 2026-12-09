@@ -29,6 +29,8 @@ import org.apache.helix.model.ResourceConfig;
 import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cluster.ClusterNormalizer;
 import org.apache.helix.sim.cluster.ClusterState;
+import org.apache.helix.sim.engine.EngineSettings;
+import org.apache.helix.sim.engine.dryrun.DryRunEngine;
 import org.apache.helix.sim.stats.StatsCollector;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -141,5 +143,36 @@ public class TestSpecSource {
   public void testWagedResourceNeedsCapacity() throws Exception {
     SpecSource.build(TestClusters.rebalancerSpec("TEST_NO_CAPACITY", 3, false,
         TestClusters.map("name", "db", "partitions", 3, "replicas", 3)));
+  }
+
+  @Test
+  public void testDomainCoversEveryTopologyKey() throws Exception {
+    Map<String, Object> spec = TestClusters.rebalancerSpec("TEST_TOPOLOGY", 6, false,
+        TestClusters.map("name", "crush", "partitions", 12, "replicas", 3, "rebalancer", "delayed-auto",
+            "strategy", "crush-ed"));
+    @SuppressWarnings("unchecked")
+    Map<String, Object> cluster = (Map<String, Object>) spec.get("cluster");
+    cluster.put("topology", TestClusters.map("path", "/dc/rack/host", "faultZoneType", "rack"));
+    ClusterState state = SpecSource.build(spec);
+    for (org.apache.helix.model.InstanceConfig config : state.getInstanceConfigs().values()) {
+      Map<String, String> domain = config.getDomainAsMap();
+      Assert.assertEquals(domain.keySet(), new java.util.HashSet<>(java.util.Arrays.asList("dc", "rack", "host")),
+          domain.toString());
+      Assert.assertEquals(domain.get("dc"), "dc0");
+      Assert.assertEquals(domain.get("host"), config.getInstanceName());
+    }
+    // Three replicas on three racks; with a shared end node CRUSH fails on duplicate leaf nodes.
+    for (Map<String, String> replicas : state.getServedLayout().get("crush").values()) {
+      Assert.assertEquals(replicas.size(), 3, replicas.toString());
+    }
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      Assert.assertTrue(engine.runRound(1).failures.isEmpty());
+    }
+    // An added instance joins its zone's upper levels.
+    SpecSource.addInstance(state, "extra", "z01", java.util.Collections.emptyMap(), java.util.Collections.emptyList(),
+        true);
+    Assert.assertEquals(state.getInstanceConfig("extra").getDomainAsMap().get("dc"), "dc0");
+    Assert.assertEquals(state.getInstanceConfig("extra").getDomainAsMap().get("rack"), "z01");
   }
 }

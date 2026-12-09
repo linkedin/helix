@@ -32,7 +32,20 @@ public final class Reports {
   }
 
   /** @return the files written */
+  /** Report formats: md (or markdown), html, and xlsx (rendered by the skill's script). */
+  public static final List<String> FORMATS = java.util.Arrays.asList("md", "markdown", "html", "xlsx");
+
+  /** @throws IllegalArgumentException for a format that is not one of {@link #FORMATS} */
+  public static void checkFormats(List<String> formats) {
+    for (String format : formats) {
+      if (!FORMATS.contains(format.trim().toLowerCase())) {
+        throw new IllegalArgumentException("Unknown report format '" + format + "'; use md, html or xlsx");
+      }
+    }
+  }
+
   public static List<Path> render(Path runDir, List<String> formats) throws IOException {
+    checkFormats(formats);
     RunData data = new RunData(runDir);
     ReportContent content = ReportBuilder.build(data);
     List<Path> written = new ArrayList<>();

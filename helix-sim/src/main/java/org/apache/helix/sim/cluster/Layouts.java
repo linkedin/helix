@@ -80,6 +80,20 @@ public final class Layouts {
   }
 
   /** @return the number of replicas in the layout */
+  /** @return the replicas of the layout on the given instances only */
+  public static Map<String, Map<String, Map<String, String>>> only(
+      Map<String, Map<String, Map<String, String>>> layout, java.util.Collection<String> instances) {
+    Map<String, Map<String, Map<String, String>>> result = new TreeMap<>();
+    layout.forEach((resource, partitions) -> partitions.forEach((partition, replicas) -> replicas.forEach(
+        (instance, state) -> {
+          if (instances.contains(instance)) {
+            result.computeIfAbsent(resource, r -> new TreeMap<>()).computeIfAbsent(partition, q -> new TreeMap<>())
+                .put(instance, state);
+          }
+        })));
+    return result;
+  }
+
   public static long replicaCount(Map<String, Map<String, Map<String, String>>> layout) {
     if (layout == null) {
       return 0;

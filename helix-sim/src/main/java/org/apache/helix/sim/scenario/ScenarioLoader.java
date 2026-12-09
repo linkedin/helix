@@ -213,7 +213,19 @@ public final class ScenarioLoader {
 
   public static Map<String, Float> weights(Map<String, Object> map) {
     Map<String, Float> weights = new LinkedHashMap<>();
-    map.forEach((k, v) -> weights.put(EngineSettings.constraintName(k), Float.parseFloat(v.toString())));
+    map.forEach((k, v) -> {
+      float weight;
+      try {
+        weight = Float.parseFloat(String.valueOf(v));
+      } catch (NumberFormatException e) {
+        weight = Float.NaN;
+      }
+      if (!Float.isFinite(weight) || weight < 0) {
+        throw new IllegalArgumentException("Constraint weight " + k + " must be a finite number of at least 0, got "
+            + v);
+      }
+      weights.put(EngineSettings.constraintName(k), weight);
+    });
     return weights;
   }
 

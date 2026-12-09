@@ -163,7 +163,7 @@ public final class SpecSource {
       for (int i = 0; i < count; i++) {
         String instance = String.format("%s_%0" + width + "d", prefix, i);
         String zone = String.format("z%02d", i % Math.max(1, zones));
-        addInstance(state, instance, faultZoneType, zone, capacity, tags, true);
+        addInstance(state, instance, zone, capacity, tags, true);
       }
       groupIndex++;
     }
@@ -224,15 +224,23 @@ public final class SpecSource {
   }
 
   /** Adds an instance (config, live instance and history) to a cluster definition. */
-  public static void addInstance(ClusterState state, String instance, String faultZoneType, String zone,
-      Map<String, Integer> capacity, List<String> tags, boolean live) {
+  public static void addInstance(ClusterState state, String instance, String zone, Map<String, Integer> capacity,
+      List<String> tags, boolean live) {
+    addInstance(state, instance, zone, capacity, tags, live, null);
+  }
+
+  /**
+   * Adds an instance (config, live instance and history) to a cluster definition.
+   *
+   * @param like the domain of a similar instance, for the topology keys above the fault zone when no
+   *             instance of the zone has them yet; may be null
+   */
+  public static void addInstance(ClusterState state, String instance, String zone, Map<String, Integer> capacity,
+      List<String> tags, boolean live, Map<String, String> like) {
     InstanceConfig config = new InstanceConfig(instance);
     config.setHostName(instance);
     config.setPort("12000");
-    Map<String, String> domain = new LinkedHashMap<>();
-    domain.put(faultZoneType, zone);
-    domain.put("instance", instance);
-    config.setDomain(domain);
+    config.setDomain(domain(state, instance, zone, like));
     if (!capacity.isEmpty()) {
       config.setInstanceCapacityMap(new HashMap<>(capacity));
     }
@@ -441,6 +449,54 @@ public final class SpecSource {
       default:
         return name;
     }
+  }
+
+  /**
+   * @return the DOMAIN of a new instance with a value for every key of the cluster TOPOLOGY: the zone
+   *         for the fault zone key; the instance name for the keys below it (each instance is its own
+   *         host and end node); for the keys above it, the value an instance of the same zone has, else
+   *         {@code like}'s, else {@code <key>0}. Without a TOPOLOGY: the fault zone and the instance.
+   */
+  static Map<String, String> domain(ClusterState state, String instance, String zone, Map<String, String> like) {
+    ClusterConfig clusterConfig = state.getClusterConfig();
+    String faultZoneType = clusterConfig == null || clusterConfig.getFaultZoneType() == null ? "zone"
+        : clusterConfig.getFaultZoneType();
+    List<String> keys = new ArrayList<>();
+    String topology = clusterConfig == null ? null : clusterConfig.getTopology();
+    if (topology != null) {
+      for (String key : topology.split("/")) {
+        if (!key.trim().isEmpty()) {
+          keys.add(key.trim());
+        }
+      }
+    }
+    Map<String, String> domain = new LinkedHashMap<>();
+    int zoneLevel = keys.indexOf(faultZoneType);
+    if (zoneLevel < 0) {
+      domain.put(faultZoneType, zone);
+      domain.put(keys.isEmpty() ? "instance" : keys.get(keys.size() - 1), instance);
+      return domain;
+    }
+    Map<String, String> peer = like;
+    if (zoneLevel > 0) {
+      for (InstanceConfig other : state.getInstanceConfigs().values()) {
+        Map<String, String> otherDomain = other.getDomainAsMap();
+        if (zone.equals(otherDomain.get(faultZoneType))) {
+          peer = otherDomain;
+          break;
+        }
+      }
+    }
+    for (int level = 0; level < keys.size(); level++) {
+      String key = keys.get(level);
+      if (level < zoneLevel) {
+        String value = peer == null ? null : peer.get(key);
+        domain.put(key, value == null || value.isEmpty() ? key + "0" : value);
+      } else {
+        domain.put(key, level == zoneLevel ? zone : instance);
+      }
+    }
+    return domain;
   }
 
   /**

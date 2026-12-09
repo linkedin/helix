@@ -20,7 +20,9 @@ package org.apache.helix.sim.engine.dryrun;
  */
 
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 import org.apache.helix.HelixRebalanceException;
 import org.apache.helix.controller.rebalancer.waged.RebalanceAlgorithm;
@@ -41,6 +43,7 @@ public class SwappableAlgorithm implements RebalanceAlgorithm {
   private Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> _preferences;
   private Map<String, Float> _weights;
   private final Map<String, Long> _blocking = new TreeMap<>();
+  private final Map<String, Set<String>> _skipped = new TreeMap<>();
 
   public SwappableAlgorithm(Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> preferences,
       Map<String, Float> weights) {
@@ -70,6 +73,30 @@ public class SwappableAlgorithm implements RebalanceAlgorithm {
   /** The algorithm in use, for tests. */
   RebalanceAlgorithm delegate() {
     return _delegate;
+  }
+
+  /**
+   * Records the resources instance tag isolation skipped: they keep their previous assignment, so a
+   * capacity problem in one tag group would otherwise pass unnoticed.
+   */
+  @Override
+  public void onAssignmentComputed(ClusterModel.RebalanceScopeType scope, Set<String> evaluatedResources,
+      Set<String> skippedResources) {
+    _delegate.onAssignmentComputed(scope, evaluatedResources, skippedResources);
+    if (!skippedResources.isEmpty()) {
+      synchronized (_skipped) {
+        _skipped.computeIfAbsent(String.valueOf(scope), k -> new TreeSet<>()).addAll(skippedResources);
+      }
+    }
+  }
+
+  /** @return per rebalance scope, the resources instance tag isolation skipped since the last call */
+  public Map<String, Set<String>> drainSkipped() {
+    synchronized (_skipped) {
+      Map<String, Set<String>> result = new TreeMap<>(_skipped);
+      _skipped.clear();
+      return result;
+    }
   }
 
   private void recordBlocking(HardConstraint.Type type) {

@@ -54,14 +54,34 @@ def fill_for(stat, value):
     return None
 
 
+def append(ws, row):
+    """Appends a row; text starting with = stays text instead of becoming a formula."""
+    ws.append(row)
+    for cell, value in zip(ws[ws.max_row], row):
+        if isinstance(value, str) and value.startswith("="):
+            cell.data_type = "s"
+
+
+def sheet_title(name, taken):
+    """An Excel sheet title: none of : / ? * [ ] or a backslash, at most 31 characters, unique."""
+    title = re.sub(r"[:\\/?*\[\]]", "_", name)[:31] or "Sheet"
+    candidate, n = title, 2
+    while candidate.lower() in taken:
+        suffix = " (%d)" % n
+        candidate = title[:31 - len(suffix)] + suffix
+        n += 1
+    taken.add(candidate.lower())
+    return candidate
+
+
 def write_table(ws, header, rows, fills=None):
-    ws.append(header)
+    append(ws, header)
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = HEADER
         cell.alignment = Alignment(wrap_text=True, vertical="center")
     for row in rows:
-        ws.append(row)
+        append(ws, row)
         if fills:
             for index, (name, value) in enumerate(zip(header, row), start=1):
                 fill = fills(name, value)
@@ -116,7 +136,7 @@ def main():
                          ("Mode", scenario.get("mode")), ("Focus key", focus),
                          ("Fidelity", "; ".join(cluster.get("fidelity", []))),
                          ("Command", summary.get("command"))]:
-        ws.append([label, value])
+        append(ws, [label, value])
 
     ws = wb.create_sheet("Rounds")
     header = ["Variant", "Round", "Events", "Passes"] + stats
@@ -146,6 +166,7 @@ def main():
             if fill is not None:
                 cell.fill = fill
 
+    taken = {name.lower() for name in wb.sheetnames}
     for v in variants[:5]:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", v["name"])  # as RunOutput.safe
         path = os.path.join(run_dir, f"nodes_{safe}_{v['rounds']}.csv")
@@ -157,7 +178,7 @@ def main():
         reader.sort(key=lambda r: -float(r.get(key) or 0))
         columns = ["instance", "zone", "serving", key, f"allUtilPct.{focus}", "topCount", "replicaCount",
                    "topResources"]
-        ws = wb.create_sheet(f"Nodes {v['name']}"[:31])
+        ws = wb.create_sheet(sheet_title(f"Nodes {v['name']}", taken))
         write_table(ws, columns, [[number(r.get(c)) for c in columns] for r in reader], fill_for)
     wb.save(out)
     print(f"Report: {out}")

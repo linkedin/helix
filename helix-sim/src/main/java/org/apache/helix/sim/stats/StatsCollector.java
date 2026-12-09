@@ -30,14 +30,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
-import org.apache.helix.controller.rebalancer.util.WagedValidationUtil;
+import org.apache.helix.HelixDefinedState;
 import org.apache.helix.constants.InstanceConstants;
+import org.apache.helix.controller.rebalancer.util.WagedValidationUtil;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.ResourceConfig;
 import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.sim.cluster.ClusterState;
+import org.apache.helix.util.InstanceValidationUtil;
 
 /**
  * Computes the predefined stats for a layout of a cluster. Counts, health and movement cover every
@@ -59,6 +61,7 @@ public final class StatsCollector {
   private final Map<String, ResourceConfig> _resourceConfigs;
   private final Map<String, StateModelDefinition> _models;
   private final Map<String, Map<String, Map<String, Integer>>> _weights = new HashMap<>();
+  private final Map<String, Set<String>> _inactiveStates = new HashMap<>();
 
   public StatsCollector(ClusterState state, String focusKey) {
     _state = state;
@@ -119,10 +122,28 @@ public final class StatsCollector {
     return model == null || !state.equals(model.getInitialState());
   }
 
+  /** @return the highest-priority state that serves: Helix's top state, unless a model lists DROPPED or ERROR first */
   private String topState(String resource) {
     IdealState idealState = _idealStates.get(resource);
     StateModelDefinition model = idealState == null ? null : _models.get(idealState.getStateModelDefRef());
-    return model == null ? null : model.getTopState();
+    if (model == null) {
+      return null;
+    }
+    for (String state : model.getStatesPriorityList()) {
+      if (!HelixDefinedState.DROPPED.name().equals(state) && !HelixDefinedState.ERROR.name().equals(state)) {
+        return state;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @return the states that do not count as active replicas of the resource: those outside its
+   *         ACTIVE_STATES_FOR_MIN_ACTIVE_REPLICA_CHECK when set, else DROPPED, ERROR and the initial state
+   */
+  private Set<String> inactiveStates(String resource, StateModelDefinition model) {
+    return _inactiveStates.computeIfAbsent(resource,
+        r -> InstanceValidationUtil.getUnhealthyStates(_resourceConfigs.get(r), model));
   }
 
   /** Per-instance loads for the layout. */
@@ -265,6 +286,23 @@ public final class StatsCollector {
     return stats;
   }
 
+  /**
+   * @return the capacity the WAGED replicas require on the key, per instance group tag of their
+   *         resources ("" for resources without a tag)
+   */
+  public Map<String, Long> requiredByTag(String key) {
+    Map<String, Long> result = new TreeMap<>();
+    int liveCount = _state.getLiveInstances().size();
+    for (Map.Entry<String, IdealState> entry : _wagedIdealStates.entrySet()) {
+      String tag = entry.getValue().getInstanceGroupTag() == null ? "" : entry.getValue().getInstanceGroupTag();
+      int replicas = entry.getValue().getReplicaCount(liveCount);
+      for (Map<String, Integer> weight : weights(entry.getKey()).values()) {
+        result.merge(tag, (long) weight.getOrDefault(key, 0) * replicas, Long::sum);
+      }
+    }
+    return result;
+  }
+
   private long required(String key) {
     long total = 0;
     int liveCount = _state.getLiveInstances().size();
@@ -324,8 +362,13 @@ public final class StatsCollector {
    */
   private void putYardstick(Map<String, Object> stats, List<NodeStats> serving,
       Map<String, Double> topUtilByKey) {
+    // As WAGED's top-state constraint: its own scoring keys when set, else the preferred scoring keys,
+    // used only when the first is a capacity key.
     List<String> scoringKeys = new ArrayList<>(_keys);
-    List<String> preferred = _clusterConfig.getPreferredScoringKeys();
+    List<String> preferred = _clusterConfig.getTopStateScoringKeys();
+    if (preferred == null || preferred.isEmpty()) {
+      preferred = _clusterConfig.getPreferredScoringKeys();
+    }
     if (preferred != null && !preferred.isEmpty() && _keys.contains(preferred.get(0))) {
       scoringKeys = new ArrayList<>(preferred);
     }
@@ -398,27 +441,36 @@ public final class StatsCollector {
     java.util.Set<String> underReplicated = new java.util.TreeSet<>();
     int liveCount = _state.getLiveInstances().size();
     for (Map.Entry<String, IdealState> entry : _idealStates.entrySet()) {
+      if (!entry.getValue().isEnabled()) {
+        // The controller keeps a disabled resource's replicas in the initial state on purpose.
+        continue;
+      }
       String resource = entry.getKey();
       StateModelDefinition model = _models.get(entry.getValue().getStateModelDefRef());
       String top = topState(resource);
-      int replicas = entry.getValue().getReplicaCount(liveCount);
+      Set<String> inactive = inactiveStates(resource, model);
+      // As many active replicas as configured, or one per serving instance when there are fewer, and
+      // at least one: a partition with no instance left to serve it is under-replicated.
+      int wanted = Math.max(1, Math.min(entry.getValue().getReplicaCount(liveCount), servingCount));
       Map<String, Map<String, String>> partitions =
           layout == null ? Collections.emptyMap() : layout.getOrDefault(resource, Collections.emptyMap());
       for (String partition : entry.getValue().getPartitionSet()) {
         Map<String, String> replicaMap = partitions.getOrDefault(partition, Collections.emptyMap());
-        int hostingCount = 0;
+        int activeCount = 0;
         boolean hasTop = false;
         for (Map.Entry<String, String> replica : replicaMap.entrySet()) {
           NodeStats node = nodes.get(replica.getKey());
           if (node != null && node.routable && hosting(model, replica.getValue())) {
-            hostingCount++;
             hasTop |= replica.getValue().equals(top);
+            if (!inactive.contains(replica.getValue())) {
+              activeCount++;
+            }
           }
         }
         if (!hasTop && top != null) {
           missingTop.add(resource + "/" + partition);
         }
-        if (hostingCount < Math.min(replicas, servingCount)) {
+        if (activeCount < wanted) {
           underReplicated.add(resource + "/" + partition);
         }
       }

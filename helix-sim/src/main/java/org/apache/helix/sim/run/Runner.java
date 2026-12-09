@@ -78,6 +78,18 @@ public class Runner {
     public Map<String, Object> search;
   }
 
+  /**
+   * @return stats of the cluster as copied, with the scenario's own cluster config overrides and none
+   *         of a variant's (overrides, weights, a scale-down reserve): the "cluster at start" of a run
+   */
+  public Map<String, Object> startStats(ClusterState base) {
+    ClusterState state = base.copy();
+    ClusterConfigOverrides.apply(state, placeholders(_scenario.clusterConfig));
+    Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+    StatsCollector collector = new StatsCollector(state, _focusKey);
+    return collector.stats(served, null, state.getBaseline(), collector.nodes(served));
+  }
+
   public List<VariantResult> run(ClusterState base, int parallelism) throws Exception {
     if (_scenario.search == null) {
       // A run stops at maxRounds: events or a minimum after it would silently never happen.
@@ -165,6 +177,7 @@ public class Runner {
       writeNodes(variant.name, 0, nodes, collector, false);
       context.lastNodes = nodes;
       long cumulativeMoves = 0;
+      java.util.Set<String> reported = new java.util.TreeSet<>(stats.keySet());
       Verdict verdict = null;
       while (verdict == null) {
         round++;
@@ -190,9 +203,12 @@ public class Runner {
         stats.put("time.roundMs", roundResult.computeMillis + roundResult.settleMillis);
         stats.put("simTime.hours", Math.round((engine.now() - simStart) / 36_000.0) / 100.0);
         long elapsed = System.currentTimeMillis() - start;
-        verdict = tracker.afterRound(round, stats, roundResult.failures, elapsed, engine.now() - simStart);
-        if (!roundResult.settled && verdict == null) {
-          verdict = Verdict.fail(round, "round did not settle within the round timeout");
+        reported.addAll(stats.keySet());
+        // A round that did not settle has stats of a moment, not of a result: it fails before any check.
+        verdict = !roundResult.settled ? Verdict.fail(round, "round did not settle within the round timeout")
+            : tracker.afterRound(round, stats, roundResult.failures, elapsed, engine.now() - simStart);
+        if (verdict != null) {
+          verdict = checkStatNames(variant.name, verdict, reported);
         }
         writeRound(variant.name, round, events, roundResult, stats, engine, simStart, start, verdict,
             tracker);
@@ -219,30 +235,31 @@ public class Runner {
     return result;
   }
 
-  /** Replaces {@code ${focusKey}} in override values with the focus key of the run. */
-  @SuppressWarnings("unchecked")
-  private Map<String, Object> placeholders(Map<String, Object> map) {
-    Map<String, Object> result = new LinkedHashMap<>();
-    map.forEach((key, value) -> result.put(key, placeholder(value)));
-    return result;
+  /**
+   * A comparison with a stat no round reported is false, so a misspelled name in failIf would let
+   * every run pass. Turns a PASS into an ERROR when until or failIf reads such a stat, and adds a
+   * warning to any other verdict.
+   */
+  private Verdict checkStatNames(String variant, Verdict verdict, java.util.Set<String> reported) {
+    java.util.Set<String> unknown = new java.util.TreeSet<>();
+    for (Condition condition : java.util.Arrays.asList(_scenario.exit.until, _scenario.exit.failIf)) {
+      if (condition != null) {
+        condition.stats().stream().filter(name -> !reported.contains(name)).forEach(unknown::add);
+      }
+    }
+    if (unknown.isEmpty() || verdict.status == Verdict.Status.ERROR) {
+      return verdict;
+    }
+    String message = "no round reported " + String.join(", ", unknown) + ", which until or failIf reads; "
+        + "a comparison with a missing stat is false (check the name)";
+    _console.println("[" + variant + "] warning: " + message);
+    return verdict.status == Verdict.Status.PASS ? Verdict.error(verdict.round, message)
+        : Verdict.of(verdict.status, verdict.round, verdict.reason + "; " + message);
   }
 
-  @SuppressWarnings("unchecked")
-  private Object placeholder(Object value) {
-    if (value instanceof String) {
-      return ((String) value).replace("${focusKey}", String.valueOf(_focusKey));
-    }
-    if (value instanceof List) {
-      List<Object> list = new ArrayList<>();
-      for (Object item : (List<Object>) value) {
-        list.add(placeholder(item));
-      }
-      return list;
-    }
-    if (value instanceof Map) {
-      return placeholders((Map<String, Object>) value);
-    }
-    return value;
+  /** Replaces {@code ${focusKey}} in override values with the focus key of the run. */
+  private Map<String, Object> placeholders(Map<String, Object> map) {
+    return ClusterConfigOverrides.withFocusKey(map, _focusKey);
   }
 
   private void writeRound(String variant, int round, List<String> events, RoundResult result,

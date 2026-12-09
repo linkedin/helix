@@ -123,6 +123,36 @@ public class TestScenarioRun {
   }
 
   @Test
+  public void testCliRejectsTyposBeforeRunning() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli-typos");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI_TYPOS", 6, 1, 6, false)), clusterDir);
+    String[][] cases = {
+        {"Unknown option --failIf for run", "run", clusterDir.toString(), "--scenario", "preset:replay", "--failIf", "x"},
+        {"--mode must be dry-run or local", "run", clusterDir.toString(), "--scenario", "preset:replay", "--mode", "lcoal"},
+        {"Unknown report format 'pdf'", "run", clusterDir.toString(), "--scenario", "preset:replay", "--format", "pdf"},
+        {"Unknown option --spec for setup --from rest", "setup", "--from", "rest", "--spec", "x.yaml"},
+        {"Unknown report format 'pdf'", "report", work.toString(), "--format", "pdf"}};
+    for (String[] c : cases) {
+      Path runDir = work.resolve("run");
+      String[] args = new String[c.length - 1 + 2];
+      System.arraycopy(c, 1, args, 0, c.length - 1);
+      args[c.length - 1] = "-o";
+      args[c.length] = runDir.toString();
+      if (!c[1].equals("run")) {
+        args = java.util.Arrays.copyOfRange(c, 1, c.length);
+      }
+      ByteArrayOutputStream err = new ByteArrayOutputStream();
+      int code = new SimCli(new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"),
+          new PrintStream(err, true, "UTF-8")).execute(args);
+      String text = new String(err.toByteArray(), StandardCharsets.UTF_8);
+      Assert.assertEquals(code, 2, String.join(" ", args) + ": " + text);
+      Assert.assertTrue(text.contains(c[0]), text);
+      Assert.assertFalse(Files.exists(runDir), "nothing ran for " + String.join(" ", args));
+    }
+  }
+
+  @Test
   public void testFailingConditionGivesExitCodeOne() throws Exception {
     Path work = Files.createTempDirectory("helix-sim-fail");
     Path clusterDir = work.resolve("cluster");
@@ -230,6 +260,22 @@ public class TestScenarioRun {
       } catch (IllegalArgumentException expected) {
         Assert.assertTrue(expected.getMessage().contains("needs a pick"), expected.getMessage());
       }
+      // zone and pattern narrow the instances a pick chooses from.
+      List<String> hottestInZone = Events.select(TestClusters.map("pick", "hottest-top", "count", 2, "zone", "z01"),
+          ctx, i -> true);
+      Assert.assertEquals(hottestInZone.size(), 2, hottestInZone.toString());
+      Assert.assertTrue(zone.containsAll(hottestInZone), hottestInZone + " not in " + zone);
+      Assert.assertEquals(Events.select(TestClusters.map("pick", "all", "pattern", "node_[01]"), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
+      for (Map<String, Object> bad : java.util.Arrays.asList(TestClusters.map("pick", "zone"),
+          TestClusters.map("pick", "re"), TestClusters.map("pick", "all", "zones", "z01"))) {
+        try {
+          Events.select(bad, ctx, i -> true);
+          Assert.fail("accepted " + bad);
+        } catch (IllegalArgumentException expected) {
+          // expected
+        }
+      }
 
       // New partitions of operator-placed resources get preference lists and state maps.
       for (String resource : new String[]{"semi", "custom"}) {
@@ -262,6 +308,79 @@ public class TestScenarioRun {
       Assert.fail("an event after maxRounds was accepted");
     } catch (IllegalArgumentException expected) {
       Assert.assertTrue(expected.getMessage().contains("the event at round 9"), expected.getMessage());
+    }
+  }
+
+  private static Runner.VariantResult runOne(String scenarioText, java.util.function.Supplier<org.apache.helix.sim.engine.Engine> engines)
+      throws Exception {
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(scenarioText));
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-one")),
+        new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), engines, "CU");
+    return runner.run(SpecSource.build(TestClusters.spec("TEST_ONE", 6, 1, 6, false)), 1).get(0);
+  }
+
+  @Test
+  public void testUnsettledRoundFailsBeforeExitChecks() throws Exception {
+    String text = String.join("\n", "name: unsettled", "variants: {prod: {}}",
+        "exit: {until: \"missingTopState == 0\", maxRounds: 3}");
+    Assert.assertEquals(runOne(text, DryRunEngine::new).verdict.status, Verdict.Status.PASS);
+    Runner.VariantResult result = runOne(text, () -> new DryRunEngine() {
+      @Override
+      public org.apache.helix.sim.engine.RoundResult runRound(int round) throws Exception {
+        org.apache.helix.sim.engine.RoundResult roundResult = super.runRound(round);
+        roundResult.settled = false;
+        return roundResult;
+      }
+    });
+    Assert.assertEquals(result.verdict.status, Verdict.Status.FAIL);
+    Assert.assertTrue(result.verdict.reason.contains("did not settle"), result.verdict.reason);
+  }
+
+  @Test
+  public void testMisspelledStatIsAnError() throws Exception {
+    Runner.VariantResult typo = runOne(String.join("\n", "name: typo", "variants: {prod: {}}",
+        "exit: {failIf: \"violations.capcity > 0\", maxRounds: 2}"), DryRunEngine::new);
+    Assert.assertEquals(typo.verdict.status, Verdict.Status.ERROR);
+    Assert.assertTrue(typo.verdict.reason.contains("violations.capcity"), typo.verdict.reason);
+    Runner.VariantResult right = runOne(String.join("\n", "name: right", "variants: {prod: {}}",
+        "exit: {failIf: \"violations.capacity > 0\", maxRounds: 2}"), DryRunEngine::new);
+    Assert.assertEquals(right.verdict.status, Verdict.Status.PASS);
+  }
+
+  @Test
+  public void testRunOutputRemovesAnEarlierRunsFiles() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-reuse");
+    for (String name : new String[]{"nodes_old_7.csv", "run.json", "report.md", "rounds.jsonl", "notes.txt"}) {
+      Files.write(dir.resolve(name), "old".getBytes(StandardCharsets.UTF_8));
+    }
+    new RunOutput(dir);
+    try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+      Assert.assertEquals(files.map(p -> p.getFileName().toString()).sorted().collect(java.util.stream.Collectors.toList()),
+          java.util.Arrays.asList("notes.txt", "rounds.jsonl"));
+    }
+    Assert.assertEquals(Files.size(dir.resolve("rounds.jsonl")), 0L);
+  }
+
+  @Test
+  public void testEventsExpandFocusKeyAndSetOperationsFromAdmin() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_EVENT_FOCUS", 6, 1, 6, false));
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new org.apache.helix.sim.engine.EngineSettings());
+      Events.Context ctx = new Events.Context(engine, 1, "CU");
+      EventSpec config = new EventSpec();
+      config.kind = "clusterConfig";
+      config.args = TestClusters.map("preferredScoringKeys", java.util.Collections.singletonList("${focusKey}"));
+      Events.apply(config, ctx);
+      Assert.assertEquals(engine.state().getClusterConfig().getPreferredScoringKeys(),
+          java.util.Collections.singletonList("CU"));
+      org.apache.helix.sim.engine.StateOps.setOperation(engine.state(), "node_0",
+          org.apache.helix.constants.InstanceConstants.InstanceOperation.DISABLE,
+          org.apache.helix.constants.InstanceConstants.InstanceOperationSource.ADMIN);
+      EventSpec enable = new EventSpec();
+      enable.kind = "setOperation";
+      enable.args = TestClusters.map("operation", "ENABLE", "nodes", "node_0");
+      Events.apply(enable, ctx);
+      Assert.assertTrue(engine.state().getInstanceConfig("node_0").getInstanceEnabled());
     }
   }
 }

@@ -34,7 +34,9 @@ import org.apache.helix.sim.stats.NodeStats;
 
 /**
  * The order in which instances are taken out of a cluster. Loads are all-replica utilization on the
- * focus key, so "least loaded" means the instance whose replicas are cheapest to move.
+ * focus key, so "least loaded" means the instance whose replicas are cheapest to move. The orders
+ * look at fault zones, not instance tags: on a cluster of tag groups they can take every instance from
+ * one group, which the feasibility checks of each removal then catch.
  */
 public final class RemovalOrder {
   /** How to pick the next instance to remove. */

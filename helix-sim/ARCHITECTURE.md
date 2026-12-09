@@ -51,7 +51,7 @@ by hand, from scripts or CI (exit codes 0, 1, 2), and from the Copilot skill.
 ```mermaid
 flowchart LR
     REST[helix-rest] --> SETUP
-    PEN[Pensieve dump] --> SETUP
+    PEN[ZooKeeper dump] --> SETUP
     DIR[Local folder] --> SETUP
     SPEC[Spec YAML] --> SETUP
     SETUP[setup] --> CF[(Cluster folder)]
@@ -86,8 +86,8 @@ All code is in module `helix-sim`, package `org.apache.helix.sim`. It depends on
 
 | Package | Role | Main classes |
 |---|---|---|
-| `cli` | Command line: `setup`, `inspect`, `run`, `report`, `up`, `presets`, `pensieve-script` | `SimCli`, `Args` |
-| `source` | Turn a source into a cluster definition | `RestSource`, `PensieveImporter`, `FolderSource`, `LegacySnapshotConverter`, `SpecSource`, `WeightDistribution` |
+| `cli` | Command line: `setup`, `inspect`, `run`, `report`, `up`, `presets` | `SimCli`, `Args` |
+| `source` | Turn a source into a cluster definition | `RestSource`, `ZkDumpImporter`, `FolderSource`, `LegacySnapshotConverter`, `SpecSource`, `WeightDistribution` |
 | `cluster` | The cluster definition in memory and on disk | `ClusterState`, `ClusterFolder`, `Manifest`, `ClusterNormalizer`, `Layouts` |
 | `scenario` | Scenario model, YAML loading, events, selectors, overrides | `Scenario`, `ScenarioLoader`, `EventSpec`, `Events`, `RemovalOrder`, `ClusterConfigOverrides` |
 | `engine` | One round of controller behaviour on a cluster | `Engine`, `EngineSettings`, `RoundResult`, `StateOps` |
@@ -130,9 +130,9 @@ assignments, and it is what events change between rounds.
 
 | Source | Command | Gives | Missing |
 |---|---|---|---|
-| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`, the maintenance signal; current states with `--current-states`. Through helix-rest's ZooKeeper endpoint: pending message counts, and a check that flags a copy taken while external views, the cluster config or the live instances changed | WAGED baseline and best possible (helix-rest serves them under `/clusters/{c}/wagedAssignment`, but the source does not read them yet): the first round starts from the served layout, as the controller does when they are absent. One point in time: a copy is many requests. Pending messages themselves (counted and flagged) |
-| Pensieve | `pensieve-script` (pull, run where the backups are), then `setup --from pensieve --dump DIR` | Configs, ideal states, external views, live instances, the controller's `HELIX_VERSION`, the maintenance signal and the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets) at a point in time; participant history, current states and pending message counts when the script runs with `INCLUDE_INSTANCES=1` | Without `INCLUDE_INSTANCES=1`, participant history (offline times) and pending messages, both flagged in the manifest. Pending messages themselves |
-| Folder | `setup --from folder --path PATH` | A cluster folder, a Pensieve dump folder, or a legacy single-file snapshot | Whatever the folder lacks |
+| helix-rest | `setup --from rest --url BASE --cluster NAME` | Configs, ideal states, external views, live instances, history, the controller's `HELIX_VERSION`, the maintenance signal; current states with `--current-states`. Through helix-rest's ZooKeeper endpoint: pending message counts, and a check that flags a copy taken while the cluster config, instance configs, ideal states, resource configs or external views changed, or live instances joined, left or restarted | WAGED baseline and best possible (helix-rest serves them under `/clusters/{c}/wagedAssignment`, but the source does not read them yet): the first round starts from the served layout, as the controller does when they are absent. One point in time: a copy is many requests. Pending messages themselves (counted and flagged) |
+| ZooKeeper dump | `setup --from zk-dump --dump DIR`: the cluster's znodes at one point in time, from any tool that reads ZooKeeper or its snapshots (format in the [README](README.md#zookeeper-dump-format)) | Configs, ideal states, external views, live instances, the controller's `HELIX_VERSION`, the maintenance signal and the WAGED assignments (the importer follows `LAST_SUCCESSFUL_WRITE` to the buckets); participant history, the live sessions' current states and pending message counts when the dump has `INSTANCES`. Bucketized and gzip-compressed records are merged and decoded | Whatever the dump leaves out, flagged in the manifest (for example the maintenance signal or pending messages when `dump.json` does not say the dump covers them). Pending messages themselves |
+| Folder | `setup --from folder --path PATH` | A cluster folder, a ZooKeeper dump folder, or a legacy single-file snapshot | Whatever the folder lacks |
 | Spec | `setup --from spec --spec FILE` | A generated cluster: node groups and zones; resources with a `rebalancer` (`waged`, `delayed-auto`, `auto`, `semi-auto`, `customized`, `user-defined`) and optional `strategy` (`auto`, `crush`, `crush-ed`, `multi-round-crush` or a class); weight distributions for WAGED resources (`constant`, `uniform`, `normal`, `lognormal`, a list, outliers); configs; liveness. Capacity settings are needed only for WAGED resources | Nothing; initial placement is `cold-start` (one controller round), `random` or `none` |
 
 Every source accepts `--set key=value` config overrides. All sources only read.
@@ -172,10 +172,14 @@ sequenceDiagram
   records every rebalance failure.
 - `SwappableAlgorithm` holds the constraint-based algorithm built with the scenario's weights. A
   preference or weight change rebuilds it, as the controller does. It also counts which hard
-  constraints blocked placements, for failure reports.
-- **Virtual clock.** The engine starts at the capture time. `advanceClock` shifts the recorded offline
-  times, enable times and the last on-demand rebalance time, which is what WAGED's delay window
-  compares with the clock.
+  constraints blocked placements and which resources instance tag isolation skipped, for failure reports.
+- **Virtual clock.** The engine starts at the capture time, and time stands still until `advanceClock`.
+  The controller compares recorded times with the wall clock, so the engine moves the recorded offline
+  times, enable times, maintenance expiries and the last on-demand rebalance time forward by the wall
+  time that passes, and back by each `advanceClock`.
+- **Maintenance.** The controller enters maintenance mode by itself as in production. Leaving it
+  mirrors `MaintenanceRecoveryStage` (which needs a connected manager): once few enough instances are
+  unable to take replicas and `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT` is set.
 - **Forced passes.** `settings.pass: partial | global | cold` runs one WAGED pass directly on the
   cluster model, which is how the `rca` probes work. Other resources keep their replicas.
 - **A round runs the stages up to best possible**, and the best possible is served at once: no
@@ -185,7 +189,7 @@ sequenceDiagram
   The local cluster runs pipelines until quiet, so its round reports the net change. Both reach the same
   layout (checked on DelayedAuto, SemiAuto and Customized resources).
 - **Resources the controller cannot compute** (for example a user-defined class that isn't on the
-  classpath) keep their replicas, as in production, and the round notes them.
+  classpath) keep their replicas, as in production; the round notes them and records a rebalance failure.
 - **Repeatable.** No randomness or wall-clock input reaches placement, so the same cluster folder and
   scenario give byte-identical results. A fresh copy of a live cluster can differ, for example near the
   end of a delay window.
@@ -193,9 +197,11 @@ sequenceDiagram
 #### Local-cluster engine
 
 - `LocalCluster` starts an embedded ZooKeeper on 127.0.0.1, writes the cluster folder into it (WAGED
-  assignments through the bucket accessor), starts the production controller in a child JVM
-  (`ControllerMain`), and starts in-process participants whose state model completes every transition
-  after a configurable latency.
+  assignments through the bucket accessor; the served layout when the copy has none, since participants
+  start with no current states), starts the production controller in a child JVM (`ControllerMain`), and
+  starts in-process participants whose state model completes every transition after a configurable
+  latency. They register it for every state model and factory name the resources use, including
+  resources added during the run. Round 1 notes when the start differs from the copy.
 - Constraint weights reach the controller the production way: a generated
   `soft-constraint-weight.properties` at the front of its classpath. A weight change restarts it.
 - Each round writes the changed configuration, starts or stops participants to match liveness, then
@@ -207,7 +213,7 @@ sequenceDiagram
 
 | | Dry run | Local cluster |
 |---|---|---|
-| Fidelity | Placement by every rebalancer, plus WAGED orchestration: change detection, global, partial and emergency passes, delay window, state mapping, maintenance entry | Also messages, throttling, intermediate states, P2P relay, transition timing |
+| Fidelity | Placement by every rebalancer, plus WAGED orchestration: change detection, global, partial and emergency passes, delay window, state mapping, maintenance entry and automatic exit | Also messages, throttling, intermediate states, P2P relay, transition timing |
 | Transitions | Instant | Simulated participants, configurable latency |
 | Time | Virtual clock | Compressed wall clock |
 | Repeatable | Byte-identical for the same copy and scenario | Best effort |
@@ -239,11 +245,14 @@ sequenceDiagram
 - **Events** fire at a round (`at`) or on a schedule (`every`, `from`, `times`) and pick nodes with
   selectors (by name, hottest, random with a seed, zone, removal order, previously killed or disabled).
 - **Exit criteria** decide the verdict:
-  - `until` (with `stableFor`, `minRounds`): PASS when the condition holds long enough.
+  - `until` (with `stableFor`, `minRounds`): PASS when the condition holds long enough, counted from
+    `minRounds` (default: the last event's round) on.
   - `stableFor` alone: PASS when nothing moved for that many rounds.
   - Neither: exactly `maxRounds` rounds.
-  - FAIL on `failIf`, a WAGED rebalance failure (unless turned off), `maxRounds`, `timeout` (wall
-    clock) or `maxSimTime` (virtual time). ERROR means the tool or its input failed.
+  - FAIL on `failIf`, a rebalance failure (WAGED's, a resource the controller could not compute, or one
+    instance tag isolation skipped; unless turned off), a round that did not settle, `maxRounds`,
+    `timeout` (wall clock) or `maxSimTime` (virtual time). ERROR means the tool or its input failed,
+    including an `until` or `failIf` that reads a stat no round reported.
 - **Conditions** are parsed by a small grammar (`and`, `or`, `not`, parentheses, comparisons on stat
   names), not evaluated as code.
 
@@ -251,6 +260,8 @@ sequenceDiagram
 
 `StatsCollector` measures every layout over the **serving** instances (enabled, live, assignable),
 including empty ones. The top state comes from each resource's state model definition.
+Health counts the states `ACTIVE_STATES_FOR_MIN_ACTIVE_REPLICA_CHECK` lists, skips disabled resources,
+and counts a partition with no instance left to serve it as under-replicated.
 
 - **Counts, movement and health** cover every simulated resource.
 - **Capacity-weighted loads** cover WAGED resources, the ones WAGED's capacity model accounts for.
@@ -263,11 +274,13 @@ The main families (per capacity key `K`):
 - **Evenness:** `skew.top.K`, `skew.all.K` (max/mean utilization), `maxUtil.*`, `util.*`, `cv.top.K`,
   `skew.topCount`, `skew.replicaCount`.
 - **Bounds:** `floor.top.<focus>`, a pigeonhole lower bound on top-state skew: no layout of the same
-  replicas on the same instances can be more even.
+  replicas on the same instances can be more even. Reported when the serving instances have equal
+  capacity on the focus key.
 - **Movement:** `moves.replicas`, `moves.topState`, `moves.kept`, `moves.roleSwap`, `moves.toNonHolder`,
   `moves.cumulative`, `drift.baseline`.
 - **Yardstick:** `exposure.K`, `yardstick.targetKey`, `yardstick.misrated`: which key sets WAGED's
-  top-state target, and how many nodes it rates wrongly.
+  top-state target (its top-state scoring keys, else its preferred scoring keys), and how many nodes it
+  rates wrongly.
 - **Health:** `missingTopState`, `underReplicated`, `violations.capacity`, `rebalanceFailures`,
   `maintenance`.
 - **Passes and time:** `passes.global`, `passes.partial`, `round`, `simTime.hours`.
@@ -287,25 +300,29 @@ be removed before WAGED can no longer place every replica?" (dry run only).
   rebalance failure, no unplaced replica, no instance over capacity and no two replicas of a partition
   in one fault zone. The check counts only problems added by the removal, per instance and per
   partition, so one that recovers does not hide another that breaks.
-- **Drain blockers:** when an evacuation stops, the replicas left on the evacuating instances are listed
-  with resource, partition and state. ERROR replicas are drain blockers: the controller never moves them,
-  so the failure says the instance cannot go until they are fixed, whatever the capacity.
+- **Drain blockers:** when an evacuation stops, the replicas left on the batch that did not finish are
+  listed with resource, partition and state. Replicas in ERROR, and replicas whose partition has one in
+  ERROR elsewhere, are drain blockers: the controller does not move them, so the failure says the
+  instance cannot go until they are fixed, whatever the capacity. Only FULL_AUTO replicas must leave; the
+  operator's SEMI_AUTO and CUSTOMIZED replicas are counted, not waited for.
 - **Load next to the answer:** the hottest instance after the removal, and the in-flight peak, the
-  highest utilization of an instance holding both its old and its new replicas while they move.
+  highest utilization of an instance holding both its old and its new replicas while they move, over
+  every evacuation batch.
 - **Reserve:** `reserve: {KEY: percent}` lowers every instance's capacity before WAGED places anything,
   so the answer keeps that headroom.
 - **A fixed list:** `removeNodes.nodes` removes given instances in a given order instead of a strategy.
-- **Search:** binary by default, starting from a capacity bound, then bisecting. `linear` checks every
-  step.
+- **Search:** binary by default, starting from a capacity bound (all instances, and each instance group
+  tag's instances), then bisecting. `linear` checks every step.
 - **Removal orders:** `mz-balanced` (zones stay even), `mz-tightest` (adversarial),
   `mz-flatten` (largest zones first), `mz-single`, `least-loaded`, `most-loaded`, `random`, `name`.
   `preset:scale-down-worst-case` runs several orders, because a real scale-down usually cannot choose.
 - **Zones going down:** `tolerateZoneOutage` (the zone returns within the delay window, judged on
   `MIN_ACTIVE_REPLICAS` serving) and `tolerateZoneLoss` (the zone is gone, WAGED re-places everything).
 - **Down and disabled instances:** keep them, remove them, revive them, or follow WAGED's delay window
-  (`nonServing: keep | remove | revive | window`).
-- **Resized capacity:** `scaleCapacity` recomputes an instance capacity from the instances left, for
-  operators that resize capacity as the cluster shrinks.
+  (`nonServing: keep | remove | revive | window`). Evacuating, `UNKNOWN` and swapping-in instances are
+  never revived.
+- **Resized capacity:** `scaleCapacity` recomputes an instance capacity from the instances left (the
+  cluster default and instances' own), for operators that resize capacity as the cluster shrinks.
 - **Failure detail:** the innermost WAGED failure and the hard constraints that blocked the failing
   replica (for example `FAULT_ZONE`, `NODE_CAPACITY`).
 
@@ -344,9 +361,9 @@ unchanged.
 
 `skill/SKILL.md` (installed with `skill/install.sh` to `~/.copilot/skills/helix-sim`) turns a request
 in plain words into a setup, a scenario file and a run, then explains the verdict. Its launcher
-`skill/scripts/helix-sim` finds the repository, builds the package on first use, and runs it. The
-skill is read-only toward real clusters, keeps data in the workspace, never drives a user's
-interactive login for Pensieve pulls, and publishes reports only when asked.
+`skill/scripts/helix-sim` finds the repository, builds the package on first use and when the sources
+changed, and runs it. The skill is read-only toward real clusters, keeps data in the workspace, never
+drives a user's interactive login, and publishes reports only when asked.
 
 ## Capabilities reference
 
@@ -354,8 +371,8 @@ interactive login for Pensieve pulls, and publishes reports only when asked.
 
 | Group | Events |
 |---|---|
-| Liveness | `kill`, `revive`, `restart`, `disable`, `enable`, `setOperation` (EVACUATE, SWAP_IN, UNKNOWN, ENABLE), `maintenance: on/off` |
-| Topology | `addNode` (count, zone(s), capacity, like another node), `removeNode`, `capacity` (set or factor) |
+| Liveness | `kill`, `revive`, `restart`, `disable`, `enable`, `setOperation` (EVACUATE, SWAP_IN, UNKNOWN, ENABLE; from `ADMIN` by default, or another `source`), `maintenance: on/off` |
+| Topology | `addNode` (count, zone(s), capacity, like another node; a domain value for every `TOPOLOGY` key), `removeNode`, `capacity` (set or factor) |
 | Resources | `addResource`, `removeResource`, `partitions`, `replicas`, `weights` (per resource or partition, set or factor) |
 | Settings | `clusterConfig` (any field, see below), `constraintWeights` (restarts the controller, as in production) |
 | Controller and time | `advanceClock: 16h`, `restartController`, `onDemandRebalance` |
@@ -363,7 +380,8 @@ interactive login for Pensieve pulls, and publishes reports only when asked.
 
 **Selectors:** names or a list, `all`, `hottest-top:N`, `hottest-all:N`, `random:N`, `zone:<z>`,
 `re:<regex>`, `previously-disabled`, `previously-killed`, the removal orders (`mz-balanced:N`, ...), or a
-map `{pick, count, key, zone, names, pattern}` (without `pick`, `names`, `zone` or `pattern` decides).
+map `{pick, count, key, zone, names, pattern}`: `zone` and `pattern` narrow the instances, then `pick`
+(default `all`) chooses among them; `names` takes no other field.
 
 **Cluster config overrides** (scenario `clusterConfig`, a variant's `clusterConfig`, or the
 `clusterConfig` event): `rebalancePreference` (`EVENNESS`, `LESS_MOVEMENT`, `TOP_STATE_EVENNESS`, ...),
@@ -399,7 +417,9 @@ reason instead of running.
 
 - **RCA parity:** the `rca` preset reproduced the probe values of an earlier hand-built investigation
   exactly on two captured production snapshots (180 and 245 nodes).
-- **Sources:** a Pensieve import gave the same stats as an independent snapshot of the same capture.
+- **Sources:** an import of a ZooKeeper backup snapshot gave the same stats as an independent snapshot
+  of the same capture, and the same cluster folder, znode for znode, as the earlier snapshot importer on
+  18 production snapshots.
 - **Engines:** the local cluster and the dry run (started with a controller restart) gave the same best
   possible placement. On DelayedAuto (CRUSH-ED), SemiAuto and Customized resources they reach the same
   layouts through a kill, the delay window running out and a revive.
@@ -420,23 +440,28 @@ reason instead of running.
 - **Persisted assignments.** The dry run does not write the best possible back into ideal states
   (`PERSIST_BEST_POSSIBLE_ASSIGNMENT`). That changes no placement: the FULL_AUTO rebalancers recompute
   preference lists from current states every pipeline, and SemiAuto reads only the operator's lists.
-- **Maintenance mode.** Entering it is modelled, and a copy taken in maintenance mode stays in it;
-  leaving it is not automatic (`MaintenanceRecoveryStage` does not run). Use the `maintenance: off` event.
+- **Maintenance mode.** Entering it and the automatic exit for offline instances are modelled; a copy
+  taken in maintenance mode stays in it until then or a `maintenance: off` event. The exit after too many
+  partitions per instance is not.
 - **Pending messages** at capture are not simulated: a copy starts with no transition in flight. The
   manifest says how many were pending.
-- **helix-rest copies are not one point in time.** The copy reads each external view after checking its
-  version, checks again at the end, and flags the copy when the cluster changed meanwhile. A Pensieve
-  pull is one point in time.
+- **helix-rest copies are not one point in time.** The copy reads the version of each config, ideal state
+  and external view before reading it, checks again at the end, and flags the copy when the cluster
+  changed meanwhile, or live instances joined, left or restarted. A dump of a ZooKeeper snapshot is one
+  point in time.
 - **"Stable" is not a fixed point.** Rounds stop when incremental passes change nothing. A later global
   pass (controller restart, config change) can still move leftovers. Use `preset:converge` or a
   `restartController` event to check.
-- **helix-rest copies** have no WAGED assignments; replays start from the served layout. Use Pensieve
-  when the stored baseline matters.
+- **helix-rest copies** have no WAGED assignments; replays start from the served layout. Use a ZooKeeper
+  dump when the stored baseline matters.
 - **Version skew.** The tool runs the WAGED code it was built with. The report shows the source
   controller's `HELIX_VERSION` next to the tool's and warns when they differ: build the tool at the
   controller's version when the difference matters.
 - **Local mode** compresses time, which changes timer and throttle behaviour, and transitions do no real
-  work.
+  work. Its participants start empty: WAGED starts from the copied assignment, other rebalancers place
+  again (round 1 notes any difference).
+- **Removal orders** look at fault zones, not instance tags; each removal's feasibility check still
+  catches one a tag group cannot absorb.
 
 ## Performance and sizing
 
@@ -455,8 +480,8 @@ reason instead of running.
   ends; `up` keeps it in `~/.helix-sim/local/<cluster>`.
 - Captured data contains real host and cluster names. It stays in the workspace (`~/.helix-sim`, or
   `HELIX_SIM_HOME`), outside any repository, and must not be committed.
-- Pensieve pulls read production ZooKeeper backups, which is privileged. The tool only generates the
-  script and imports the result; the user runs the pull with their own access.
+- ZooKeeper dumps of production clusters are made with the user's own access and tools; the tool only
+  imports them.
 
 ## Not built yet
 
@@ -467,8 +492,8 @@ reason instead of running.
   global ones too unless `GLOBAL_REBALANCE_ASYNC_MODE` is false; the dry run runs both synchronously.
 - The remaining controller stages in the dry run (intermediate states, throttling, messages), so rounds
   could map to production time.
-- Deriving a scenario's events from the ZooKeeper history between two Pensieve snapshots, and comparing
-  a run's end with the later snapshot.
-- Reading WAGED assignments through helix-rest, which now exposes them, so REST copies match Pensieve.
+- Deriving a scenario's events from the ZooKeeper history between two snapshots, and comparing a run's
+  end with the later snapshot.
+- Reading WAGED assignments through helix-rest, which now exposes them, so REST copies match dumps.
 - Scenario events for config rewrites in a chain and for host swaps (delete plus re-add with the same
   logical ID), and a "restart until nothing moves" step before measuring a change.

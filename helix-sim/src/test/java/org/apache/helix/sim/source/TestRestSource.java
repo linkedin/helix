@@ -187,4 +187,51 @@ public class TestRestSource {
     Assert.assertTrue(notes.contains("1 of " + resources.size() + " external views"), notes);
     Assert.assertTrue(notes.contains("In maintenance mode at capture (host upgrade)"), notes);
   }
+
+  @Test
+  public void testEveryConfigReadAndRestartsAreChecked() throws Exception {
+    ClusterState source = SpecSource.build(TestClusters.spec("TEST_REST_CHECK", 9, 2, 12, true));
+    String cluster = source.getClusterName();
+    Map<String, Object> routes = routes(source);
+    String root = "/admin/v2/clusters/" + cluster;
+    String zk = "/admin/v2/zookeeper/" + cluster;
+    // The cluster config changes after the copy read it: its version is read before the config itself.
+    java.util.concurrent.atomic.AtomicBoolean configServed = new java.util.concurrent.atomic.AtomicBoolean();
+    Object config = routes.get(root + "/configs");
+    routes.put(root + "/configs", (Function<Integer, Object>) n -> {
+      configServed.set(true);
+      return config;
+    });
+    routes.put(zk + "/CONFIGS/CLUSTER/" + cluster + "?command=getStat",
+        (Function<Integer, Object>) n -> stat(configServed.get() ? 5 : 4, 0));
+    List<String> instances = new ArrayList<>(source.getInstanceConfigs().keySet());
+    List<String> resources = new ArrayList<>(source.getIdealStates().keySet());
+    instances.forEach(i -> routes.put(zk + "/CONFIGS/PARTICIPANT/" + i + "?command=getStat", stat(3, 0)));
+    resources.forEach(r -> {
+      routes.put(zk + "/IDEALSTATES/" + r + "?command=getStat", stat(3, 0));
+      routes.put(zk + "/CONFIGS/RESOURCE/" + r + "?command=getStat", stat(3, 0));
+      routes.put(zk + "/EXTERNALVIEW/" + r + "?command=getStat", stat(3, 0));
+    });
+    AtomicInteger instanceReads = new AtomicInteger();
+    routes.put(zk + "/CONFIGS/PARTICIPANT/" + instances.get(0) + "?command=getStat",
+        (Function<Integer, Object>) n -> stat(3 + instanceReads.getAndIncrement(), 0));
+    AtomicInteger idealStateReads = new AtomicInteger();
+    routes.put(zk + "/IDEALSTATES/" + resources.get(1) + "?command=getStat",
+        (Function<Integer, Object>) n -> stat(3 + idealStateReads.getAndIncrement(), 0));
+    // A participant restarts during the copy: the same live instances, a new session (two child changes).
+    AtomicInteger liveReads = new AtomicInteger();
+    routes.put(zk + "/LIVEINSTANCES?command=getStat", (Function<Integer, Object>) n -> {
+      Map<String, String> stat = stat(0, instances.size());
+      stat.put("cversion", String.valueOf(liveReads.getAndIncrement() == 0 ? 10 : 12));
+      return stat;
+    });
+
+    Manifest manifest = copy(cluster, routes, new ArrayList<>()).getManifest();
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.CHANGED_DURING_COPY), manifest.fidelity.toString());
+    Assert.assertFalse(manifest.fidelity.contains(Manifest.CHANGE_CHECK_UNAVAILABLE), manifest.fidelity.toString());
+    String notes = String.join(" | ", manifest.notes);
+    Assert.assertTrue(notes.contains("Changed while the copy ran: the cluster config, 1 of " + instances.size()
+        + " instance configs, 1 of " + resources.size() + " ideal states, the live instances (joined, left or "
+        + "restarted)."), notes);
+  }
 }

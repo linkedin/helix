@@ -71,17 +71,34 @@ public final class ClusterFolder {
     }
   }
 
+  /**
+   * Writes the cluster folder. Everything is written to a staging folder next to it first and then
+   * swapped in, so a failure part way leaves the existing folder as it was.
+   */
   public static void write(ClusterState state, Path dir) throws IOException {
+    boolean replace = false;
     if (Files.exists(dir)) {
       try (Stream<Path> entries = Files.list(dir)) {
-        if (entries.findAny().isPresent() && !isOwnClusterFolder(dir)) {
-          throw new IOException(dir + " is not empty and is not a cluster folder written by helix-sim; "
-              + "refusing to overwrite");
-        }
+        replace = entries.findAny().isPresent();
       }
-      deleteContents(dir);
+      if (replace && !isOwnClusterFolder(dir)) {
+        throw new IOException(dir + " is not empty and is not a cluster folder written by helix-sim; "
+            + "refusing to overwrite");
+      }
     }
-    Files.createDirectories(dir);
+    Path parent = dir.toAbsolutePath().getParent();
+    Files.createDirectories(parent);
+    Path staging = Files.createTempDirectory(parent, "." + dir.getFileName() + ".writing-");
+    try {
+      writeInto(state, staging);
+      Files.createDirectories(dir);
+      swap(staging, dir);
+    } finally {
+      deleteRecursively(staging);
+    }
+  }
+
+  private static void writeInto(ClusterState state, Path dir) throws IOException {
     for (Map.Entry<String, ZNRecord> entry : state.getZnodes().entrySet()) {
       String root = entry.getKey().split("/")[0];
       if (!OWN_ENTRIES.contains(root)) {
@@ -99,6 +116,38 @@ public final class ClusterFolder {
     manifest.cluster = state.getClusterName();
     manifest.contentSha256 = contentHash(state);
     Json.write(dir.resolve(MANIFEST), manifest);
+  }
+
+  /**
+   * Moves the folder's own entries aside, moves the staged ones in (the manifest last) and deletes the
+   * old ones. Renames within one file system; if one fails, the old entries are moved back.
+   */
+  private static void swap(Path staged, Path dir) throws IOException {
+    Path old = Files.createTempDirectory(staged.getParent(), "." + dir.getFileName() + ".old-");
+    List<Path> movedAside = new ArrayList<>();
+    List<Path> movedIn = new ArrayList<>();
+    try {
+      for (Path entry : ownEntries(dir)) {
+        Files.move(entry, old.resolve(entry.getFileName()));
+        movedAside.add(entry.getFileName());
+      }
+      List<Path> incoming = ownEntries(staged);
+      incoming.sort(Comparator.comparing((Path p) -> p.getFileName().toString().equals(MANIFEST)));
+      for (Path entry : incoming) {
+        Files.move(entry, dir.resolve(entry.getFileName()));
+        movedIn.add(entry.getFileName());
+      }
+    } catch (IOException | RuntimeException e) {
+      for (Path name : movedIn) {
+        deleteRecursively(dir.resolve(name));
+      }
+      for (Path name : movedAside) {
+        Files.move(old.resolve(name), dir.resolve(name));
+      }
+      throw e;
+    } finally {
+      deleteRecursively(old);
+    }
   }
 
   public static ClusterState read(Path dir) throws IOException {
@@ -211,16 +260,19 @@ public final class ClusterFolder {
       MANIFEST, ASSIGNMENT_METADATA, "CONFIGS", "IDEALSTATES", "STATEMODELDEFS", "LIVEINSTANCES",
       "EXTERNALVIEW", "INSTANCES", "CONTROLLER", "PROPERTYSTORE"));
 
-  private static void deleteContents(Path dir) throws IOException {
-    List<Path> entries;
+  private static List<Path> ownEntries(Path dir) throws IOException {
     try (Stream<Path> list = Files.list(dir)) {
-      entries = list.filter(p -> OWN_ENTRIES.contains(p.getFileName().toString())).collect(Collectors.toList());
+      return list.filter(p -> OWN_ENTRIES.contains(p.getFileName().toString())).collect(Collectors.toList());
     }
-    for (Path entry : entries) {
-      try (Stream<Path> walk = Files.walk(entry)) {
-        for (Path path : walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
-          Files.delete(path);
-        }
+  }
+
+  private static void deleteRecursively(Path path) throws IOException {
+    if (!Files.exists(path)) {
+      return;
+    }
+    try (Stream<Path> walk = Files.walk(path)) {
+      for (Path p : walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList())) {
+        Files.delete(p);
       }
     }
   }

@@ -22,7 +22,10 @@ package org.apache.helix.sim.engine.dryrun;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.helix.constants.InstanceConstants;
+import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.ResourceConfig;
 import org.apache.helix.sim.TestClusters;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Layouts;
@@ -250,6 +253,115 @@ public class TestDryRunEngine {
       Assert.assertEquals(engine.state().getServedLayout(), before);
       Assert.assertTrue(result.notes.contains("not computed by the controller, replicas kept: user"),
           result.notes.toString());
+      Assert.assertEquals(result.failureCategories, java.util.Collections.singletonList("RESOURCE_NOT_COMPUTED"));
+    }
+  }
+
+  @Test
+  public void testUncomputedResourceWithoutReplicasIsAFailure() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_UNCOMPUTED_NEW", 6, false,
+        TestClusters.map("name", "user", "partitions", 6, "replicas", 3, "rebalancer", "user-defined",
+            "class", "org.example.MissingRebalancer")));
+    Assert.assertTrue(state.getServedLayout().isEmpty());
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      RoundResult result = engine.runRound(1);
+      Assert.assertEquals(result.failures.size(), 1, result.failures.toString());
+      Assert.assertTrue(result.failures.get(0).startsWith("RESOURCE_NOT_COMPUTED"), result.failures.toString());
+    }
+  }
+
+  @Test
+  public void testClockStandsStillWhileComputing() throws Exception {
+    ClusterState state = cluster(true);
+    ClusterConfig config = state.getClusterConfig();
+    config.setRebalanceDelayTime(1000L);
+    state.setClusterConfig(config);
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      long start = engine.now();
+      StateOps.kill(engine.state(), "node_00");
+      engine.runRound(1);
+      // Longer than the one-second window in wall time, but no virtual time passes.
+      Thread.sleep(1500);
+      engine.runRound(2);
+      Assert.assertEquals(engine.now(), start);
+      Assert.assertTrue(engine.state().getBestPossible().values().stream()
+          .flatMap(p -> p.values().stream()).anyMatch(r -> r.containsKey("node_00")),
+          "node_00 is still within its delay window");
+      engine.advanceClock(2000L);
+      engine.runRound(3);
+      Assert.assertEquals(engine.now(), start + 2000L);
+      Assert.assertFalse(engine.state().getBestPossible().values().stream()
+          .flatMap(p -> p.values().stream()).anyMatch(r -> r.containsKey("node_00")));
+    }
+  }
+
+  @Test
+  public void testMaintenanceAutoExit() throws Exception {
+    ClusterState state = cluster(false);
+    ClusterConfig config = state.getClusterConfig();
+    config.setMaxOfflineInstancesAllowed(1);
+    config.setNumOfflineInstancesForAutoExit(0);
+    state.setClusterConfig(config);
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      StateOps.kill(engine.state(), "node_00");
+      StateOps.kill(engine.state(), "node_01");
+      Assert.assertTrue(engine.runRound(1).maintenance, "two down, one allowed: enters maintenance");
+      StateOps.revive(engine.state(), "node_00", 1);
+      Assert.assertTrue(engine.runRound(2).maintenance, "one still down, exit threshold 0");
+      StateOps.revive(engine.state(), "node_01", 1);
+      RoundResult result = engine.runRound(3);
+      Assert.assertFalse(result.maintenance);
+      Assert.assertTrue(result.notes.stream().anyMatch(n -> n.startsWith("controller left maintenance mode")),
+          result.notes.toString());
+    }
+  }
+
+  @Test
+  public void testSetOperationSources() throws Exception {
+    ClusterState state = cluster(false);
+    StateOps.setOperation(state, "node_00", InstanceConstants.InstanceOperation.DISABLE,
+        InstanceConstants.InstanceOperationSource.ADMIN);
+    // A plain ENABLE does not override another source's DISABLE, as in Helix.
+    StateOps.setOperation(state, "node_00", InstanceConstants.InstanceOperation.ENABLE);
+    Assert.assertFalse(state.getInstanceConfig("node_00").getInstanceEnabled());
+    StateOps.setOperation(state, "node_00", InstanceConstants.InstanceOperation.ENABLE,
+        InstanceConstants.InstanceOperationSource.ADMIN);
+    Assert.assertTrue(state.getInstanceConfig("node_00").getInstanceEnabled());
+  }
+
+  @Test
+  public void testInstanceTagIsolationSkipsAreFailures() throws Exception {
+    Map<String, Object> spec = TestClusters.spec("TEST_ISOLATION", 6, 1, 6, false);
+    spec.put("instances", java.util.Arrays.asList(
+        TestClusters.map("count", 3, "prefix", "a", "zones", 3, "tags", java.util.Collections.singletonList("A")),
+        TestClusters.map("count", 3, "prefix", "b", "zones", 3, "tags", java.util.Collections.singletonList("B"))));
+    Map<String, Object> weights = TestClusters.map("CU", 100, "DISK", 100, "PARTCOUNT", 1);
+    spec.put("resources", java.util.Arrays.asList(
+        TestClusters.map("name", "dbA", "partitions", 6, "replicas", 3, "tag", "A", "weights", weights),
+        TestClusters.map("name", "dbB", "partitions", 6, "replicas", 3, "tag", "B", "weights", weights)));
+    ClusterState state = SpecSource.build(spec);
+    ClusterConfig config = state.getClusterConfig();
+    config.setWagedInstanceTagIsolationEnabled(true);
+    state.setClusterConfig(config);
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      // dbA now needs 18 x 2000 CU on 3 instances of 10000: over capacity, so isolation skips it.
+      ResourceConfig dbA = new ResourceConfig(engine.state().get(ClusterState.resourceConfigPath("dbA")));
+      Map<String, Map<String, Integer>> heavy = new java.util.TreeMap<>();
+      Map<String, Integer> weight = new java.util.TreeMap<>();
+      weight.put("CU", 2000);
+      weight.put("DISK", 100);
+      weight.put("PARTCOUNT", 1);
+      heavy.put(ResourceConfig.DEFAULT_PARTITION_KEY, weight);
+      dbA.setPartitionCapacityMap(heavy);
+      engine.state().put(ClusterState.resourceConfigPath("dbA"), dbA.getRecord());
+      RoundResult result = engine.runRound(1);
+      Assert.assertTrue(result.failureCategories.contains("ISOLATION_SKIPPED"), result.failures.toString());
+      Assert.assertTrue(result.failures.stream().anyMatch(f -> f.contains("dbA") && !f.contains("dbB")),
+          result.failures.toString());
     }
   }
 }

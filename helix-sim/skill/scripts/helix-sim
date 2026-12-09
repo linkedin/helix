@@ -4,7 +4,8 @@
 # ownership. The ASF licenses this file to you under the Apache License, Version 2.0.
 #
 # Runs the helix-sim command line. Finds the Helix repository (HELIX_SIM_REPO, the path recorded by
-# install.sh, or this script's own location), builds the package on first use, and sets JAVA_HOME.
+# install.sh, or this script's own location), builds the package on first use and when the sources
+# changed since, and sets JAVA_HOME.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,9 +34,22 @@ if [ -z "${JAVA_HOME:-}" ]; then
 fi
 
 PKG="$REPO/helix-sim/target/helix-sim-pkg"
-if [ ! -f "$PKG/bin/helix-sim.sh" ] || [ "${HELIX_SIM_REBUILD:-0}" = "1" ]; then
-  echo "helix-sim: building the package (first run)..." >&2
+# Build on first use, and again when a source is newer than the package (after a pull or a branch
+# switch). HELIX_SIM_REBUILD=1 forces a build; HELIX_SIM_REBUILD=0 never rebuilds an existing package.
+REASON=""
+if [ ! -f "$PKG/bin/helix-sim.sh" ]; then
+  REASON="first run"
+elif [ "${HELIX_SIM_REBUILD:-}" = "1" ]; then
+  REASON="HELIX_SIM_REBUILD=1"
+elif [ "${HELIX_SIM_REBUILD:-}" != "0" ] && [ -n "$(find "$REPO/pom.xml" "$REPO/helix-sim/pom.xml" "$REPO/helix-sim/src" \
+    "$REPO/helix-core/pom.xml" "$REPO/helix-core/src/main" -newer "$PKG/bin/helix-sim.sh" -type f -print 2>/dev/null \
+    | head -1)" ]; then
+  REASON="sources changed since the last build"
+fi
+if [ -n "$REASON" ]; then
+  echo "helix-sim: building the package ($REASON)..." >&2
   (cd "$REPO" && mvn -q -pl helix-sim -am install -DskipTests -Dcheckstyle.skip=true >&2)
+  touch "$PKG/bin/helix-sim.sh"
 fi
 chmod +x "$PKG/bin/helix-sim.sh"
 exec "$PKG/bin/helix-sim.sh" "$@"

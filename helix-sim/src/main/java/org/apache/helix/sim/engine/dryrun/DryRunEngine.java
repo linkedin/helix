@@ -19,10 +19,12 @@ package org.apache.helix.sim.engine.dryrun;
  * under the License.
  */
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -46,6 +48,7 @@ import org.apache.helix.controller.stages.ResourceComputationStage;
 import org.apache.helix.controller.common.PartitionStateMap;
 import org.apache.helix.manager.zk.ZKHelixDataAccessor;
 import org.apache.helix.model.ClusterConfig;
+import org.apache.helix.model.IdealState;
 import org.apache.helix.model.LiveInstance;
 import org.apache.helix.model.MaintenanceSignal;
 import org.apache.helix.model.Partition;
@@ -88,8 +91,13 @@ public class DryRunEngine implements Engine {
   private WagedRebalancerMetricCollector _metrics;
   private final Map<String, ZNRecord> _synced = new HashMap<>();
   private Map<String, Long> _lastCounters = new HashMap<>();
-  /** Virtual time minus wall time. */
-  private long _shift;
+  /** Virtual time: moves only when the clock is advanced. */
+  private long _virtualNow;
+  /**
+   * The wall time the stored timestamps are relative to. The controller compares them with the wall
+   * clock, so they are moved forward by the wall time that passes, which keeps virtual time still.
+   */
+  private long _wallAnchor;
   private boolean _restartPending;
 
   @Override
@@ -104,10 +112,12 @@ public class DryRunEngine implements Engine {
     _root = "/" + state.getClusterName();
     long wallNow = System.currentTimeMillis();
     Long captured = state.getManifest().capturedAtMillis;
+    _virtualNow = wallNow;
+    _wallAnchor = wallNow;
     if (captured != null && captured > 0 && captured < wallNow) {
       // Start the virtual clock at the capture time, so delay windows are as they were then.
       StateOps.shiftTimestamps(state, wallNow - captured);
-      _shift = captured - wallNow;
+      _virtualNow = captured;
     }
     _store = new InMemoryBaseDataAccessor();
     for (String path : SKELETON) {
@@ -150,7 +160,24 @@ public class DryRunEngine implements Engine {
 
   @Override
   public ClusterState state() {
+    holdClock();
     return _state;
+  }
+
+  /**
+   * Keeps virtual time still while the simulation computes: moves the stored timestamps forward by
+   * the wall time since the last call, so the controller's wall-clock comparisons see only the time
+   * the clock was advanced by. Called before the state is read or changed, and before every round.
+   */
+  private void holdClock() {
+    if (_state == null) {
+      return;
+    }
+    long wall = System.currentTimeMillis();
+    if (wall > _wallAnchor) {
+      StateOps.shiftTimestamps(_state, wall - _wallAnchor);
+      _wallAnchor = wall;
+    }
   }
 
   /** The WAGED algorithm the rounds use, for tests. */
@@ -160,7 +187,7 @@ public class DryRunEngine implements Engine {
 
   @Override
   public long now() {
-    return System.currentTimeMillis() + _shift;
+    return _virtualNow;
   }
 
   @Override
@@ -168,8 +195,9 @@ public class DryRunEngine implements Engine {
     if (millis <= 0) {
       return;
     }
+    holdClock();
     StateOps.shiftTimestamps(_state, -millis);
-    _shift += millis;
+    _virtualNow += millis;
   }
 
   @Override
@@ -198,6 +226,7 @@ public class DryRunEngine implements Engine {
     RoundResult result = new RoundResult();
     result.round = round;
     long start = System.currentTimeMillis();
+    holdClock();
     if (_restartPending) {
       newRebalancer(false);
       _restartPending = false;
@@ -216,6 +245,11 @@ public class DryRunEngine implements Engine {
     _state.replaceCurrentStates(served);
     pullBack();
     result.blockingConstraints.putAll(_algorithm.drainBlocking());
+    _algorithm.drainSkipped().forEach((scope, resources) -> {
+      result.failures.add("ISOLATION_SKIPPED/" + scope + ": instance tag isolation left " + resources.size()
+          + " resource(s) unplaced and kept their previous assignment: " + describe(resources));
+      result.failureCategories.add("ISOLATION_SKIPPED");
+    });
     result.computeMillis = System.currentTimeMillis() - start;
     result.simTimeMillis = now();
     result.maintenance = StateOps.isMaintenance(_state);
@@ -254,14 +288,6 @@ public class DryRunEngine implements Engine {
         layout.put(resource, partitions);
       }
     }
-    // A resource the stage could not compute gets no messages in production: its replicas stay.
-    Map<String, Map<String, Map<String, String>>> served = _state.getServedLayout();
-    for (String resource : _state.getSimulatedIdealStates().keySet()) {
-      if (!layout.containsKey(resource) && served.containsKey(resource)) {
-        layout.put(resource, served.get(resource));
-        result.notes.add("not computed by the controller, replicas kept: " + resource);
-      }
-    }
     _state.setBaseline(Layouts.fromAssignments(_rebalancer.getStore().getBaseline()));
     _state.setBestPossible(Layouts.fromAssignments(_rebalancer.getStore().getBestPossibleAssignment()));
     recordCounters(result);
@@ -270,7 +296,35 @@ public class DryRunEngine implements Engine {
           + rootMessage(failure));
       result.failureCategories.add(String.valueOf(failure.getFailureCategory()));
     }
-    if (_provider.isMaintenanceModeEnabled() && !StateOps.isMaintenance(_state)) {
+    // A resource the stage could not compute (its rebalancer failed or its class is missing) gets no
+    // messages in production: its replicas stay, and the controller reports a rebalance failure.
+    Map<String, Map<String, Map<String, String>>> served = _state.getServedLayout();
+    boolean wagedFailed = !result.failures.isEmpty();
+    java.util.Set<String> waged = _state.getWagedIdealStates().keySet();
+    List<String> notComputed = new ArrayList<>();
+    for (Map.Entry<String, IdealState> entry : _state.getSimulatedIdealStates().entrySet()) {
+      String resource = entry.getKey();
+      if (layout.containsKey(resource) || entry.getValue().getPartitionSet().isEmpty()) {
+        continue;
+      }
+      if (served.containsKey(resource)) {
+        layout.put(resource, served.get(resource));
+      }
+      if (!(wagedFailed && waged.contains(resource))) {
+        notComputed.add(resource);
+      }
+    }
+    if (!notComputed.isEmpty()) {
+      result.notes.add("not computed by the controller, replicas kept: " + describe(notComputed));
+      result.failures.add("RESOURCE_NOT_COMPUTED: the controller computed no assignment for "
+          + notComputed.size() + " resource(s): " + describe(notComputed));
+      result.failureCategories.add("RESOURCE_NOT_COMPUTED");
+    }
+    boolean wasInMaintenance = StateOps.isMaintenance(_state);
+    if (wasInMaintenance) {
+      autoExitMaintenance(result);
+    }
+    if (_provider.isMaintenanceModeEnabled() && !wasInMaintenance) {
       MaintenanceSignal signal = new MaintenanceSignal("maintenance");
       signal.setReason("Entered automatically: too many instances unable to accept online replicas");
       signal.setTriggeringEntity(MaintenanceSignal.TriggeringEntity.CONTROLLER);
@@ -281,6 +335,35 @@ public class DryRunEngine implements Engine {
       result.notes.add("controller entered maintenance mode");
     }
     return layout;
+  }
+
+  /**
+   * Leaves a maintenance mode the controller entered by itself once few enough instances are unable to
+   * take replicas, as MaintenanceRecoveryStage does (it needs a connected manager, so the stages do not
+   * run it here). Only for the offline-instance reasons and with NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT set.
+   */
+  private void autoExitMaintenance(RoundResult result) {
+    MaintenanceSignal signal = new MaintenanceSignal(_state.get(StateOps.MAINTENANCE_PATH));
+    MaintenanceSignal.AutoTriggerReason reason = signal.getAutoTriggerReason();
+    int threshold = _state.getClusterConfig().getNumOfflineInstancesForAutoExit();
+    if (signal.getTriggeringEntity() != MaintenanceSignal.TriggeringEntity.CONTROLLER || threshold < 0
+        || (reason != MaintenanceSignal.AutoTriggerReason.MAX_OFFLINE_INSTANCES_EXCEEDED
+        && reason != MaintenanceSignal.AutoTriggerReason.MAX_INSTANCES_UNABLE_TO_ACCEPT_ONLINE_REPLICAS)) {
+      return;
+    }
+    int unable = _provider.getInstancesUnableToAcceptOnlineReplicas(System.currentTimeMillis()).size();
+    if (unable <= threshold) {
+      _state.remove(StateOps.MAINTENANCE_PATH);
+      result.notes.add("controller left maintenance mode automatically: " + unable
+          + " instance(s) unable to take replicas, exit threshold " + threshold);
+    }
+  }
+
+  static String describe(java.util.Collection<String> items) {
+    List<String> list = new ArrayList<>(items);
+    int shown = Math.min(5, list.size());
+    return String.join(", ", list.subList(0, shown)) + (list.size() > shown ? " and " + (list.size() - shown)
+        + " more" : "");
   }
 
   private Map<String, Map<String, Map<String, String>>> runForcedPass(RoundResult result)

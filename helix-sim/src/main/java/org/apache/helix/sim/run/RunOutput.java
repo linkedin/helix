@@ -40,11 +40,24 @@ public class RunOutput {
   public static final String ROUNDS = "rounds.jsonl";
   private final Path _dir;
 
+  /** Starts a run's output; the files an earlier run wrote into the folder are removed first. */
   public RunOutput(Path dir) throws IOException {
     _dir = dir;
     Files.createDirectories(dir);
-    Files.deleteIfExists(dir.resolve(ROUNDS));
+    try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+      for (Path file : (Iterable<Path>) files::iterator) {
+        if (isOutput(file.getFileName().toString()) && Files.isRegularFile(file)) {
+          Files.delete(file);
+        }
+      }
+    }
     Files.createFile(dir.resolve(ROUNDS));
+  }
+
+  /** @return true for the names of files a run or its reports write */
+  static boolean isOutput(String name) {
+    return name.equals(ROUNDS) || name.equals(RUN_JSON) || name.matches("nodes_.*\\.csv")
+        || name.equals("report.md") || name.equals("report.html") || name.equals("report.xlsx");
   }
 
   public Path dir() {

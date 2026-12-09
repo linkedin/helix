@@ -41,6 +41,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.util.InstanceUtil;
 import org.apache.helix.sim.cluster.ClusterState;
+import org.apache.helix.sim.cluster.Layouts;
 import org.apache.helix.sim.engine.EngineSettings;
 import org.apache.helix.sim.engine.RoundResult;
 import org.apache.helix.sim.engine.StateOps;
@@ -113,8 +114,8 @@ class ScaleDownSearch {
     Probe zoneLoss;
     /** Zone-loss checks run: zone to "ok" or why it fails. */
     Map<String, String> zoneLossResults = new TreeMap<>(RemovalOrder.ZONE_ORDER);
-    /** The last zone-outage check run, for its stats. */
-    Probe lastOutageCheck;
+    /** The zone-outage check with the highest top-state load on the instances still up, for its stats. */
+    Probe worstOutageCheck;
     /** The failed zone-outage check, if any, and every zone-outage check run. */
     Probe zoneOutage;
     Map<String, String> zoneOutageResults = new TreeMap<>(RemovalOrder.ZONE_ORDER);
@@ -178,8 +179,9 @@ class ScaleDownSearch {
     String describeLeft(boolean blockersOnly) {
       List<String> items = new ArrayList<>();
       for (Map<String, String> replica : leftOnEvacuating) {
-        if (!blockersOnly || isDrainBlocker(replica.get("state"))) {
-          items.add(replica.get("partition") + " on " + replica.get("instance") + " (" + replica.get("state") + ")");
+        if (!blockersOnly || isDrainBlocker(replica)) {
+          items.add(replica.get("partition") + " on " + replica.get("instance") + " (" + replica.get("state")
+              + (replica.get("peerError") != null ? "; ERROR on " + replica.get("peerError") : "") + ")");
         }
       }
       int shown = Math.min(5, items.size());
@@ -188,9 +190,12 @@ class ScaleDownSearch {
     }
   }
 
-  /** @return whether a replica in this state stays on its instance whatever the controller decides */
-  static boolean isDrainBlocker(String state) {
-    return HelixDefinedState.ERROR.name().equals(state);
+  /**
+   * @return whether a replica left on an evacuating instance stays whatever the controller decides: it
+   *         is in ERROR, or another replica of its partition is
+   */
+  static boolean isDrainBlocker(Map<String, String> replica) {
+    return HelixDefinedState.ERROR.name().equals(replica.get("state")) || replica.get("peerError") != null;
   }
 
   ScaleDownSearch(Scenario scenario, RunOutput output, PrintStream console, String focusKey) {
@@ -237,18 +242,33 @@ class ScaleDownSearch {
     List<String> candidates = new ArrayList<>();
     List<String> nonServing = new ArrayList<>();
     nodes.values().forEach(n -> (n.serving ? candidates : nonServing).add(n.instance));
+    // Only instances that are down or disabled can come back as capacity. An instance that is evacuating,
+    // not yet admitted (UNKNOWN) or swapping in keeps its operation: reviving it would cancel that.
+    List<String> revivable = new ArrayList<>();
+    for (String instance : nonServing) {
+      InstanceConstants.InstanceOperation operation =
+          state.getInstanceConfig(instance).getInstanceOperation().getOperation();
+      if (operation == InstanceConstants.InstanceOperation.ENABLE
+          || operation == InstanceConstants.InstanceOperation.DISABLE) {
+        revivable.add(instance);
+      }
+    }
     String nonServingMode = variant.nonServing != null ? variant.nonServing : _spec.nonServing;
     if ("remove".equals(nonServingMode)) {
       _dropFirst = nonServing;
     } else if ("revive".equals(nonServingMode)) {
-      _reviveFirst = nonServing;
+      _reviveFirst = revivable;
     } else if ("window".equals(nonServingMode)) {
       // WAGED keeps replicas on the instances it expects back within the delay window and has moved them
       // off the ones down for longer: bring the first back up and remove the others.
-      Set<String> expectedBack = assignedInstances(state);
+      Set<String> expectedBack = expectedBack(state, settings);
       _reviveFirst = new ArrayList<>();
       _dropFirst = new ArrayList<>();
-      nonServing.forEach(instance -> (expectedBack.contains(instance) ? _reviveFirst : _dropFirst).add(instance));
+      revivable.forEach(instance -> (expectedBack.contains(instance) ? _reviveFirst : _dropFirst).add(instance));
+    }
+    if (!"remove".equals(nonServingMode) && nonServing.size() > revivable.size()) {
+      _console.println("[" + variant.name + "] " + (nonServing.size() - revivable.size()) + " non-serving "
+          + "instance(s) keep their operation (evacuating, unknown or swapping in): neither revived nor removed");
     }
     _scaling = variant.scaleCapacity;
     if (_scaling != null) {
@@ -256,6 +276,13 @@ class ScaleDownSearch {
       _scaledInstances = candidates.size() + _reviveFirst.size();
       _console.println("[" + variant.name + "] every probe resizes " + _scaling + ": " + _scaledRequired
           + " required, " + _scaledInstances + " instances before removal");
+      String key = _scaling.key;
+      long own = state.getInstanceConfigs().values().stream()
+          .filter(c -> c.getInstanceCapacityMap() != null && c.getInstanceCapacityMap().containsKey(key)).count();
+      if (own > 0) {
+        _console.println("[" + variant.name + "] " + own + " instance(s) set their own " + key + " capacity: the "
+            + "resize sets theirs too");
+      }
     }
     String zoneLossNote = null;
     boolean zoneChecks = !"none".equals(_zoneLoss) || !"none".equals(_zoneOutage);
@@ -302,7 +329,15 @@ class ScaleDownSearch {
       // The resized key grows with every removal, so only the other keys bound the search.
       boundKeys.remove(_scaling.key);
     }
-    int bound = capacityBound(order, nodes, startStats, boundKeys, new TreeSet<>(_dropFirst));
+    Map<String, Map<String, Long>> required = new TreeMap<>();
+    for (String key : boundKeys) {
+      Map<String, Long> byGroup = new TreeMap<>(collector.requiredByTag(key));
+      byGroup.put("", number(startStats.get("required.all." + key)));
+      required.put(key, byGroup);
+    }
+    Map<String, List<String>> tags = new TreeMap<>();
+    state.getInstanceConfigs().forEach((name, config) -> tags.put(name, config.getTags()));
+    int bound = capacityBound(order, nodes, required, tags, new TreeSet<>(_dropFirst));
     // False when the timeout stopped the search before it found the answer.
     boolean finished = true;
     if (zero.feasible) {
@@ -417,7 +452,7 @@ class ScaleDownSearch {
       }
       if (!probe.zoneOutageResults.isEmpty()) {
         row.put("zoneOutage", probe.zoneOutageResults);
-        Probe check = probe.zoneOutage != null ? probe.zoneOutage : probe.lastOutageCheck;
+        Probe check = probe.zoneOutage != null ? probe.zoneOutage : probe.worstOutageCheck;
         if (check != null) {
           row.put("outage.maxUtil.top." + _focusKey, check.stats.get("outage.maxUtil.top." + _focusKey));
           row.put("outage.passes.overwrite", check.stats.get("passes.overwrite"));
@@ -519,14 +554,27 @@ class ScaleDownSearch {
     return System.currentTimeMillis() - start > _scenario.exit.timeoutMillis;
   }
 
-  /** @return a copy of the state whose default instance capacity has the key set to the capacity */
+  /**
+   * @return a copy of the state whose instances have the capacity on the key: the cluster default, and
+   *         the instances that set their own capacity on it
+   */
   static ClusterState withDefaultCapacity(ClusterState base, String key, long capacity) {
     ClusterState copy = base.copy();
+    int value = (int) Math.min(Integer.MAX_VALUE, capacity);
     ClusterConfig config = copy.getClusterConfig();
     Map<String, Integer> defaults = new LinkedHashMap<>(config.getDefaultInstanceCapacityMap());
-    defaults.put(key, (int) Math.min(Integer.MAX_VALUE, capacity));
+    defaults.put(key, value);
     config.setDefaultInstanceCapacityMap(defaults);
     copy.setClusterConfig(config);
+    for (InstanceConfig instance : copy.getInstanceConfigs().values()) {
+      Map<String, Integer> own = instance.getInstanceCapacityMap();
+      if (own != null && own.containsKey(key)) {
+        Map<String, Integer> resized = new LinkedHashMap<>(own);
+        resized.put(key, value);
+        instance.setInstanceCapacityMap(resized);
+        copy.putInstanceConfig(instance);
+      }
+    }
     return copy;
   }
 
@@ -616,15 +664,24 @@ class ScaleDownSearch {
    * at the same time. For each capacity key, the highest utilization of any serving instance holding the
    * union of what it served at the start and what WAGED assigns it, against its full capacity.
    */
+  /**
+   * Puts the highest all-replica utilization any serving instance reaches in any of the in-flight layouts
+   * (each batch of an evacuation, and the start against the end), with the instance on the focus key.
+   */
   private void putInflight(Probe probe, StatsCollector collector,
-      Map<String, Map<String, Map<String, String>>> union) {
-    Map<String, NodeStats> nodes = collector.nodes(union);
+      List<Map<String, Map<String, Map<String, String>>>> layouts) {
+    List<Map<String, NodeStats>> nodesPerLayout = new ArrayList<>();
+    for (Map<String, Map<String, Map<String, String>>> layout : layouts) {
+      nodesPerLayout.add(collector.nodes(layout));
+    }
     for (String key : collector.keys()) {
       NodeStats top = null;
-      for (NodeStats node : nodes.values()) {
-        if (node.serving && node.capacity.containsKey(key)
-            && (top == null || fullUtilPct(node, key) > fullUtilPct(top, key))) {
-          top = node;
+      for (Map<String, NodeStats> nodes : nodesPerLayout) {
+        for (NodeStats node : nodes.values()) {
+          if (node.serving && node.capacity.containsKey(key)
+              && (top == null || fullUtilPct(node, key) > fullUtilPct(top, key))) {
+            top = node;
+          }
         }
       }
       if (top != null) {
@@ -634,6 +691,26 @@ class ScaleDownSearch {
         }
       }
     }
+  }
+
+  /**
+   * @return WAGED's assignment for its resources (the served layout before it has one) and the served
+   *         layout for the others, which their own rebalancers or the operator place
+   */
+  static Map<String, Map<String, Map<String, String>>> assignment(ClusterState state) {
+    Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+    Map<String, Map<String, Map<String, String>>> best = state.getBestPossible();
+    if (best == null) {
+      return served;
+    }
+    Map<String, Map<String, Map<String, String>>> result = Layouts.copy(best);
+    Set<String> waged = state.getWagedIdealStates().keySet();
+    served.forEach((resource, partitions) -> {
+      if (!waged.contains(resource)) {
+        result.put(resource, partitions);
+      }
+    });
+    return result;
   }
 
   /** @return each partition's replicas in either layout; the later layout's state wins */
@@ -649,20 +726,31 @@ class ScaleDownSearch {
   }
 
   /** @return the replicas the instances still serve: resource, partition, instance and state */
+  /**
+   * @return the replicas on the instances, with a peer of the partition in ERROR on another instance
+   *         ("peerError") when there is one
+   */
   static List<Map<String, String>> leftOn(ClusterState state, List<String> instances) {
     Set<String> set = new java.util.HashSet<>(instances);
     List<Map<String, String>> left = new ArrayList<>();
-    state.getServedLayout().forEach((resource, partitions) -> partitions.forEach((partition, replicas) ->
-        replicas.forEach((instance, replicaState) -> {
-          if (set.contains(instance)) {
-            Map<String, String> row = new LinkedHashMap<>();
-            row.put("resource", resource);
-            row.put("partition", partition);
-            row.put("instance", instance);
-            row.put("state", replicaState);
-            left.add(row);
+    state.getServedLayout().forEach((resource, partitions) -> partitions.forEach((partition, replicas) -> {
+      String peerError = replicas.entrySet().stream()
+          .filter(r -> !set.contains(r.getKey()) && HelixDefinedState.ERROR.name().equals(r.getValue()))
+          .map(Map.Entry::getKey).findFirst().orElse(null);
+      replicas.forEach((instance, replicaState) -> {
+        if (set.contains(instance)) {
+          Map<String, String> row = new LinkedHashMap<>();
+          row.put("resource", resource);
+          row.put("partition", partition);
+          row.put("instance", instance);
+          row.put("state", replicaState);
+          if (peerError != null) {
+            row.put("peerError", peerError);
           }
-        })));
+          left.add(row);
+        }
+      });
+    }));
     return left;
   }
 
@@ -719,7 +807,9 @@ class ScaleDownSearch {
             reference != null ? reference : probe);
         check.lostZone = zone.getKey();
         check.lostInstances = zone.getValue().size();
-        probe.lastOutageCheck = check;
+        if (probe.worstOutageCheck == null || outageLoad(check) > outageLoad(probe.worstOutageCheck)) {
+          probe.worstOutageCheck = check;
+        }
         probe.zoneOutageResults.put(zone.getKey(), check.feasible ? "ok" : check.reason());
         if (!check.feasible) {
           probe.zoneOutage = check;
@@ -728,7 +818,7 @@ class ScaleDownSearch {
         }
       }
       probe.stats.put("zoneOutage.checked", probe.zoneOutageResults.size());
-      Probe check = probe.zoneOutage != null ? probe.zoneOutage : probe.lastOutageCheck;
+      Probe check = probe.zoneOutage != null ? probe.zoneOutage : probe.worstOutageCheck;
       if (check != null) {
         // During the outage: top-state load on the instances that are up, and whether WAGED added replicas.
         probe.stats.put("outage.maxUtil.top." + _focusKey, check.stats.get("outage.maxUtil.top." + _focusKey));
@@ -824,6 +914,8 @@ class ScaleDownSearch {
       long waitingOnDown = 0;
       int batches = 0;
       int batchSizeUsed = 0;
+      long operatorPlaced = 0;
+      List<Map<String, Map<String, Map<String, String>>>> inflight = new ArrayList<>();
       boolean maintenance = false;
       if (_spec.evacuate && !removed.isEmpty()) {
         // Evacuate in batches that keep the instances unable to take replicas within
@@ -832,9 +924,11 @@ class ScaleDownSearch {
         int batchSize = evacuationBatchSize(engine.state(), removed.size());
         round = null;
         long left = 0;
+        List<String> batch = Collections.emptyList();
         for (int from = 0; from < removed.size() && left == 0; from += batchSize) {
-          List<String> batch = removed.subList(from, Math.min(removed.size(), from + batchSize));
+          batch = removed.subList(from, Math.min(removed.size(), from + batchSize));
           batches++;
+          Map<String, Map<String, Map<String, String>>> batchStart = Layouts.copy(engine.state().getServedLayout());
           for (String instance : batch) {
             StateOps.setOperation(engine.state(), instance, InstanceConstants.InstanceOperation.EVACUATE);
           }
@@ -844,13 +938,13 @@ class ScaleDownSearch {
           } else {
             merge(round, first);
           }
-          left = replicasOn(engine.state().getServedLayout(), batch);
+          left = replicasOn(engine.state(), batch);
           int stalled = 0;
           int batchRounds = 1;
           while (left > 0 && round.failures.isEmpty() && batchRounds < _spec.maxEvacuationRounds) {
             merge(round, engine.runRound(++rounds));
             batchRounds++;
-            long now = replicasOn(engine.state().getServedLayout(), batch);
+            long now = replicasOn(engine.state(), batch);
             stalled = now < left ? 0 : stalled + 1;
             left = now;
             if (stalled >= 2) {
@@ -867,7 +961,10 @@ class ScaleDownSearch {
               stalled = 0;
             }
           }
+          // A batch's replicas are on both its instances and their new ones until it is done.
+          inflight.add(union(batchStart, assignment(engine.state())));
           if (left == 0) {
+            operatorPlaced += replicasOn(engine.state().getServedLayout(), batch);
             for (String instance : batch) {
               StateOps.removeInstance(engine.state(), instance);
             }
@@ -879,7 +976,8 @@ class ScaleDownSearch {
         stuck = left;
         batchSizeUsed = batchSize;
         if (left > 0) {
-          probe.leftOnEvacuating = leftOn(engine.state(), removed);
+          // Only the batch that did not finish: later batches were never evacuated.
+          probe.leftOnEvacuating = leftOn(engine.state(), batch);
         }
       } else {
         for (String instance : removed) {
@@ -905,10 +1003,7 @@ class ScaleDownSearch {
       ClusterState after = engine.state();
       // Judge WAGED's own assignment. The served layout of a single round still has the old copies of
       // moved replicas, and leaves out replicas on instances that are offline within the delay window.
-      Map<String, Map<String, Map<String, String>>> assignment = after.getBestPossible();
-      if (assignment == null) {
-        assignment = after.getServedLayout();
-      }
+      Map<String, Map<String, Map<String, String>>> assignment = assignment(after);
       StatsCollector collector = new StatsCollector(after, _focusKey);
       probe.nodes = withFaultZones(collector.nodes(assignment));
       probe.stats = collector.stats(assignment, startLayout, after.getBaseline(), probe.nodes);
@@ -922,7 +1017,8 @@ class ScaleDownSearch {
       });
       // For every event, since feasibleIf (also used by the zone-loss check) can refer to it.
       if (_startServed != null) {
-        putInflight(probe, collector, union(_startServed, assignment));
+        inflight.add(union(_startServed, assignment));
+        putInflight(probe, collector, inflight);
       }
       probe.stats.put("rebalanceFailures", (long) round.failures.size());
       probe.stats.put("passes.global", round.passes.getOrDefault("global", 0L));
@@ -932,12 +1028,13 @@ class ScaleDownSearch {
       probe.stats.put("evacuationStuck", stuck);
       if (!probe.leftOnEvacuating.isEmpty()) {
         probe.stats.put("evacuation.drainBlockers",
-            probe.leftOnEvacuating.stream().filter(r -> isDrainBlocker(r.get("state"))).count());
+            probe.leftOnEvacuating.stream().filter(ScaleDownSearch::isDrainBlocker).count());
       }
       if (evacuationRounds > 0) {
         probe.stats.put("evacuation.rounds", evacuationRounds);
         probe.stats.put("evacuation.batches", batches);
         probe.stats.put("evacuation.batchSize", batchSizeUsed);
+        probe.stats.put("evacuation.operatorPlacedReplicas", operatorPlaced);
         probe.stats.put("evacuation.waitedForDelayWindow", waitedForWindow ? 1 : 0);
         probe.stats.put("evacuation.waitingOnDownInstances", waitingOnDown);
         probe.stats.put("evacuation.maintenance", maintenance ? 1 : 0);
@@ -1010,6 +1107,18 @@ class ScaleDownSearch {
   }
 
   /** @return replicas the instances still hold in the layout */
+  /**
+   * @return replicas on the instances of resources the controller moves off an EVACUATE instance
+   *         (FULL_AUTO); SEMI_AUTO and CUSTOMIZED replicas stay where the operator put them
+   */
+  private static long replicasOn(ClusterState state, List<String> instances) {
+    Map<String, Map<String, Map<String, String>>> moving = state.getServedLayout();
+    moving.keySet().retainAll(state.getSimulatedIdealStates().entrySet().stream()
+        .filter(e -> e.getValue().getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO)
+        .map(Map.Entry::getKey).collect(java.util.stream.Collectors.toSet()));
+    return replicasOn(moving, instances);
+  }
+
   private static long replicasOn(Map<String, Map<String, Map<String, String>>> layout, List<String> instances) {
     Set<String> set = new java.util.HashSet<>(instances);
     long count = 0;
@@ -1150,6 +1259,12 @@ class ScaleDownSearch {
   static final String[] ADDED = {"unplacedReplicas", "overCapacityInstances", "zoneConflicts", "belowMinActive",
       "noLiveReplica", "underReplicated", "missingTopState"};
 
+  /** @return the top-state utilization % on the focus key on the instances up during an outage check */
+  private double outageLoad(Probe check) {
+    Object value = check.stats.get("outage.maxUtil.top." + _focusKey);
+    return value instanceof Number ? ((Number) value).doubleValue() : -1;
+  }
+
   private static long number(Object value) {
     return value instanceof Number ? ((Number) value).longValue() : 0;
   }
@@ -1159,6 +1274,21 @@ class ScaleDownSearch {
    *         expects back within the delay window. Uses the persisted best possible assignment, or the
    *         ideal states WAGED writes it to when the source has none.
    */
+  /**
+   * @return the non-serving instances WAGED still assigns replicas to: those it expects back within the
+   *         delay window. Without a saved best possible (a helix-rest copy), one controller round computes it.
+   */
+  static Set<String> expectedBack(ClusterState state, EngineSettings settings) throws Exception {
+    if (state.getBestPossible() != null) {
+      return assignedInstances(state);
+    }
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state.copy(), settings);
+      engine.runRound(1);
+      return assignedInstances(engine.state());
+    }
+  }
+
   static Set<String> assignedInstances(ClusterState state) {
     Set<String> instances = new TreeSet<>();
     if (state.getBestPossible() != null) {
@@ -1172,34 +1302,42 @@ class ScaleDownSearch {
   }
 
   /**
-   * @return the largest k for which the instances left still have at least the capacity all replicas
-   *         require on every key. Like WAGED's baseline, it counts every assignable instance, serving or
-   *         not, except those removed first. WAGED fails with a capacity deficit beyond it.
+   * @return the largest k for which the instances left still have at least the capacity the replicas
+   *         require on every key: all replicas on all instances, and the replicas of each instance group
+   *         tag on the instances with that tag. Like WAGED's baseline, it counts every assignable instance,
+   *         serving or not, except those removed first. WAGED fails with a capacity deficit beyond it; the
+   *         search only uses it as its first guess.
+   * @param required key to tag ("" for all replicas) to the capacity required
+   * @param tags instance to its tags
    */
-  static int capacityBound(List<String> order, Map<String, NodeStats> nodes, Map<String, Object> stats,
-      List<String> keys, Set<String> removedFirst) {
-    Map<String, Long> spare = new TreeMap<>();
-    for (String key : keys) {
-      long required = number(stats.get("required.all." + key));
-      if (required <= 0) {
-        continue;
+  static int capacityBound(List<String> order, Map<String, NodeStats> nodes,
+      Map<String, Map<String, Long>> required, Map<String, List<String>> tags, Set<String> removedFirst) {
+    // key -> group ("" or a tag) -> capacity left over what the group requires
+    Map<String, Map<String, Long>> spare = new TreeMap<>();
+    required.forEach((key, byGroup) -> byGroup.forEach((group, needed) -> {
+      if (needed <= 0) {
+        return;
       }
       long capacity = 0;
       for (NodeStats node : nodes.values()) {
-        if (node.assignable && !removedFirst.contains(node.instance)) {
+        if (node.assignable && !removedFirst.contains(node.instance) && inGroup(tags, node.instance, group)) {
           capacity += node.capacity.getOrDefault(key, 0);
         }
       }
-      spare.put(key, capacity - required);
-    }
+      spare.computeIfAbsent(key, k -> new TreeMap<>()).put(group, capacity - needed);
+    }));
     int k = 0;
     for (String instance : order) {
       NodeStats node = nodes.get(instance);
       boolean fits = true;
-      for (Map.Entry<String, Long> entry : spare.entrySet()) {
-        long left = entry.getValue() - (node == null ? 0 : node.capacity.getOrDefault(entry.getKey(), 0));
-        entry.setValue(left);
-        fits &= left >= 0;
+      for (Map.Entry<String, Map<String, Long>> key : spare.entrySet()) {
+        for (Map.Entry<String, Long> group : key.getValue().entrySet()) {
+          if (inGroup(tags, instance, group.getKey())) {
+            long left = group.getValue() - (node == null ? 0 : node.capacity.getOrDefault(key.getKey(), 0));
+            group.setValue(left);
+            fits &= left >= 0;
+          }
+        }
       }
       if (!fits) {
         break;
@@ -1207,6 +1345,10 @@ class ScaleDownSearch {
       k++;
     }
     return k;
+  }
+
+  private static boolean inGroup(Map<String, List<String>> tags, String instance, String group) {
+    return group.isEmpty() || tags.getOrDefault(instance, Collections.emptyList()).contains(group);
   }
 
   /** @return zone to all-replica utilization % of its serving instances on the focus key */

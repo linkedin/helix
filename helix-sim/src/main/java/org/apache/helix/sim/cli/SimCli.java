@@ -28,10 +28,10 @@ import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -56,9 +56,9 @@ import org.apache.helix.sim.scenario.EventSpec;
 import org.apache.helix.sim.scenario.Scenario;
 import org.apache.helix.sim.scenario.ScenarioLoader;
 import org.apache.helix.sim.source.FolderSource;
-import org.apache.helix.sim.source.PensieveImporter;
 import org.apache.helix.sim.source.RestSource;
 import org.apache.helix.sim.source.SpecSource;
+import org.apache.helix.sim.source.ZkDumpImporter;
 import org.apache.helix.sim.stats.NodeStats;
 import org.apache.helix.sim.stats.StatsCollector;
 import org.apache.helix.sim.util.Durations;
@@ -71,18 +71,19 @@ public final class SimCli {
       "",
       "Commands:",
       "  setup  --from spec --spec FILE                       cluster from given constraints",
-      "  setup  --from folder --path PATH                     cluster folder, legacy snapshot, Pensieve dump or spec",
+      "  setup  --from folder --path PATH                     cluster folder, ZooKeeper dump, legacy snapshot or spec",
       "  setup  --from rest --url BASE --cluster NAME         copy through helix-rest (BASE is the part before /clusters)",
       "         [--current-states] [--header 'Name: value'] [-j 8]",
-      "  setup  --from pensieve --dump DIR [--cluster NAME]   import a Pensieve pull (see pensieve-script)",
+      "  setup  --from zk-dump --dump DIR [--cluster NAME] [--captured-at TIME]",
+      "                                                       import a ZooKeeper dump folder (see the README)",
       "         common: [-o DIR] [--set clusterConfigKey=value ...]",
       "  inspect DIR [--focus-key CU]                         stats of the cluster as it is, no simulation",
       "  run    DIR --scenario FILE|preset:NAME [--mode dry-run|local] [--focus-key KEY] [-o RUN_DIR] [-j N]",
       "         [--until COND] [--fail-if COND] [--max-rounds N] [--timeout 20m] [--variant NAME] [--format md,html]",
       "  report RUN_DIR [--format md,html]                    re-render reports from the raw results",
-      "  up     DIR [--zk-port 2199] [--compression 3600]     start the cluster as a real local Helix cluster",
+      "  up     DIR [--zk-port 2199] [--compression 3600] [--latency-ms 0]",
+      "                                                       start the cluster as a real local Helix cluster",
       "  presets                                              list bundled scenario presets",
-      "  pensieve-script --cluster NAME --time 'YYYY-MM-DD HH:MM:SS' --backup-dir DIR [--jar FILE] [-o FILE]",
       "",
       "Exit codes for run: 0 all variants passed, 1 a variant failed, 2 an error.",
       "Data stays local: the default workspace is ~/.helix-sim (outside any repository).");
@@ -107,6 +108,11 @@ public final class SimCli {
     }
     try {
       Args options = new Args(args, 1);
+      if (options.flag("help")) {
+        _out.println(USAGE);
+        return 0;
+      }
+      checkOptions(args[0], options);
       switch (args[0]) {
         case "setup":
           return setup(options);
@@ -120,8 +126,6 @@ public final class SimCli {
           return up(options);
         case "presets":
           return presets();
-        case "pensieve-script":
-          return pensieveScript(options);
         default:
           _err.println("Unknown command '" + args[0] + "'.\n\n" + USAGE);
           return 2;
@@ -132,6 +136,40 @@ public final class SimCli {
         t.printStackTrace(_err);
       }
       return 2;
+    }
+  }
+
+  /** The options each command takes; for setup, the common ones plus those of the source. */
+  private static final Map<String, List<String>> OPTIONS = new LinkedHashMap<>();
+
+  static {
+    OPTIONS.put("setup", Arrays.asList("from", "out", "set"));
+    OPTIONS.put("setup spec", Arrays.asList("spec"));
+    OPTIONS.put("setup folder", Arrays.asList("path"));
+    OPTIONS.put("setup rest", Arrays.asList("url", "cluster", "current-states", "header", "parallel"));
+    OPTIONS.put("setup zk-dump", Arrays.asList("dump", "cluster", "captured-at"));
+    OPTIONS.put("inspect", Arrays.asList("focus-key", "out"));
+    OPTIONS.put("run", Arrays.asList("scenario", "mode", "focus-key", "out", "parallel", "until", "fail-if",
+        "max-rounds", "timeout", "variant", "format", "no-report"));
+    OPTIONS.put("report", Arrays.asList("format"));
+    OPTIONS.put("up", Arrays.asList("zk-port", "compression", "latency-ms"));
+    OPTIONS.put("presets", Collections.emptyList());
+  }
+
+  /** Rejects options the command does not take, so a typo fails instead of being ignored. */
+  private static void checkOptions(String command, Args options) {
+    List<String> allowed = new ArrayList<>(OPTIONS.getOrDefault(command, Collections.emptyList()));
+    String where = command;
+    if (command.equals("setup") && options.get("from") != null) {
+      List<String> source = OPTIONS.get("setup " + options.get("from"));
+      if (source == null) {
+        throw new IllegalArgumentException("--from must be spec, folder, rest or zk-dump");
+      }
+      allowed.addAll(source);
+      where = "setup --from " + options.get("from");
+    }
+    if (OPTIONS.containsKey(command)) {
+      options.allowOnly(allowed, where);
     }
   }
 
@@ -164,14 +202,14 @@ public final class SimCli {
             .copy(options.require("cluster"), options.flag("current-states"));
         break;
       }
-      case "pensieve": {
+      case "zk-dump": {
         Long capturedAt = options.get("captured-at") == null ? null
             : Instant.parse(options.get("captured-at")).toEpochMilli();
-        state = PensieveImporter.importDump(Paths.get(options.require("dump")), options.get("cluster"), capturedAt);
+        state = ZkDumpImporter.importDump(Paths.get(options.require("dump")), options.get("cluster"), capturedAt);
         break;
       }
       default:
-        throw new IllegalArgumentException("--from must be spec, folder, rest or pensieve");
+        throw new IllegalArgumentException("--from must be spec, folder, rest or zk-dump");
     }
     if (!options.all("set").isEmpty()) {
       Map<String, Object> overrides = new LinkedHashMap<>();
@@ -271,7 +309,10 @@ public final class SimCli {
           + "' needs WAGED resources, and this cluster has none");
     }
     if (options.get("mode") != null) {
-      scenario.mode = options.get("mode");
+      scenario.mode = options.get("mode").trim().toLowerCase(java.util.Locale.ROOT);
+      if (!scenario.mode.equals("dry-run") && !scenario.mode.equals("local")) {
+        throw new IllegalArgumentException("--mode must be dry-run or local");
+      }
     }
     if (options.get("until") != null) {
       scenario.exit.until = Condition.parse(options.get("until"));
@@ -288,6 +329,8 @@ public final class SimCli {
     if (options.get("format") != null) {
       scenario.report.formats = ClusterConfigOverrides.strings(options.get("format"));
     }
+    // Checked before the run, not after it.
+    Reports.checkFormats(scenario.report.formats);
     if (scenario.search != null) {
       if (!"dry-run".equals(scenario.mode)) {
         throw new IllegalArgumentException("A scale-down search runs in dry-run mode only");
@@ -344,6 +387,7 @@ public final class SimCli {
     summary.put("scenario", scenarioSummary(scenario));
     summary.put("focusKey", focusKey);
     summary.put("capacityKeys", keys);
+    summary.put("start", runner.startStats(state));
     List<Map<String, Object>> variants = new ArrayList<>();
     int exit = 0;
     for (Runner.VariantResult result : results) {
@@ -428,6 +472,7 @@ public final class SimCli {
     }
     Path dir = Paths.get(options.positional.get(0));
     List<String> formats = ClusterConfigOverrides.strings(options.get("format", "md,html"));
+    Reports.checkFormats(formats);
     for (Path file : Reports.render(dir, formats)) {
       _out.println("Report: " + file.toAbsolutePath());
     }
@@ -464,28 +509,6 @@ public final class SimCli {
         }
         _out.printf("preset:%-12s %s%n", preset, description.replace("\n", " ").trim());
       }
-    }
-    return 0;
-  }
-
-  private int pensieveScript(Args options) throws Exception {
-    String cluster = options.require("cluster");
-    String time = options.require("time");
-    try {
-      ZonedDateTime.of(LocalDateTime.parse(time.replace(' ', 'T')), ZoneOffset.UTC);
-    } catch (RuntimeException e) {
-      throw new IllegalArgumentException("--time must look like 'YYYY-MM-DD HH:MM:SS' (UTC)");
-    }
-    String script = PensieveImporter.pullScript(cluster, time,
-        options.require("backup-dir"),
-        options.get("jar", "/tmp/pensieve.jar"), options.get("java", "java"));
-    if (options.get("out") != null) {
-      Path file = Paths.get(options.get("out"));
-      Files.write(file, script.getBytes(StandardCharsets.UTF_8));
-      file.toFile().setExecutable(true);
-      _out.println("Pull script: " + file.toAbsolutePath());
-    } else {
-      _out.print(script);
     }
     return 0;
   }

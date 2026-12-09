@@ -58,7 +58,12 @@ public final class ReportBuilder {
     FIDELITY.put(Manifest.PENDING_MESSAGES_UNKNOWN, "The source could not tell whether messages were pending; "
         + "the copy starts with no transition in flight.");
     FIDELITY.put(Manifest.CHANGED_DURING_COPY, "The cluster changed while it was copied through helix-rest (see "
-        + "the notes), so parts of the copy are from different moments. A Pensieve pull is one point in time.");
+        + "the notes), so parts of the copy are from different moments. A ZooKeeper dump of a snapshot is one "
+        + "point in time.");
+    FIDELITY.put(Manifest.UNMERGED_BUCKETS, "Bucketized records came without their bucket znodes, so their "
+        + "partitions are missing (see the notes).");
+    FIDELITY.put(Manifest.UNREADABLE_ZNODES, "Some znodes could not be read as Helix records and were skipped "
+        + "(see the notes).");
     FIDELITY.put(Manifest.CHANGE_CHECK_UNAVAILABLE, "The copy could not check whether the cluster changed while "
         + "it was copied (helix-rest's ZooKeeper endpoint did not answer).");
   }
@@ -171,6 +176,68 @@ public final class ReportBuilder {
       section.text("Fidelity notes:");
       section.bullets(fidelity);
     }
+    List<String> copyNotes = new ArrayList<>();
+    data.list(cluster.get("notes")).forEach(note -> copyNotes.add(String.valueOf(note)));
+    if (!copyNotes.isEmpty()) {
+      section.text("Notes from the copy:");
+      section.bullets(copyNotes);
+    }
+    List<String> runNotes = runNotes(data);
+    if (!runNotes.isEmpty()) {
+      section.text("Notes from the run:");
+      section.bullets(runNotes);
+    }
+  }
+
+  /**
+   * @return per variant, the rounds the controller was in maintenance mode and each distinct round
+   *         note with the first round it came up in and how often (at most 10 notes per variant)
+   */
+  static List<String> runNotes(RunData data) {
+    List<String> lines = new ArrayList<>();
+    String probe = isSearch(data) ? "probe" : "round";
+    data.rounds.forEach((variant, records) -> {
+      List<Integer> maintenance = new ArrayList<>();
+      Map<String, int[]> notes = new LinkedHashMap<>();
+      for (Map<String, Object> record : records) {
+        int round = ((Number) record.get("round")).intValue();
+        Object flag = data.map(record.get("stats")).get("maintenance");
+        if (flag instanceof Number && ((Number) flag).intValue() > 0) {
+          maintenance.add(round);
+        }
+        for (Object note : data.list(record.get("notes"))) {
+          notes.computeIfAbsent(String.valueOf(note), n -> new int[]{round, 0})[1]++;
+        }
+      }
+      if (!maintenance.isEmpty()) {
+        lines.add(variant + ": in maintenance mode in " + probe + (maintenance.size() > 1 ? "s " : " ")
+            + ranges(maintenance) + "; the controller moves nothing then");
+      }
+      int shown = 0;
+      for (Map.Entry<String, int[]> note : notes.entrySet()) {
+        if (shown++ == 10) {
+          lines.add(variant + ": and " + (notes.size() - 10) + " more distinct note(s) in rounds.jsonl");
+          break;
+        }
+        int[] seen = note.getValue();
+        lines.add(variant + ", " + probe + " " + seen[0] + ": " + note.getKey()
+            + (seen[1] > 1 ? " (" + seen[1] + " times)" : ""));
+      }
+    });
+    return lines;
+  }
+
+  /** @return "1-3, 5" for [1, 2, 3, 5] */
+  static String ranges(List<Integer> numbers) {
+    List<String> parts = new ArrayList<>();
+    for (int i = 0; i < numbers.size(); i++) {
+      int from = numbers.get(i);
+      while (i + 1 < numbers.size() && numbers.get(i + 1) == numbers.get(i) + 1) {
+        i++;
+      }
+      parts.add(from == numbers.get(i) ? String.valueOf(from) : from + "-" + numbers.get(i));
+    }
+    return String.join(", ", parts);
   }
 
   private static void start(ReportContent report, RunData data) {
@@ -178,7 +245,9 @@ public final class ReportBuilder {
     if (variants.isEmpty()) {
       return;
     }
-    Map<String, Object> start = data.map(variants.get(0).get("start"));
+    // The run's own start stats: the cluster before any variant's changes (older runs: the first variant's).
+    Map<String, Object> start = data.summary.get("start") != null ? data.map(data.summary.get("start"))
+        : data.map(variants.get(0).get("start"));
     ReportContent.Table table = new ReportContent.Table("Key", "Capacity (serving)", "Required (all replicas)",
         "Util % (required)", "Top-state util %", "Max host util %", "Max host top-state util %",
         "Skew (all)", "Skew (top state)", "Exposure vs focus")

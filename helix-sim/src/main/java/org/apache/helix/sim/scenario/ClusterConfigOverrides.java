@@ -129,6 +129,31 @@ public final class ClusterConfigOverrides {
     return applied;
   }
 
+  /** @return the overrides with {@code ${focusKey}} in their values replaced by the focus key */
+  public static Map<String, Object> withFocusKey(Map<String, Object> overrides, String focusKey) {
+    Map<String, Object> result = new java.util.LinkedHashMap<>();
+    overrides.forEach((key, value) -> result.put(key, withFocusKey(value, focusKey)));
+    return result;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Object withFocusKey(Object value, String focusKey) {
+    if (value instanceof String) {
+      return ((String) value).replace("${focusKey}", String.valueOf(focusKey));
+    }
+    if (value instanceof List) {
+      List<Object> list = new java.util.ArrayList<>();
+      for (Object item : (List<Object>) value) {
+        list.add(withFocusKey(item, focusKey));
+      }
+      return list;
+    }
+    if (value instanceof Map) {
+      return withFocusKey((Map<String, Object>) value, focusKey);
+    }
+    return value;
+  }
+
   @SuppressWarnings("unchecked")
   public static List<String> strings(Object value) {
     List<String> result = new ArrayList<>();

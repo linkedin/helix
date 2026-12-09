@@ -42,11 +42,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.apache.helix.AccessOption;
+import org.apache.helix.HelixConstants;
 import org.apache.helix.HelixManager;
 import org.apache.helix.HelixManagerFactory;
 import org.apache.helix.InstanceType;
 import org.apache.helix.controller.rebalancer.waged.AssignmentMetadataStore;
 import org.apache.helix.manager.zk.ZKHelixAdmin;
+import org.apache.helix.manager.zk.ZKHelixDataAccessor;
 import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.manager.zk.ZkBucketDataAccessor;
 import org.apache.helix.model.ClusterConfig;
@@ -78,7 +80,8 @@ public class LocalCluster implements AutoCloseable {
   private String _cluster;
   private Process _controller;
   private final Map<String, HelixManager> _participants = new ConcurrentHashMap<>();
-  private final Set<String> _models = new TreeSet<>();
+  /** State model and factory name pairs ("model|factory") every participant registers. */
+  private final Set<String> _factories = new TreeSet<>();
   private long _latency;
   private long _compression = 1;
 
@@ -145,17 +148,53 @@ public class LocalCluster implements AutoCloseable {
         write(entry.getKey(), entry.getValue());
       }
     }
-    _models.addAll(state.getStateModelDefs().keySet());
+    ensureFactories(state);
     _buckets = new ZkBucketDataAccessor(_zkAddress);
-    if (state.getBaseline() != null || state.getBestPossible() != null) {
-      Store store = new Store(_buckets, _cluster);
-      if (state.getBaseline() != null) {
-        store.persistBaseline(Layouts.toAssignments(state.getBaseline()));
-      }
-      if (state.getBestPossible() != null) {
-        store.persistBestPossibleAssignment(Layouts.toAssignments(state.getBestPossible()));
-      }
+    Store store = new Store(_buckets, _cluster);
+    Map<String, Map<String, Map<String, String>>> baseline = state.getBaseline();
+    Map<String, Map<String, Map<String, String>>> best = state.getBestPossible();
+    if (baseline == null && best == null && !state.getWagedIdealStates().isEmpty()) {
+      // Participants start with no current states, so without a saved assignment WAGED would place from
+      // scratch. Start it from the served layout, as the dry run does.
+      Map<String, Map<String, Map<String, String>>> served = state.getServedLayout();
+      served.keySet().retainAll(state.getWagedIdealStates().keySet());
+      baseline = served;
+      best = served;
     }
+    if (baseline != null) {
+      store.persistBaseline(Layouts.toAssignments(baseline));
+    }
+    if (best != null) {
+      store.persistBestPossibleAssignment(Layouts.toAssignments(best));
+    }
+  }
+
+  /**
+   * Registers, on every participant, a state model factory for each state model and factory name the
+   * definition's resources use (and every model under the default name), including resources added
+   * after the participants started.
+   */
+  public synchronized void ensureFactories(ClusterState state) {
+    Set<String> wanted = new TreeSet<>();
+    state.getStateModelDefs().keySet().forEach(model -> wanted.add(model + "|" + HelixConstants.DEFAULT_STATE_MODEL_FACTORY));
+    for (IdealState idealState : state.getSimulatedIdealStates().values()) {
+      String factory = idealState.getStateModelFactoryName();
+      wanted.add(idealState.getStateModelDefRef() + "|"
+          + (factory == null || factory.isEmpty() ? HelixConstants.DEFAULT_STATE_MODEL_FACTORY : factory));
+    }
+    wanted.removeAll(_factories);
+    for (String pair : wanted) {
+      for (HelixManager manager : _participants.values()) {
+        register(manager, pair);
+      }
+      _factories.add(pair);
+    }
+  }
+
+  private void register(HelixManager manager, String pair) {
+    String[] parts = pair.split("\\|", 2);
+    manager.getStateMachineEngine().registerStateModelFactory(parts[0], new SimulatedStateModelFactory(_latency),
+        parts[1]);
   }
 
   /** @return true for znodes the controller reads as configuration and the simulation writes */
@@ -253,7 +292,10 @@ public class LocalCluster implements AutoCloseable {
         "rootLogger.level = error",
         "rootLogger.appenderRef.stdout.ref = STDOUT",
         "logger.rebalanceutil.name = org.apache.helix.util.RebalanceUtil",
-        "logger.rebalanceutil.level = off"), StandardCharsets.UTF_8);
+        "logger.rebalanceutil.level = off",
+        // Instance tag isolation reports the resources it skipped as a warning.
+        "logger.wagedutil.name = org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil",
+        "logger.wagedutil.level = warn"), StandardCharsets.UTF_8);
     String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
     String classpath = conf.toAbsolutePath() + File.pathSeparator + System.getProperty("java.class.path");
     List<String> command = new ArrayList<>();
@@ -309,8 +351,10 @@ public class LocalCluster implements AutoCloseable {
     }
     HelixManager manager = HelixManagerFactory.getZKHelixManager(_cluster, instance, InstanceType.PARTICIPANT,
         _zkAddress);
-    for (String model : _models) {
-      manager.getStateMachineEngine().registerStateModelFactory(model, new SimulatedStateModelFactory(_latency));
+    synchronized (this) {
+      for (String pair : _factories) {
+        register(manager, pair);
+      }
     }
     manager.connect();
     _participants.put(instance, manager);
@@ -340,13 +384,17 @@ public class LocalCluster implements AutoCloseable {
     return sessions;
   }
 
-  /** @return the served layout: current states of live instances */
+  /**
+   * @return the served layout: current states of live instances' sessions, read through Helix's data
+   *         accessor, which merges bucketized current states
+   */
   public Map<String, Map<String, Map<String, String>>> servedLayout() {
     Map<String, Map<String, Map<String, String>>> layout = new TreeMap<>();
+    ZKHelixDataAccessor helix = new ZKHelixDataAccessor(_cluster, _accessor);
     for (Map.Entry<String, String> live : liveSessions().entrySet()) {
-      String parent = "/" + _cluster + "/INSTANCES/" + live.getKey() + "/CURRENTSTATES/" + live.getValue();
-      for (ZNRecord record : _accessor.getChildren(parent, null, 0, 0, 0)) {
-        CurrentState currentState = new CurrentState(record);
+      Map<String, CurrentState> states =
+          helix.getChildValuesMap(helix.keyBuilder().currentStates(live.getKey(), live.getValue()), true);
+      for (CurrentState currentState : states.values()) {
         currentState.getPartitionStateMap().forEach((partition, state) -> {
           if (!"DROPPED".equals(state)) {
             layout.computeIfAbsent(currentState.getResourceName(), k -> new TreeMap<>())

@@ -7,7 +7,7 @@ description: >-
   top-state skewed", "try a constraint weight / preferredScoringKeys change", "kill or disable nodes
   and see where partitions go", "how many nodes can we remove / scale down", "capacity headroom",
   "can the cluster lose a zone (MZ)", or wants a local Helix cluster built from a real one. Sets up a
-  cluster from helix-rest, a Pensieve point-in-time pull, a local folder of copied data, or a spec of
+  cluster from helix-rest, a ZooKeeper dump at a point in time, a local folder of copied data, or a spec of
   nodes/resources/partitions; runs scenario rounds either as a dry run (production controller code in
   process) or on a real local cluster (embedded ZooKeeper, real controller, simulated participants);
   stops on exit criteria (rounds, a condition, a timeout, or a mix), or searches for the most
@@ -21,7 +21,7 @@ allowed-tools: Bash
 The work is done by the `helix-sim` command line (module `helix-sim` in the Helix repo). This
 skill turns a request into a cluster setup and a scenario file, runs the tool, and explains the
 result. Run everything through `scripts/helix-sim` in this skill folder: it finds the Helix repo,
-builds the package on first use, and sets `JAVA_HOME`.
+builds the package on first use and whenever the sources are newer than it, and sets `JAVA_HOME`.
 
 ## Guardrails (always)
 
@@ -29,8 +29,8 @@ builds the package on first use, and sets `JAVA_HOME`.
   binds to localhost only.
 - Captured data contains real host and cluster names. Keep it in the workspace (`~/.helix-sim`, or
   `HELIX_SIM_HOME`). Never copy it into a repository or commit it.
-- Pensieve pulls run where the production ZooKeeper backups are (for example inside a backup pod).
-  That is privileged: get the user's OK for the environment, and never drive their interactive login.
+- Dumps of production ZooKeeper (or its backups) are made with the user's own access and tools. That is
+  privileged: get the user's OK for the environment, and never drive their interactive login.
 - Publish a report (Google Sheet or Doc) only when the user asks.
 
 ## Workflow
@@ -40,14 +40,13 @@ builds the package on first use, and sets `JAVA_HOME`.
      (add `--header 'Name: value'` for auth). The REST source does not read the WAGED baseline and
      best possible yet, so the report flags that the first rounds start from the served layout. A
      REST copy is many requests, not one point in time; the setup summary flags it when the cluster
-     changed during the copy. Then suggest Pensieve, or copying again when the cluster is quiet.
-   - Pensieve (includes the WAGED assignments; set `INCLUDE_INSTANCES=1` when running the script
-     for participant history and current states): generate the pod script with
-     `scripts/helix-sim pensieve-script --cluster <NAME> --time 'YYYY-MM-DD HH:MM:SS' --backup-dir <dir> -o pull.sh`,
-     run it where the backups are (copy the Pensieve jar and the script in, run, copy
-     `/tmp/helix-sim-pull-<NAME>.tgz` back, untar), then
-     `scripts/helix-sim setup --from pensieve --dump <untarred folder>`.
-   - Local folder of copied data (a cluster folder, a Pensieve dump folder, or a legacy single-file
+     changed during the copy. Then suggest a ZooKeeper dump, or copying again when the cluster is quiet.
+   - A ZooKeeper dump (includes the WAGED assignments; one point in time, now or in the past when the
+     user's tooling reads backups): `scripts/helix-sim setup --from zk-dump --dump <folder>`. The folder
+     holds `*.jsonl` znodes (`{"path": ..., "data": ...}` or `"dataBase64"`) and an optional `dump.json`
+     with `cluster`, `capturedAt` and `covers`; the format is in the README. If the user's environment
+     has its own pull tooling or skill that writes this format, use it.
+   - Local folder of copied data (a cluster folder, a ZooKeeper dump folder, or a legacy single-file
      snapshot): `scripts/helix-sim setup --from folder --path <PATH>`.
    - A spec (nodes, resources, partitions, configs) from the user's words: write a spec YAML in the
      workspace (format below), show it, then `scripts/helix-sim setup --from spec --spec <FILE>`.
@@ -110,10 +109,11 @@ take, with the hard constraints that blocked it, such as FAULT_ZONE and NODE_CAP
   `nonServing: window` brings back only those WAGED still assigns replicas to and removes the rest.
 - The search assumes that if removing k fails, removing more fails too; `method: linear` checks every
   step when that matters.
-- If the failure names drain blockers (ERROR replicas on an instance being evacuated), say that the
-  limit is those replicas, not capacity: list them (the report's table has resource, partition and
-  state) and give the answer again once they are reset or dropped, or with a removal list that skips
-  those instances.
+- If the failure names drain blockers (replicas in ERROR, or whose partition has a replica in ERROR, on an
+  instance being evacuated), say that the limit is those replicas, not capacity: list them (the report's
+  table has resource, partition and state) and give the answer again once they are reset or dropped, or
+  with a removal list that skips those instances. SEMI_AUTO and CUSTOMIZED replicas do not hold up an
+  evacuation; `evacuation.operatorPlacedReplicas` says how many the operator must move.
 - Report the hottest instance after the removal and the in-flight peak (an instance holding old and
   new replicas while they move) from the verdict. If the user wants headroom, rerun with
   `search: {reserve: {CU: 10}}`: WAGED then places against 90% of each instance's CU.
@@ -188,7 +188,7 @@ exit:
   until: "skew.top.CU <= 1.10 and missingTopState == 0"
   stableFor: 2                 # consecutive rounds; without until it means "nothing moved"
   failIf: "violations.capacity > 0"
-  minRounds: 4                 # default: the last event's round
+  minRounds: 4                 # first round the streak counts; default: the last event's round
   maxRounds: 30                # without until/stableFor the run is exactly maxRounds rounds and passes;
                                # events or minRounds after it are rejected
   timeout: 20m                 # wall clock
@@ -197,7 +197,8 @@ exit:
 report: {formats: [md, html], stats: [skew.top.CU, moves.topState], perNode: [start, end]}
 ```
 
-Events: `disable`, `enable`, `setOperation {nodes, operation}`, `kill`, `revive`, `restart`,
+Events: `disable`, `enable`, `setOperation {nodes, operation, source}` (source `ADMIN` by default, which
+overrides every other source; `USER` or `AUTOMATION` act as Helix does for those), `kill`, `revive`, `restart`,
 `addNode {count, prefix, zone|zones, capacity, like}`, `removeNode`, `capacity {nodes, set|factor}`,
 `weights {resource, partitions, key, factor|set}`, `addResource {name, partitions, replicas, weights}`,
 `removeResource`, `partitions {resource, count}`, `replicas {resource, count}`, `clusterConfig {...}`,
@@ -207,8 +208,8 @@ Events: `disable`, `enable`, `setOperation {nodes, operation}`, `kill`, `revive`
 Node selectors: a name or list, `all`, `hottest-top:N`, `hottest-all:N`, `random:N`, `zone:<z>`,
 `re:<regex>`, `previously-disabled`, `previously-killed`, the removal orders `mz-balanced:N`,
 `mz-tightest:N`, `mz-single:N`, `least-loaded:N`, `most-loaded:N` (serving instances only), or
-`{pick, count, key, zone, names, pattern}` (without `pick`, `names`, `zone` or `pattern` decides;
-`count` and `key` need a `pick`).
+`{pick, count, key, zone, names, pattern}`: `zone` and `pattern` narrow the instances, then `pick` (default
+`all`) chooses among them; `count` and `key` need a `pick`, and `names` takes no other field.
 
 A scale-down search replaces `events` and `exit` (except `timeout`) with a `search` block:
 
@@ -231,9 +232,10 @@ variants:                      # per variant: searchStrategy, tolerateZoneOutage
 ```
 
 `scaleCapacity` is for clusters whose operator recomputes instance capacity as instances go: before
-each probe removes k instances, the default capacity of `key` becomes max(`min`, floor(`factor` x
-total requirement / instances left)). Without it, a search keeps today's capacity and answers "how
-many can go before anyone resizes?".
+each probe removes k instances, the default capacity of `key` (and that of instances that set their own)
+becomes max(`min`, floor(`factor` x total requirement / instances left)). Without it, a search keeps
+today's capacity and answers "how many can go before anyone resizes?". `nonServing: revive` and `window`
+never revive evacuating, `UNKNOWN` or swapping-in instances.
 
 Strategies: `mz-balanced` (zones kept even), `mz-tightest` (worst case for zones), `mz-flatten` (largest
 zones first: best case for surviving a zone loss when instances can be chosen), `mz-single`,
@@ -242,8 +244,9 @@ zones first: best case for surviving a zone loss when instances can be chosen), 
 `belowMinActive`, `noLiveReplica` (on what the controller serves), `replicasOnNonServing`,
 `zones.serving`, `search.k`, each with `.added` (problems relative to removing nothing, counted per
 instance and per partition), plus `evacuationStuck`, `evacuation.drainBlockers`,
-`inflight.maxUtil.all.K` (utilization of an instance holding its old and new replicas while they move,
-against full capacity) and the stats below. Outage checks also record `outage.maxUtil.top.K`,
+`evacuation.operatorPlacedReplicas`, `inflight.maxUtil.all.K` (utilization of an instance holding its
+old and new replicas while they move, over every evacuation batch, against full capacity) and the stats
+below. Outage checks also record `outage.maxUtil.top.K` (the worst zone with `every`),
 `outage.missingTopState`, `outage.maintenance` and `passes.overwrite`.
 
 Stats usable in conditions (per capacity key K): `skew.top.K`, `skew.all.K` (max/mean of utilization
@@ -253,6 +256,9 @@ over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.a
 `moves.toNonHolder`, `moves.cumulative`, `drift.baseline`, `yardstick.targetKey`,
 `yardstick.misrated`, `missingTopState`, `underReplicated`, `violations.capacity`,
 `passes.global`, `passes.partial`, `rebalanceFailures`, `maintenance`, `round`, `simTime.hours`.
+A comparison with a missing stat is false; an `until` or `failIf` that reads a stat no round reported
+(usually a typo) turns a PASS into an ERROR naming it. Rebalance failures include resources the
+controller computed no assignment for and resources instance tag isolation skipped.
 
 ## Presets
 

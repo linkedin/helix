@@ -90,9 +90,39 @@ public class TestConditionAndExit {
     ExitCriteria.Tracker tracker = exit.new Tracker(0);
     Assert.assertNull(tracker.afterRound(1, stats("x", 1), Collections.emptyList(), 0, 0));
     Assert.assertNull(tracker.afterRound(2, stats("x", 1), Collections.emptyList(), 0, 0));
+    // The streak counts rounds from minRounds on: rounds 3 and 4.
+    Assert.assertNull(tracker.afterRound(3, stats("x", 1), Collections.emptyList(), 0, 0));
+    Verdict verdict = tracker.afterRound(4, stats("x", 1), Collections.emptyList(), 0, 0);
+    Assert.assertEquals(verdict.status, Verdict.Status.PASS);
+    Assert.assertEquals(verdict.round, 4);
+  }
+
+  @Test
+  public void testStreakStartsAtTheLastEvent() {
+    ExitCriteria exit = new ExitCriteria();
+    exit.until = Condition.parse("x == 1");
+    exit.stableFor = 2;
+    // The last event is on round 2: rounds 1 and 2 hold, but only rounds 2 and 3 make the streak.
+    ExitCriteria.Tracker tracker = exit.new Tracker(2);
+    Assert.assertNull(tracker.afterRound(1, stats("x", 1), Collections.emptyList(), 0, 0));
+    Assert.assertNull(tracker.afterRound(2, stats("x", 1), Collections.emptyList(), 0, 0));
     Verdict verdict = tracker.afterRound(3, stats("x", 1), Collections.emptyList(), 0, 0);
     Assert.assertEquals(verdict.status, Verdict.Status.PASS);
     Assert.assertEquals(verdict.round, 3);
+  }
+
+  @Test
+  public void testConstraintWeightsMustBeFiniteAndNotNegative() {
+    for (Object bad : new Object[]{"NaN", "Infinity", -1, "abc"}) {
+      try {
+        org.apache.helix.sim.scenario.ScenarioLoader.weights(Collections.singletonMap("TopState", bad));
+        Assert.fail("Accepted " + bad);
+      } catch (IllegalArgumentException expected) {
+        Assert.assertTrue(expected.getMessage().contains("TopState"), expected.getMessage());
+      }
+    }
+    Assert.assertEquals(org.apache.helix.sim.scenario.ScenarioLoader.weights(Collections.singletonMap("TopState", 0))
+        .get("TopStateMaxCapacityUsageInstanceConstraint"), 0f);
   }
 
   @Test

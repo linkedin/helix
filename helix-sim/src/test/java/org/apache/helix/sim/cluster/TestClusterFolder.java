@@ -83,6 +83,28 @@ public class TestClusterFolder {
   }
 
   @Test
+  public void testFailedRewriteKeepsTheFolder() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-failed-rewrite");
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_W", 3, 1, 3, false));
+    ClusterFolder.write(state, dir);
+    String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));
+    ClusterState broken = state.copy();
+    // Written after the configs: fails part way.
+    broken.put("ZZZ_NOT_A_CLUSTER_ENTRY/x", new org.apache.helix.zookeeper.datamodel.ZNRecord("x"));
+    try {
+      ClusterFolder.write(broken, dir);
+      Assert.fail("Expected a failure");
+    } catch (IllegalArgumentException expected) {
+      // expected
+    }
+    Assert.assertEquals(ClusterFolder.contentHash(ClusterFolder.read(dir)), hash);
+    try (java.util.stream.Stream<Path> siblings = Files.list(dir.getParent())) {
+      Assert.assertTrue(siblings.noneMatch(p -> p.getFileName().toString().startsWith("." + dir.getFileName())),
+          "staging folders are removed");
+    }
+  }
+
+  @Test
   public void testRejectsUnsafeClusterNames() {
     for (String name : new String[]{"../escape", "a/b", "..", ".", "/abs", "a\\b", ""}) {
       try {

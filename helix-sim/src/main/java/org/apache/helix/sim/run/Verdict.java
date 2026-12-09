@@ -43,7 +43,7 @@ public class Verdict {
     return of(Status.ERROR, round, reason);
   }
 
-  private static Verdict of(Status status, int round, String reason) {
+  static Verdict of(Status status, int round, String reason) {
     Verdict verdict = new Verdict();
     verdict.status = status;
     verdict.round = round;
