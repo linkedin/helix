@@ -100,10 +100,11 @@ point skips `CustomizedStateComputationStage`, `TopStateHandoffReportStage` and 
 ExternalView pipeline; this is intended, since a paused cluster dispatches nothing and must not
 write ExternalView. The exact position is validated in the stage-wiring PR.
 
-1. Skip if mode is OFF (nothing else is parsed or touched, so the default is a no-op). A pause
+1. Skip if mode is OFF (only the controller's session is tracked, so the default is a no-op and
+   enabling auto pause later does not start a settle period). A pause
    already present never reaches this stage: `ResourceValidationStage` runs earlier and switches
    to the management pipeline. An open persisted window is not cleared by an operator pause; it
-   restarts after resume because the evaluation gap exceeds 2 minutes. Never evaluate on a disconnected manager or
+   restarts after resume because the evaluation gap exceeds 3 minutes. Never evaluate on a disconnected manager or
    an empty live set; these hard skips are not time-bounded. An empty live set is
    indistinguishable from the controller's own ZooKeeper problem, and with nothing live there is no
    failover to hold back, so a total loss never fires a rule and is intentionally left to
@@ -213,10 +214,11 @@ Derived triggers recompute from ZK-persisted data. Persisted-window triggers
 (`ERROR_PARTITIONS`, `MISSING_TOP_STATE`) store the breach start in
 `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`. While a window is open the controller writes a
 heartbeat once the last write is 60 seconds old. A new controller adopts a stored window only if
-the last evaluation is at most 2 minutes old; otherwise the window restarts. The limit is sized
-for a leader failover, not for the window length, so a longer controller outage cannot make a
-condition look continuous. These writes add ZooKeeper load during an outage and should be
-monitored.
+the last evaluation is at most 3 minutes old; otherwise the window restarts. The limit is sized
+for a leader failover, not for the window length: it covers the old leader's last heartbeat (up
+to 60 seconds), the time to notice that it is gone (about the ZooKeeper session timeout) and the
+new controller's 60 second settle period. A longer controller outage cannot make a condition look
+continuous. These writes add ZooKeeper load during an outage and should be monitored.
 
 - A failed state read, or a failed write that opens or closes a window or changes a latch, aborts
   this pipeline run and schedules a retry. There is no in-memory fallback for an unpersisted window.
@@ -225,7 +227,7 @@ monitored.
   discard the window.
 - Detection runs that are skipped as unhealthy neither write nor clear a window.
 - A new leader reads the stored breach start and re-checks the condition. If the last evaluation
-  is within the 2 minute gap, it can adopt that start; otherwise it starts a new window. A
+  is within the 3 minute gap, it can adopt that start; otherwise it starts a new window. A
   condition that cleared and returned within that gap can still be counted as continuously
   breached, even for an `ALL` rule combining a derived trigger.
 - Clock skew: the stored start is a wall-clock time written by one leader and read by another.
