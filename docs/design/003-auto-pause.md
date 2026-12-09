@@ -103,9 +103,12 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 1. Skip if mode is OFF (only the controller's session is tracked, so the default is a no-op and
    enabling auto pause later does not start a settle period). A pause
    already present never reaches this stage: `ResourceValidationStage` runs earlier and switches
-   to the management pipeline. An open persisted window is not cleared by an operator pause; it
-   restarts after resume because the evaluation gap exceeds 3 minutes. Never evaluate on a disconnected manager or
-   an empty live set; these hard skips are not time-bounded. An empty live set is
+   to the management pipeline. An open persisted window is not cleared by an operator pause. If
+   the pause lasts longer than the 3 minute evaluation gap the window restarts after resume;
+   after a shorter pause it is adopted and continues, so it can count time from before the pause.
+   That is accepted: the condition was breached when the pause began and is checked again on
+   resume.
+   Never evaluate on a disconnected manager or an empty live set; these hard skips are not time-bounded. An empty live set is
    indistinguishable from the controller's own ZooKeeper problem, and with nothing live there is no
    failover to hold back, so a total loss never fires a rule and is intentionally left to
    operators and alerting on the skipped-unhealthy counter. On first evaluation or a session
@@ -130,12 +133,41 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
      A retry is scheduled. This only prevents dispatch in that run; a failed write does not create
      a durable pause and cannot guarantee protection across a controller restart. Alert on repeated
      write failures. If a transaction response is ambiguous, read back the pause before retrying.
-   The controller checks leadership and session before evaluation and again before firing. Those
-   checks are not an atomic leadership fence on the transaction; a leadership change between the
-   final check and the write remains a race. This design accepts that a former leader may
-   unnecessarily pause the cluster in that case; an operator must resume it.
+   The controller checks leadership and session before evaluation and again before firing. The
+   transaction also requires the controller LEADER znode to be unchanged since it was read just
+   before the write, so a controller whose leader node was removed cannot write a pause. In normal
+   operation the LEADER znode is ephemeral and disappears only when its owner's session ends, after
+   which ZooKeeper rejects that controller's writes; the remaining race needs the node to be
+   removed and re-created by hand while the old session is alive (a re-created node starts at
+   version 0 again, so the version check does not catch it). This design accepts that a former
+   leader may then pause the cluster unnecessarily; an operator must resume it.
 5. If a condition is pending or a rule remains latched after resume, `scheduleOnDemandPipeline`
    requests another evaluation, at most 10 seconds later, even without cluster events.
+
+### Timing constants
+
+None of these is configurable except through each trigger's `durationMs` and `windowMs`.
+
+| Value | Purpose |
+|---|---|
+| 60 s | Settle period: no evaluation after the controller's session changes, including its first run |
+| 5 min | Longest continuous skipping after repeated session changes; after that it evaluates anyway |
+| 10 s | Longest interval between re-evaluations while a window is pending or a rule is latched |
+| 60 s | Heartbeat: `LAST_EVALUATED_MS` is refreshed this often while a persisted window is open |
+| 3 min | Longest age of the last evaluation for which a new controller adopts a persisted window |
+| 30 s | Cache of the session history reads used by `SESSION_CHURN` |
+| 5 min | Floor for `STUCK_TRANSITIONS` `durationMs` |
+| largest `durationMs` or `windowMs` of a rule's triggers, at least 10 s, at least 5 min with `STUCK_TRANSITIONS` | Clear period before a latched rule can fire again |
+
+Worst cases:
+
+- After a controller failover, a rule whose instances have already been offline longer than its
+  `durationMs` can fire about when the new controller's settle period ends: roughly 60 seconds
+  after it starts evaluating, plus the time ZooKeeper takes to notice the old leader is gone
+  (about the session timeout, 30 seconds by default). A persisted window that is not adopted
+  needs its full `durationMs` again, counted from the end of the settle period.
+- After a resume, a latched rule can fire again only once its condition has been clear for the
+  clear period.
 
 ### Triggers (built in)
 
@@ -148,8 +180,10 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs`; resources that are disabled or have no ideal state are not counted | persisted |
 
-Instances without a known offline timestamp do not count toward `DOWN_INSTANCES` or `FAST_LOSS`
-firing, because their outage age is unknown; they still count as down for latch recovery.
+Instances without a known offline timestamp, for example instances that are live but disabled,
+are in the `DOWN_INSTANCES` population but do not count toward `DOWN_INSTANCES` or `FAST_LOSS`
+firing, because their outage age is unknown. They do not count for latch recovery either, so a
+batch of disabled instances cannot keep a latch from releasing.
 
 `AutoPauseTrigger` and its registry are internal extension points. Customer registration and
 deployment of custom implementations are not supported by the standard controller in this version.
@@ -196,6 +230,10 @@ session starts per instance within `windowMs`, regardless of the current online 
 source is the participant-written session history (`ParticipantHistory` online timestamps, capped
 at 20 entries per instance). This is best effort and can undercount, because a participant's
 write on reconnect can itself fail during the outage. There is no controller-side source in v1.
+An alternative is to count session id changes per live instance in the controller's memory, which
+needs no ZooKeeper read and does not depend on the participant's write. It is not used because the
+counts are lost on a leader change and flaps between two cache refreshes are missed; it could be
+added later as the primary source, with `ParticipantHistory` as the cross-check after a failover.
 It writes no state but needs one ZooKeeper read per instance: the reads are batched, cached for
 30 seconds, and performed only when a rule references `SESSION_CHURN`. `minLosses` defaults to 5
 and must be within 1..20 (otherwise the trigger is OFF); `windowMs` is required. It is subject to
@@ -268,7 +306,7 @@ outage would match the same rule again and undo the resume. To prevent this:
 
 `ClusterConfig` fields: `AUTO_PAUSE_MODE` (default `OFF`), map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs, minLosses`; percent and
 count must both hold if both set) and `AUTO_PAUSE_RULE.<name>` (`mode, operator, triggers`).
-Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 3m)`.
+Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 5m)`.
 
 For 100 routable instances, `DOWN_INSTANCES` with `count=20,durationMs=300000` fires when 20
 instances have **each** been down for five minutes. `FAST_LOSS` with
@@ -356,7 +394,8 @@ all windows and latches clear.
 ## Testing Strategy
 
 Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close,
-adoption and maximum evaluation gap), `SESSION_CHURN` with flapping instances, metric values and bad config.
+a heartbeat every 60 seconds while a window is open, a heartbeat-only write failure being
+non-fatal, adoption, and adoption refused when the last evaluation is more than 3 minutes old), `SESSION_CHURN` with flapping instances, metric values and bad config.
 ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not. Escalation test: the cluster
 enters auto maintenance at the `MAX_OFFLINE_INSTANCES_ALLOWED` limit, then auto pause fires when
 its stricter threshold is held for its window, while the maintenance signal stays in place.
@@ -383,5 +422,5 @@ Auto pause never resumes by itself. Before `enableCluster(true)`:
    existing throttling (for example `StateTransitionThrottleConfig` limits on recovery and load
    balance transitions) is set conservatively, so the burst is spread out. Where possible, resume
    in stages by raising the limits gradually.
-5. After resume, the rule that fired stays latched until its condition clears (see Resume and
-   re-arm), so it will not immediately pause the cluster again.
+5. After resume, every rule that was breached when the pause fired stays latched until its
+   condition clears (see Resume and re-arm), so it will not immediately pause the cluster again.
