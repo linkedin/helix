@@ -254,8 +254,7 @@ outage would match the same rule again and undo the resume. To prevent this:
 
 ## API Changes
 
-`ClusterConfig` fields: `AUTO_PAUSE_MODE`, `AUTO_PAUSE_OBSERVABILITY_READY` (default `false`),
-map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs, minLosses`; percent and
+`ClusterConfig` fields: `AUTO_PAUSE_MODE` (default `OFF`), map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs, minLosses`; percent and
 count must both hold if both set) and `AUTO_PAUSE_RULE.<name>` (`mode, operator, triggers`).
 Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 3m)`.
 
@@ -264,14 +263,12 @@ instances have **each** been down for five minutes. `FAST_LOSS` with
 `count=20,windowMs=300000` fires when 20 instances went down within the last five minutes and
 are still down. These are different policies.
 
-For example, the following `ClusterConfig` ZNRecord enables the sustained-loss policy after
-the observability prerequisite is satisfied:
+For example, the following `ClusterConfig` ZNRecord enables the sustained-loss policy:
 
 ```json
 {
   "simpleFields": {
-    "AUTO_PAUSE_MODE": "ENFORCE",
-    "AUTO_PAUSE_OBSERVABILITY_READY": "true"
+    "AUTO_PAUSE_MODE": "ENFORCE"
   },
   "mapFields": {
     "AUTO_PAUSE_TRIGGER.DOWN_INSTANCES": {
@@ -306,10 +303,8 @@ Metrics (`ClusterStatusMonitor`, next to the existing paused gauge): see Observa
 
 ## Observability
 
-Required before any cluster turns on ENFORCE (not a follow-up). Set
-`AUTO_PAUSE_OBSERVABILITY_READY=true` only after deploying REST and confirming that metrics are
-available to operators. If this acknowledgment is false or the controller cannot register its
-metrics, enforcement is blocked and firings are logged instead.
+Operators should have these in place before moving a cluster from LOG_ONLY to ENFORCE.
+The controller does not check this; ENFORCE pauses as soon as it is configured.
 
 - **Auto vs operator pause:** an `AutoPaused` gauge (0/1) next to the existing paused gauge, plus
   `autoTriggered` and `autoPauseReason` in the REST cluster info.
@@ -338,7 +333,7 @@ all windows and latches clear.
 3. Stage wiring: `helix-core/src/main/java/org/apache/helix/controller/stages/AutoPauseDetectionStage.java`
    and `controller/GenericHelixController.java` (helix-core).
    `mvn test -pl helix-core -am -Dtest=TestAutoPauseDetectionStage,TestAutoPauseIntegration -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
-4. Observability (helix-core and helix-rest; required before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
+4. Observability (helix-core and helix-rest; recommended before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
    `autoPauseReason`, per-rule value-ratio and window-progress gauges, and the counters in
    `helix-core/src/main/java/org/apache/helix/monitoring/mbeans/ClusterStatusMonitor.java`.
    `mvn test -pl helix-core -am -Dtest=TestClusterStatusMonitor -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
@@ -359,7 +354,8 @@ restart and resume, NEW versus READ messages, and scheduled retry.
 ## Rollout Plan
 
 OFF (default) -> LOG_ONLY, tune thresholds using logs and the near-firing gauges -> ENFORCE per
-rule. No cluster moves to ENFORCE until the observability items (implementation step 4) exist.
+rule. Before moving a cluster to ENFORCE, confirm the observability items (implementation step 4) are
+deployed and alerting.
 
 ### Resume runbook
 
