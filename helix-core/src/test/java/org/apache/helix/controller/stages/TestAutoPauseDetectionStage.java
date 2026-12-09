@@ -1,0 +1,88 @@
+package org.apache.helix.controller.stages;
+
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import org.apache.helix.HelixManager;
+import org.apache.helix.model.IdealState;
+import org.apache.helix.model.Message;
+import org.apache.helix.task.TaskConstants;
+import org.testng.Assert;
+import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.*;
+
+public class TestAutoPauseDetectionStage {
+  @Test
+  public void testOnlyEnabledResourcesWithIdealStateAreCounted() {
+    IdealState enabled = new IdealState("enabled");
+    IdealState disabled = new IdealState("disabled");
+    disabled.enable(false);
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedResource(enabled));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(disabled));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(null));
+  }
+
+  @Test
+  public void testSessionTrackedWhileOffAvoidsSettleWhenEnabled() {
+    AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
+    ClusterEvent event = new ClusterEvent("autoPauseEnable", ClusterEventType.OnDemandRebalance);
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.getSessionId()).thenReturn("session0");
+    stage.trackSession(manager, 0);
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 10 * 60_000));
+
+    when(manager.getSessionId()).thenReturn("session1");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 10 * 60_000 + 1));
+  }
+
+  @Test
+  public void testSessionSkipBoundAndReset() {
+    AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
+    ClusterEvent event = new ClusterEvent("autoPauseSessionGuard", ClusterEventType.OnDemandRebalance);
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.getSessionId()).thenReturn("session0");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000));
+    for (int i = 1; i < 6; i++) {
+      when(manager.getSessionId()).thenReturn("session" + i);
+      Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000 + i * 50_000));
+    }
+    when(manager.getSessionId()).thenReturn("session6");
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 301_000));
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 361_000));
+    when(manager.getSessionId()).thenReturn("session7");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 361_001));
+  }
+
+  @Test
+  public void testOnlyReadNonTaskTransitionsAreEligible() {
+    Message message = new Message(Message.MessageType.STATE_TRANSITION, "message");
+    message.setCreateTimeStamp(1L);
+    message.setStateModelDef("MasterSlave");
+    message.setMsgState(Message.MessageState.NEW);
+    Assert.assertFalse(AutoPauseDetectionStage.isReadTransition(message));
+
+    message.setMsgState(Message.MessageState.READ);
+    Assert.assertFalse(AutoPauseDetectionStage.isReadTransition(message));
+    message.setReadTimeStamp(2L);
+    Assert.assertTrue(AutoPauseDetectionStage.isReadTransition(message));
+    message.setStateModelDef(TaskConstants.STATE_MODEL_NAME);
+    Assert.assertFalse(AutoPauseDetectionStage.isReadTransition(message));
+  }
+}

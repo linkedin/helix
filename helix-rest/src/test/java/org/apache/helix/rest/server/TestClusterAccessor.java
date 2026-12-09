@@ -96,6 +96,41 @@ public class TestClusterAccessor extends AbstractTestClass {
   }
 
   @Test
+  public void testClusterInfoShowsAutoPauseReason() throws Exception {
+    String cluster = "TestAutoPauseClusterInfo";
+    _gSetupTool.addCluster(cluster, true);
+    HelixDataAccessor accessor =
+        new ZKHelixDataAccessor(cluster, new ZkBaseDataAccessor<>(_gZkClient));
+    try {
+      JsonNode response = OBJECT_MAPPER.readTree(
+          get("clusters/" + cluster, null, Response.Status.OK.getStatusCode(), true));
+      Assert.assertFalse(response.get("paused").asBoolean());
+      Assert.assertFalse(response.get("autoTriggered").asBoolean());
+      Assert.assertFalse(response.has("autoPauseReason"));
+
+      Assert.assertTrue(accessor.createPause(new PauseSignal()));
+      response = OBJECT_MAPPER.readTree(
+          get("clusters/" + cluster, null, Response.Status.OK.getStatusCode(), true));
+      Assert.assertTrue(response.get("paused").asBoolean());
+      Assert.assertFalse(response.get("autoTriggered").asBoolean());
+      Assert.assertFalse(response.has("autoPauseReason"));
+      Assert.assertTrue(accessor.removeProperty(accessor.keyBuilder().pause()));
+
+      PauseSignal pause = new PauseSignal();
+      pause.setAutoTriggered(true);
+      pause.setAutoPauseReason("mass_loss");
+      Assert.assertTrue(accessor.createPause(pause));
+      response = OBJECT_MAPPER.readTree(
+          get("clusters/" + cluster, null, Response.Status.OK.getStatusCode(), true));
+      Assert.assertTrue(response.get("paused").asBoolean());
+      Assert.assertTrue(response.get("autoTriggered").asBoolean());
+      Assert.assertEquals(response.get("autoPauseReason").asText(), "mass_loss");
+    } finally {
+      _gSetupTool.getClusterManagementTool().dropCluster(cluster);
+    }
+  }
+
+  @Test
   public void testRetiredClusterConfigWriteGuard() throws IOException {
     String cluster = "RetiredClusterConfigWriteGuard";
     String retiredKey = "ERROR_PARTITION_THRESHOLD_FOR_LOAD_BALANCE";

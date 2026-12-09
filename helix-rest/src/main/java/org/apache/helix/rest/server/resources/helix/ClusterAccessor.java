@@ -71,6 +71,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
 import org.apache.helix.model.MaintenanceSignal;
 import org.apache.helix.model.Message;
+import org.apache.helix.model.PauseSignal;
 import org.apache.helix.model.RESTConfig;
 import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.model.builder.HelixConfigScopeBuilder;
@@ -107,6 +108,8 @@ public class ClusterAccessor extends AbstractHelixResource {
     liveInstances,
     resources,
     paused,
+    autoTriggered,
+    autoPauseReason,
     maintenance,
     messages,
     stateModelDefinitions,
@@ -158,6 +161,12 @@ public class ClusterAccessor extends AbstractHelixResource {
     boolean paused = dataAccessor.getBaseDataAccessor()
         .exists(keyBuilder.pause().getPath(), AccessOption.PERSISTENT);
     clusterInfo.put(ClusterProperties.paused.name(), paused);
+    PauseSignal pauseSignal = paused ? dataAccessor.getProperty(keyBuilder.pause()) : null;
+    clusterInfo.put(ClusterProperties.autoTriggered.name(),
+        pauseSignal != null && pauseSignal.isAutoTriggered());
+    if (pauseSignal != null && pauseSignal.getAutoPauseReason() != null) {
+      clusterInfo.put(ClusterProperties.autoPauseReason.name(), pauseSignal.getAutoPauseReason());
+    }
     boolean maintenance = getHelixAdmin().isInMaintenanceMode(clusterId);
     clusterInfo.put(ClusterProperties.maintenance.name(), maintenance);
 
