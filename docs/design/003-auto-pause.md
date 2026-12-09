@@ -31,7 +31,8 @@ partitions in ERROR, partitions without a top state). When a rule fires, the con
 before dispatching further state transitions, so operators can investigate first.
 
 The mechanism is generic: signals, thresholds and mode (OFF / LOG_ONLY / ENFORCE) are defined in
-`ClusterConfig`, and custom triggers can be plugged in. It is OFF by default and never overrides an
+`ClusterConfig`. The trigger interface is an extension point, not yet a customer plug-in mechanism.
+It is OFF by default and never overrides an
 existing operator pause or freeze.
 
 ## Problem Statement
@@ -92,38 +93,40 @@ flowchart LR
 ```
 
 `AutoPauseDetectionStage` (package `org.apache.helix.controller.stages`) runs after
-`CurrentStateComputationStage`, as the last stage of the shared preprocessing pipeline and before
+`CurrentStateComputationStage`, in the shared preprocessing pipeline and before
 `BestPossibleStateCalcStage`. It must run after current states are computed (the signals depend on
 them) and before any transition is computed. Switching to the management-mode pipeline at this
 point skips `CustomizedStateComputationStage`, `TopStateHandoffReportStage` and the event's
 ExternalView pipeline; this is intended, since a paused cluster dispatches nothing and must not
 write ExternalView. The exact position is validated in the stage-wiring PR.
 
-1. Skip if mode is OFF, a pause already exists (detector state is cleared), or controller data is
-   unhealthy. Unhealthy means the manager is disconnected, there are no live instances, the
-   controller's ZK session id changed within the last 60 seconds (session expiry or a new
-   controller instance; the first run of a controller instance counts as a change because its
-   cache was just loaded), or the ParticipantHistory read needed by `SESSION_CHURN` failed. The
-   stage can observe the session id only; it cannot observe leadership changes or cache refresh
-   age, so those are not used. The pipeline is event driven, so no refresh interval exists to
-   compare against. A skip schedules an on-demand run for when the settle period ends. Skipping
-   is bounded to 5 minutes of continuous skipping, after which detection resumes. Trade-off:
-   during ZK flapping, detection can be delayed by up to that bound. While data is unhealthy,
-   open breach windows are not advanced or discarded by this run. Each skip increments the
-   `AutoPauseSkippedUnhealthy` counter; alert on it staying non-zero, since it means detection
-   is blind.
+1. Skip if mode is OFF or a pause already exists. Never evaluate on a disconnected manager or
+   an empty live set; these hard skips are not time-bounded. On first evaluation or a session
+   change, wait 60 seconds for the view to settle. Repeated session-change skips are bounded to
+   five minutes per controller instance when connected and the live set is non-empty; a restart
+   resets that bound. Evaluating after the bound risks using an incomplete view.
+   If a `SESSION_CHURN` history read fails, that signal is unknown, not healthy. Other rules
+   can still fire from known signals; unknown data cannot clear a latch. Retry the failed read.
+   Count skipped or unavailable observations and alert on counter increases over a time window.
 2. Build an `AutoPauseSnapshot` from the cache. Partition statistics are computed only if a
    referenced trigger needs them.
 3. `AutoPauseDetector` (a pure function) evaluates triggers, then rules.
-4. LOG_ONLY: log once per episode. ENFORCE: `PauseAction` creates the `PauseSignal` atomically
-   (`createPause`, fails if one exists), clears detector state, and switches pipeline. The
-   ENFORCE path must not add ZooKeeper load:
+4. LOG_ONLY: log once per episode. ENFORCE: create `PauseSignal` and update `LATCHED_RULES` in
+   a single ZooKeeper `multi` transaction, preserving prior latches. An existing pause is never
+   overwritten. Switch to the management pipeline after the transaction succeeds or an existing
+   pause is observed. In-flight transitions are not cancelled and can complete while paused:
    - Auto pause does **not** set `CANCEL_PENDING_ST`. Cancelling writes one cancellation message
      per pending transition, which is exactly the load this design avoids.
    - If the pause write fails, the run is aborted and **no** transitions are sent (fail closed).
-     It is retried on the next run. The fallback is never "send transitions anyway".
-5. If a condition is pending, `scheduleOnDemandPipeline` is called so evaluation happens when the
-   window elapses even without cluster events.
+     A retry is scheduled. This only prevents dispatch in that run; a failed write does not create
+     a durable pause and cannot guarantee protection across a controller restart. Alert on repeated
+     write failures. If a transaction response is ambiguous, read back the pause before retrying.
+   The controller checks leadership and session before evaluation and again before firing. Those
+   checks are not an atomic leadership fence on the transaction; a leadership change between the
+   final check and the write remains a race. This design accepts that a former leader may
+   unnecessarily pause the cluster in that case; an operator must resume it.
+5. If a condition is pending or a rule remains latched after resume, `scheduleOnDemandPipeline`
+   requests another evaluation, at most 10 seconds later, even without cluster events.
 
 ### Triggers (built in)
 
@@ -136,10 +139,15 @@ write ExternalView. The exact position is validated in the stage-wiring PR.
 | `ERROR_PARTITIONS` | % of partitions with a replica in ERROR for `durationMs` | persisted |
 | `MISSING_TOP_STATE` | % of partitions without a top-state replica for `durationMs` | persisted |
 
-Custom triggers implement `AutoPauseTrigger` and register in `AutoPauseTriggerRegistry`.
+Instances without a known offline timestamp do not count toward `DOWN_INSTANCES` or `FAST_LOSS`
+firing, because their outage age is unknown; they still count as down for latch recovery.
 
-`STUCK_TRANSITIONS` counts a live instance only when its oldest pending state transition message
-is **read** by the participant (delivered, not still NEW) and older than `durationMs`. It
+`AutoPauseTrigger` and its registry are internal extension points. Customer registration and
+deployment of custom implementations are not supported by the standard controller in this version.
+
+`STUCK_TRANSITIONS` counts a live instance only when its oldest participant-**read** pending state
+transition message has been in READ for at least `durationMs`, measured from `READ_TIMESTAMP`.
+NEW messages and READ messages without a usable read timestamp are excluded. It
 excludes task-framework messages. Throttled messages are never written to ZooKeeper, so they are
 not visible to this trigger at all. Because a long legitimate transition (a large bootstrap) is
 indistinguishable from a hung one, `durationMs` has a floor of 5 minutes: smaller values are
@@ -152,9 +160,10 @@ Interaction with other mechanisms:
 
 - `MAX_OFFLINE_INSTANCES_ALLOWED` auto maintenance: maintenance is the early response and auto
   pause is the escalation. Auto maintenance enters on the first pipeline run where the count
-  exceeds its limit, with no duration. A windowed pause rule (`durationMs` > 0) cannot fire on
-  that run, so maintenance is entered first. Detection is not gated on maintenance (this stage
-  checks only for a `PAUSE` signal), so it keeps running, and pause fires once its own threshold
+  exceeds its limit, with no duration. Maintenance normally enters first when the controller
+  observes the incident as it develops. If instances have already been offline for the whole
+  pause duration on the first evaluation, pause can fire first. Detection is not gated on
+  maintenance (this stage checks only for a `PAUSE` signal), so it keeps running, and pause fires once its own threshold
   is held for its window. Example: maintenance at more than 10 instances unable to take ONLINE
   replicas, and an auto pause rule at 20 instances down for 5 minutes.
   - Pause thresholds should be stricter than the maintenance limit, so that pause is reached
@@ -173,7 +182,7 @@ Interaction with other mechanisms:
 
 Flapping: ZooKeeper trouble often makes participants lose and regain sessions rather than go
 cleanly offline. `DOWN_INSTANCES` and `FAST_LOSS` count only instances that are offline, so pure
-flapping may never breach them. `SESSION_CHURN` targets this directly: it counts repeated session
+flapping may never breach them. `SESSION_CHURN` targets this directly: it counts repeated
 session starts per instance within `windowMs`, regardless of the current online state. Its data
 source is the participant-written session history (`ParticipantHistory` online timestamps, capped
 at 20 entries per instance). This is best effort and can undercount, because a participant's
@@ -194,25 +203,19 @@ Unparseable settings turn the trigger/rule OFF.
 
 Derived triggers recompute from ZK-persisted data. Persisted-window triggers
 (`ERROR_PARTITIONS`, `MISSING_TOP_STATE`) store the breach start in
-`/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` and write **only on change**: once when a breach opens and
-once when it clears. There is no heartbeat, so detection adds no ZooKeeper writes while a window
-is merely open, which matters because mass loss already causes a burst of `ParticipantHistory`
-writes (`BaseControllerDataProvider#updateOfflineInstanceHistory`) while ZooKeeper is struggling.
-That is at most two small writes per breach episode.
+`/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`. While a window is open the controller writes a
+heartbeat at least every quarter of the maximum evaluation gap when evaluations occur. The gap
+is the greater of 60 seconds and twice the longest referenced duration. If the last evaluation
+is older than the gap, the persisted window restarts. These writes add ZooKeeper load during
+an outage and should be monitored.
 
-- Write failures are best-effort: they are logged, never abort the pipeline and never block a
-  pause. The window then lives in memory only, so a leader change restarts it. This can only delay
-  a pause, never cause one.
+- A failed state read or write aborts this pipeline run and schedules a retry. There is no
+  in-memory fallback for an unpersisted window.
 - Detection runs that are skipped as unhealthy neither write nor clear a window.
-- A new leader reads the stored breach start and re-checks the condition on its first healthy
-  run. If the condition no longer holds, the start is discarded; if it holds, the start is adopted.
-  Adopted starts older than `3 x durationMs` are ignored and the window restarts, so a stale entry
-  (the old leader died before recording that the condition cleared, and it returned much later)
-  cannot cause an immediate pause. Adoption is logged.
-- Residual risk: if the condition cleared and returned while no leader was watching, an adopted
-  window can overcount by up to the cap, so a pause may come earlier than `durationMs`. A rule
-  that combines a persisted trigger with a derived one using `ALL` is not exposed to this,
-  because the derived trigger needs its own full duration. This is the recommended pattern.
+- A new leader reads the stored breach start and re-checks the condition. If the last evaluation
+  is within the allowed gap, it can adopt that start; otherwise it starts a new window. There is
+  no 3x age cap. A condition that cleared and returned between observations can still be counted
+  as continuously breached, even for an `ALL` rule combining a derived trigger.
 - Clock skew: the stored start is a wall-clock time written by one leader and read by another.
   Windows are minutes long and controller clocks are assumed NTP-synced to within seconds, so
   skew is negligible.
@@ -222,17 +225,22 @@ That is at most two small writes per breach episode.
 Derived triggers recompute from ZooKeeper history, so after `enableCluster(true)` an ongoing
 outage would match the same rule again and undo the resume. To prevent this:
 
-- When a rule fires, every enforced rule that is breached at that moment is latched: its name is
-  recorded in `LATCHED_RULES` in `AUTO_PAUSE_STATE`. The pause is written first, then the latch
-  (a few ZooKeeper writes during the outage, both best effort after the pause). The controller
-  retries a failed latch write on its next run. If the latch is never written, the only effect is
-  that a resume during the same outage pauses again, which is the safe direction. Auto pause
-  never creates a latch without a pause.
-- A latched rule cannot fire again until its condition has been false continuously for the clear
-  period: the largest `durationMs` or `windowMs` among its triggers (at least 10 seconds).
+- When a rule fires, all enforced rules breached at that moment are written to `LATCHED_RULES`
+  atomically with the pause. The state update is version-checked so it does not overwrite
+  concurrent latch changes. If a firing rule is already latched when the transaction is prepared,
+  the decision is stale and the controller retries evaluation rather than re-pausing after resume.
+- A latched rule cannot fire again until its underlying condition has been clear across healthy
+  observations for the clear
+  period: the largest `durationMs` or `windowMs` among its triggers (at least 10 seconds, and at
+  least five minutes when `STUCK_TRANSITIONS` is used).
   Clearing earlier would let derived triggers, which are computed from offline timestamps,
-  re-fire immediately. A breach during the clear period resets it. A rule that is removed or
-  switched OFF in config loses its latch. The latch survives restarts and leader changes because
+  re-fire immediately. A returning condition, unhealthy observation, long evaluation gap, session
+  change, or observed leader change resets the clear period. For `FAST_LOSS`, recovery additionally
+  requires the current down count to fall below the configured threshold; an expired loss window
+  alone is not recovery. For `STUCK_TRANSITIONS`, pending READ messages count toward the recovery
+  check even before their ages reach the firing threshold; this can delay re-arming during normal
+  transition activity. A removed or switched-OFF rule loses its latch on evaluation.
+  The latch survives restarts and leader changes because
   it is persisted, and is never cleared by pause or resume itself.
 - Other rules that were not latched are unaffected, so a new, different failure can still pause
   the cluster.
@@ -244,10 +252,48 @@ outage would match the same rule again and undo the resume. To prevent this:
 
 ## API Changes
 
-`ClusterConfig` fields: `AUTO_PAUSE_MODE`,
+`ClusterConfig` fields: `AUTO_PAUSE_MODE`, `AUTO_PAUSE_OBSERVABILITY_READY` (default `false`),
 map fields `AUTO_PAUSE_TRIGGER.<name>` (`mode, percent, count, durationMs, windowMs, minLosses`; percent and
 count must both hold if both set) and `AUTO_PAUSE_RULE.<name>` (`mode, operator, triggers`).
 Example: `dependency_outage = ALL(DOWN_INSTANCES >= 10% for 2m, STUCK_TRANSITIONS >= 5% for 3m)`.
+
+For 100 routable instances, `DOWN_INSTANCES` with `count=20,durationMs=300000` fires when 20
+instances have **each** been down for five minutes. `FAST_LOSS` with
+`count=20,windowMs=300000` fires when 20 instances went down within the last five minutes and
+are still down. These are different policies.
+
+For example, the following `ClusterConfig` ZNRecord enables the sustained-loss policy after
+the observability prerequisite is satisfied:
+
+```json
+{
+  "simpleFields": {
+    "AUTO_PAUSE_MODE": "ENFORCE",
+    "AUTO_PAUSE_OBSERVABILITY_READY": "true"
+  },
+  "mapFields": {
+    "AUTO_PAUSE_TRIGGER.DOWN_INSTANCES": {
+      "mode": "ENFORCE",
+      "count": "20",
+      "durationMs": "300000"
+    },
+    "AUTO_PAUSE_RULE.sustained_loss": {
+      "mode": "ENFORCE",
+      "operator": "ANY",
+      "triggers": "DOWN_INSTANCES"
+    }
+  }
+}
+```
+
+For the recent-loss policy instead, use `AUTO_PAUSE_TRIGGER.FAST_LOSS` with `count=20` and
+`windowMs=300000`, and reference `FAST_LOSS` from the rule. `DOWN_INSTANCES` and `FAST_LOSS`
+use the number of routable configured instances as their percentage denominator;
+`STUCK_TRANSITIONS` uses enabled live instances, and partition signals use the computed partition
+count. A zero denominator does not breach. Percent must be finite and between 0 and 100; count
+must be positive; durations and windows must be non-negative. `FAST_LOSS` and `SESSION_CHURN`
+require a positive `windowMs`. Invalid settings turn the trigger OFF.
+Unknown triggers and invalid enabled trigger or rule settings are logged by the controller.
 
 `PauseSignal` gains `AUTO_TRIGGERED` and `AUTO_PAUSE_REASON`.
 
@@ -258,43 +304,54 @@ Metrics (`ClusterStatusMonitor`, next to the existing paused gauge): see Observa
 
 ## Observability
 
-Required before any cluster turns on ENFORCE (not a follow-up):
+Required before any cluster turns on ENFORCE (not a follow-up). Set
+`AUTO_PAUSE_OBSERVABILITY_READY=true` only after deploying REST and confirming that metrics are
+available to operators. If this acknowledgment is false or the controller cannot register its
+metrics, enforcement is blocked and firings are logged instead.
 
 - **Auto vs operator pause:** an `AutoPaused` gauge (0/1) next to the existing paused gauge, plus
   `autoTriggered` and `autoPauseReason` in the REST cluster info.
 - **Rule close to firing**, per rule and per trigger, so LOG_ONLY tuning has data:
-  - value ratio: the highest observed value divided by its threshold (1.0 or above means the
-    threshold is reached);
-  - window progress: how long the condition has held divided by `durationMs`.
+  - value ratio: observed count or percentage divided by its threshold. If both are configured,
+    the lower ratio is reported because both must hold. 1.0 or above means the threshold is reached;
+  - window progress: the fraction of the configured duration observed (capped at 1.0). A value
+    of -1 means unavailable or not meaningful. These are exposed per rule and trigger.
 - **Counters:** would-have-fired (LOG_ONLY), auto pauses triggered (ENFORCE), and detection runs
-  skipped because controller data was unhealthy.
+  skipped because controller data was unhealthy, plus state or pause write failures.
 
 ## Data / State Changes
 
 New znode `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE` (`AutoPauseState`): `BREACH_SINCE` map and
-`LATCHED_RULES` (rule name to the time its condition first became false, 0 while still true).
-Absent when no window is open and no rule is latched.
+`LATCHED_RULES` (rule name to the time its underlying condition first appeared clear, 0 while
+not clear), and `LAST_EVALUATED_MS` for the evaluation gap. The state node may remain after
+all windows and latches clear.
 
 ## Implementation Plan
 
-1. Model/config: `ClusterConfig`, `PauseSignal`, `AutoPauseState`, `PropertyType`,
-   `PropertyPathBuilder`, `PropertyKey` (helix-core). `mvn test -pl helix-core -Dtest=TestClusterConfig`
-2. Framework: `org.apache.helix.controller.autopause.*`.
-   `mvn test -pl helix-core -Dtest=TestAutoPauseDetector`
-3. Stage wiring: `AutoPauseDetectionStage`, `GenericHelixController`.
-   `mvn test -pl helix-core -Dtest=TestAutoPauseIntegration`
-4. Observability (required before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
-   `autoPauseReason`, per-rule value-ratio and window-progress gauges, and the three counters in
-   `ClusterStatusMonitor`.
+1. Model/config: `helix-core/src/main/java/org/apache/helix/model/ClusterConfig.java`,
+   `PauseSignal.java` and `AutoPauseState.java` (helix-core).
+   `mvn test -pl helix-core -am -Dtest=TestClusterConfig -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+2. Framework: `helix-core/src/main/java/org/apache/helix/controller/autopause/` (helix-core).
+   `mvn test -pl helix-core -am -Dtest=TestAutoPauseDetector -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+3. Stage wiring: `helix-core/src/main/java/org/apache/helix/controller/stages/AutoPauseDetectionStage.java`
+   and `controller/GenericHelixController.java` (helix-core).
+   `mvn test -pl helix-core -am -Dtest=TestAutoPauseIntegration -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
+4. Observability (helix-core and helix-rest; required before ENFORCE): `AutoPaused` gauge, REST `autoTriggered` and
+   `autoPauseReason`, per-rule value-ratio and window-progress gauges, and the counters in
+   `helix-core/src/main/java/org/apache/helix/monitoring/mbeans/ClusterStatusMonitor.java`.
+   `mvn test -pl helix-rest -am -Dtest=TestClusterInfo -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false`
 5. Follow-ups: REST validation of the new config, more triggers (error growth).
 
 ## Testing Strategy
 
 Unit tests for thresholds, ALL/ANY, mode precedence, persisted windows (write on open and close,
-adoption and age cap), `SESSION_CHURN` with flapping instances, metric values and bad config.
+adoption and maximum evaluation gap), `SESSION_CHURN` with flapping instances, metric values and bad config.
 ZK integration test: ENFORCE pauses on mass loss; LOG_ONLY does not. Escalation test: the cluster
 enters auto maintenance at the `MAX_OFFLINE_INSTANCES_ALLOWED` limit, then auto pause fires when
 its stricter threshold is held for its window, while the maintenance signal stays in place.
+Also cover an already-mature outage that pauses before maintenance, transaction failures and
+ambiguous outcomes, operator-pause races, read failures, observation gaps, leader changes,
+restart and resume, NEW versus READ messages, and scheduled retry.
 
 ## Rollout Plan
 
@@ -309,7 +366,7 @@ Auto pause never resumes by itself. Before `enableCluster(true)`:
 2. Confirm participants have reconnected and are not flapping.
 3. Review the pause reason (`AUTO_PAUSE_REASON`) and the instances and partitions that
    triggered it.
-4. Expect a burst: on resume, all held-back failovers and recoveries are dispatched at once,
+4. Expect a potential burst: on resume, held-back failovers and recoveries can be dispatched,
    which can hit a dependency that has only just recovered. Before resuming, make sure the
    existing throttling (for example `StateTransitionThrottleConfig` limits on recovery and load
    balance transitions) is set conservatively, so the burst is spread out. Where possible, resume
