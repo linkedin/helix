@@ -101,7 +101,10 @@ ExternalView pipeline; this is intended, since a paused cluster dispatches nothi
 write ExternalView. The exact position is validated in the stage-wiring PR.
 
 1. Skip if mode is OFF or a pause already exists. Never evaluate on a disconnected manager or
-   an empty live set; these hard skips are not time-bounded. On first evaluation or a session
+   an empty live set; these hard skips are not time-bounded. An empty live set is
+   indistinguishable from the controller's own ZooKeeper problem, and with nothing live there is no
+   failover to hold back, so a total loss never fires a rule and is intentionally left to
+   operators and alerting on the skipped-unhealthy counter. On first evaluation or a session
    change, wait 60 seconds for the view to settle. Repeated session-change skips are bounded to
    five minutes per controller instance when connected and the live set is non-empty; a restart
    resets that bound. Evaluating after the bound risks using an incomplete view.
@@ -206,18 +209,19 @@ Unparseable settings turn the trigger/rule OFF.
 Derived triggers recompute from ZK-persisted data. Persisted-window triggers
 (`ERROR_PARTITIONS`, `MISSING_TOP_STATE`) store the breach start in
 `/{cluster}/CONTROLLER/AUTO_PAUSE_STATE`. While a window is open the controller writes a
-heartbeat at least every quarter of the maximum evaluation gap when evaluations occur. The gap
-is the greater of 60 seconds and twice the longest referenced duration. If the last evaluation
-is older than the gap, the persisted window restarts. These writes add ZooKeeper load during
-an outage and should be monitored.
+heartbeat once the last write is 60 seconds old. A new controller adopts a stored window only if
+the last evaluation is at most 2 minutes old; otherwise the window restarts. The limit is sized
+for a leader failover, not for the window length, so a longer controller outage cannot make a
+condition look continuous. These writes add ZooKeeper load during an outage and should be
+monitored.
 
 - A failed state read or write aborts this pipeline run and schedules a retry. There is no
   in-memory fallback for an unpersisted window.
 - Detection runs that are skipped as unhealthy neither write nor clear a window.
 - A new leader reads the stored breach start and re-checks the condition. If the last evaluation
-  is within the allowed gap, it can adopt that start; otherwise it starts a new window. There is
-  no 3x age cap. A condition that cleared and returned between observations can still be counted
-  as continuously breached, even for an `ALL` rule combining a derived trigger.
+  is within the 2 minute gap, it can adopt that start; otherwise it starts a new window. A
+  condition that cleared and returned within that gap can still be counted as continuously
+  breached, even for an `ALL` rule combining a derived trigger.
 - Clock skew: the stored start is a wall-clock time written by one leader and read by another.
   Windows are minutes long and controller clocks are assumed NTP-synced to within seconds, so
   skew is negligible.
