@@ -939,13 +939,16 @@ class ScaleDownSearch {
             merge(round, first);
           }
           left = replicasOn(engine.state(), batch);
+          Map<String, Map<String, Map<String, String>>> served = engine.state().getServedLayout();
           int stalled = 0;
           int batchRounds = 1;
           while (left > 0 && round.failures.isEmpty() && batchRounds < _spec.maxEvacuationRounds) {
             merge(round, engine.runRound(++rounds));
             batchRounds++;
             long now = replicasOn(engine.state(), batch);
-            stalled = now < left ? 0 : stalled + 1;
+            Map<String, Map<String, Map<String, String>>> after = engine.state().getServedLayout();
+            stalled = progressed(left, now, served, after) ? 0 : stalled + 1;
+            served = after;
             left = now;
             if (stalled >= 2) {
               // WAGED may give a replacement to an instance that is down but within its delay window; it
@@ -1106,7 +1109,16 @@ class ScaleDownSearch {
     return count;
   }
 
-  /** @return replicas the instances still hold in the layout */
+  /**
+   * A round made progress when replicas left the batch or the served layout changed at all: before a
+   * replica can leave, the controller may first hand its top state over or move other replicas to make
+   * room on the replacement's instance, so several rounds can pass with the batch count unchanged.
+   */
+  static boolean progressed(long left, long now, Map<String, Map<String, Map<String, String>>> before,
+      Map<String, Map<String, Map<String, String>>> after) {
+    return now < left || !before.equals(after);
+  }
+
   /**
    * @return replicas on the instances of resources the controller moves off an EVACUATE instance
    *         (FULL_AUTO); SEMI_AUTO and CUSTOMIZED replicas stay where the operator put them
@@ -1119,6 +1131,7 @@ class ScaleDownSearch {
     return replicasOn(moving, instances);
   }
 
+  /** @return replicas the instances still hold in the layout */
   private static long replicasOn(Map<String, Map<String, Map<String, String>>> layout, List<String> instances) {
     Set<String> set = new java.util.HashSet<>(instances);
     long count = 0;

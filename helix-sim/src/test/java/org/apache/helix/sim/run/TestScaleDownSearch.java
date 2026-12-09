@@ -1012,4 +1012,18 @@ public class TestScaleDownSearch {
     }
     Assert.assertTrue(answers.containsAll(Arrays.asList(3, 1, -1)), answers.toString());
   }
+
+  @Test
+  public void testATopStateHandoffIsEvacuationProgress() {
+    Map<String, Map<String, Map<String, String>>> before = new java.util.TreeMap<>();
+    TestClusters.place(before, "db", "db_0", "n0", "MASTER");
+    TestClusters.place(before, "db", "db_0", "n1", "SLAVE");
+    Map<String, Map<String, Map<String, String>>> handedOver = new java.util.TreeMap<>();
+    TestClusters.place(handedOver, "db", "db_0", "n0", "SLAVE");
+    TestClusters.place(handedOver, "db", "db_0", "n1", "MASTER");
+    // n0 evacuates: its replica is still there, but its top state moved, so the round was not idle.
+    Assert.assertTrue(ScaleDownSearch.progressed(1, 1, before, handedOver));
+    Assert.assertTrue(ScaleDownSearch.progressed(1, 0, before, before));
+    Assert.assertFalse(ScaleDownSearch.progressed(1, 1, handedOver, handedOver));
+  }
 }

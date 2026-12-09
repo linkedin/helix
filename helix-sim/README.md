@@ -179,7 +179,9 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
     (down, disabled, evacuating) within `MAX_OFFLINE_INSTANCES_ALLOWED`; past it the controller enters
     maintenance mode and stops moving replicas.
   - Controller rounds run until a batch holds nothing, at most `maxEvacuationRounds` (20) per batch or
-    until there is no progress. Then it is removed and one more round runs.
+    until two rounds in a row change nothing. A round that only hands top states over counts as
+    progress: a replacement may need room that those handoffs make. Then the batch is removed and one
+    more round runs.
   - WAGED can give a replacement to an instance that is down but still within its delay window. The
     replacement cannot come up there, so the evacuation waits out the window once (the virtual clock
     jumps past it) and reports that it had to.
