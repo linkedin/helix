@@ -105,6 +105,11 @@ public class ClusterConfig extends HelixProperty {
     // this threshold. Recovery partitions are not counted.
     ERROR_OR_RECOVERY_PARTITION_THRESHOLD_FOR_LOAD_BALANCE,
 
+    // Auto-pause: the controller pauses itself when configured dependency-failure signals breach.
+    // OFF (default) | LOG_ONLY | ENFORCE. Trigger and rule definitions are map fields named
+    // AUTO_PAUSE_TRIGGER.<name> and AUTO_PAUSE_RULE.<name>.
+    AUTO_PAUSE_MODE,
+
     VIEW_CLUSTER, // Set to "true" to indicate this is a view cluster
     VIEW_CLUSTER_SOURCES, // Map field, key is the name of source cluster, value is
     // ViewClusterSourceConfig JSON string
@@ -773,6 +778,61 @@ public class ClusterConfig extends HelixProperty {
 
   public long getRebalanceTimePeriod() {
     return _record.getLongField(ClusterConfigProperty.REBALANCE_TIMER_PERIOD.name(), -1);
+  }
+
+  public static final String AUTO_PAUSE_TRIGGER_PREFIX = "AUTO_PAUSE_TRIGGER.";
+  public static final String AUTO_PAUSE_RULE_PREFIX = "AUTO_PAUSE_RULE.";
+
+  public String getAutoPauseMode() {
+    return _record.getSimpleField(ClusterConfigProperty.AUTO_PAUSE_MODE.name());
+  }
+
+  public void setAutoPauseMode(String mode) {
+    if (mode == null) {
+      _record.getSimpleFields().remove(ClusterConfigProperty.AUTO_PAUSE_MODE.name());
+    } else {
+      _record.setSimpleField(ClusterConfigProperty.AUTO_PAUSE_MODE.name(), mode);
+    }
+  }
+
+  /**
+   * Define an auto-pause trigger, e.g. name DOWN_INSTANCES with fields mode, percent,
+   * durationMs. The optional field type selects the trigger kind (default: the name), so one kind
+   * can be defined several times with different thresholds.
+   * See org.apache.helix.controller.autopause.AutoPauseTriggerConfig.
+   */
+  public void setAutoPauseTrigger(String name, Map<String, String> fields) {
+    _record.setMapField(AUTO_PAUSE_TRIGGER_PREFIX + name, new HashMap<>(fields));
+  }
+
+  public void removeAutoPauseTrigger(String name) {
+    _record.getMapFields().remove(AUTO_PAUSE_TRIGGER_PREFIX + name);
+  }
+
+  /**
+   * Define an auto-pause rule with fields mode, operator (ALL | ANY) and triggers
+   * (comma separated trigger names). See org.apache.helix.controller.autopause.AutoPauseRuleConfig.
+   */
+  public void setAutoPauseRule(String name, Map<String, String> fields) {
+    _record.setMapField(AUTO_PAUSE_RULE_PREFIX + name, new HashMap<>(fields));
+  }
+
+  public void removeAutoPauseRule(String name) {
+    _record.getMapFields().remove(AUTO_PAUSE_RULE_PREFIX + name);
+  }
+
+  /**
+   * @return name to fields of all auto-pause triggers (or rules when {@code rules} is true)
+   */
+  public Map<String, Map<String, String>> getAutoPauseDefinitions(boolean rules) {
+    String prefix = rules ? AUTO_PAUSE_RULE_PREFIX : AUTO_PAUSE_TRIGGER_PREFIX;
+    Map<String, Map<String, String>> result = new HashMap<>();
+    for (Map.Entry<String, Map<String, String>> e : _record.getMapFields().entrySet()) {
+      if (e.getKey().startsWith(prefix)) {
+        result.put(e.getKey().substring(prefix.length()), new HashMap<>(e.getValue()));
+      }
+    }
+    return result;
   }
 
   public boolean isStateTransitionCancelEnabled() {

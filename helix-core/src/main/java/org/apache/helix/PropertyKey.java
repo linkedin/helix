@@ -22,6 +22,7 @@ package org.apache.helix;
 import java.util.Arrays;
 import java.util.Objects;
 
+import org.apache.helix.model.AutoPauseState;
 import org.apache.helix.model.CloudConfig;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ClusterConstraints;
@@ -54,6 +55,7 @@ import org.apache.helix.task.WorkflowContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import static org.apache.helix.PropertyType.AUTO_PAUSE_STATE;
 import static org.apache.helix.PropertyType.CONFIGS;
 import static org.apache.helix.PropertyType.CONTROLLER;
 import static org.apache.helix.PropertyType.CONVERGENCESTATUS;
@@ -865,6 +867,14 @@ public class PropertyKey {
      */
     public PropertyKey maintenance() {
       return new PropertyKey(MAINTENANCE, MaintenanceSignal.class, _clusterName);
+    }
+
+    /**
+     * Get a property key associated with the persisted auto-pause detector state
+     * @return {@link PropertyKey}
+     */
+    public PropertyKey autoPauseState() {
+      return new PropertyKey(AUTO_PAUSE_STATE, AutoPauseState.class, _clusterName);
     }
 
     /**
