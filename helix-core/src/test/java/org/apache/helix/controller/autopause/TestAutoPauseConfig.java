@@ -86,4 +86,21 @@ public class TestAutoPauseConfig {
     Assert.assertEquals(clusterConfig.getAutoPauseDefinitions(true).get("rule").get("mode"),
         "ENFORCE");
   }
+
+  @Test
+  public void testRuleTriggerNamesAreNormalizedAndChecked() {
+    Assert.assertEquals(AutoPauseRuleConfig.parse("rule",
+        map("mode", "ENFORCE", "triggers", "down_instances, Fast_Loss")).getTriggers(),
+        java.util.Arrays.asList("DOWN_INSTANCES", "FAST_LOSS"));
+
+    ClusterConfig clusterConfig = new ClusterConfig("cluster");
+    clusterConfig.setAutoPauseTrigger("DOWN_INSTANCES",
+        map("mode", "OFF", "percent", "30"));
+    clusterConfig.setAutoPauseRule("typo",
+        map("mode", "ENFORCE", "triggers", "DOWN_INSTANCE,down_instances"));
+    clusterConfig.setAutoPauseRule("off", map("mode", "OFF", "triggers", "MISSING"));
+    // A defined trigger that is OFF is deliberate and not reported
+    Assert.assertEquals(AutoPauseConfig.from(clusterConfig).getProblems(),
+        java.util.Collections.singletonList("Rule typo references undefined trigger DOWN_INSTANCE"));
+  }
 }

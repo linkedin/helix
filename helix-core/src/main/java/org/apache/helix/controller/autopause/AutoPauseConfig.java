@@ -19,7 +19,9 @@ package org.apache.helix.controller.autopause;
  * under the License.
  */
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.apache.helix.model.ClusterConfig;
@@ -52,6 +54,26 @@ public class AutoPauseConfig {
     }
     return new AutoPauseConfig(
         AutoPauseMode.parse(clusterConfig.getAutoPauseMode(), AutoPauseMode.OFF), triggers, rules);
+  }
+
+  /**
+   * @return misconfigurations that would make a rule silently never breach: an enabled rule that
+   * references a trigger with no AUTO_PAUSE_TRIGGER definition, e.g. because of a typo
+   */
+  public List<String> getProblems() {
+    List<String> problems = new ArrayList<>();
+    for (AutoPauseRuleConfig rule : _rules.values()) {
+      if (rule.getMode() == AutoPauseMode.OFF) {
+        continue;
+      }
+      for (String trigger : rule.getTriggers()) {
+        if (!_triggers.containsKey(trigger)) {
+          problems.add("Rule " + rule.getName() + " references undefined trigger " + trigger);
+        }
+      }
+    }
+    java.util.Collections.sort(problems);
+    return problems;
   }
 
   public AutoPauseMode getMode() {

@@ -68,8 +68,10 @@ public class AutoPauseRuleConfig {
     String raw = fields.get(TRIGGERS);
     if (raw != null) {
       for (String trigger : raw.split(",")) {
-        if (!trigger.trim().isEmpty()) {
-          triggers.add(trigger.trim());
+        // Trigger names are case-insensitive, like mode and operator
+        String triggerName = trigger.trim().toUpperCase();
+        if (!triggerName.isEmpty()) {
+          triggers.add(triggerName);
         }
       }
     }
