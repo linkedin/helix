@@ -45,7 +45,9 @@ public class AutoPauseConfig {
     Map<String, AutoPauseTriggerConfig> triggers = new HashMap<>();
     for (Map.Entry<String, Map<String, String>> e : clusterConfig.getAutoPauseDefinitions(false)
         .entrySet()) {
-      triggers.put(e.getKey(), AutoPauseTriggerConfig.parse(e.getKey(), e.getValue()));
+      // Trigger names are case-insensitive: rules refer to them in upper case
+      String name = e.getKey().toUpperCase();
+      triggers.put(name, AutoPauseTriggerConfig.parse(name, e.getValue()));
     }
     Map<String, AutoPauseRuleConfig> rules = new HashMap<>();
     for (Map.Entry<String, Map<String, String>> e : clusterConfig.getAutoPauseDefinitions(true)

@@ -24,6 +24,8 @@ import java.util.Map;
 /**
  * Settings of one trigger, read from the ClusterConfig map field AUTO_PAUSE_TRIGGER.&lt;name&gt;:
  * <ul>
+ *   <li>type: the kind of trigger, e.g. DOWN_INSTANCES (default: the name). Several triggers
+ *       of one type can be defined under different names, each with its own thresholds</li>
  *   <li>mode: OFF | LOG_ONLY | ENFORCE (default OFF)</li>
  *   <li>percent: breach when the observed share is at least this percent</li>
  *   <li>count: breach when the observed number is at least this</li>
@@ -35,6 +37,7 @@ import java.util.Map;
  * When both percent and count are set, both must be met.
  */
 public class AutoPauseTriggerConfig {
+  public static final String TYPE = "type";
   public static final String MODE = "mode";
   public static final String PERCENT = "percent";
   public static final String COUNT = "count";
@@ -48,6 +51,7 @@ public class AutoPauseTriggerConfig {
   public static final int MAX_MIN_LOSSES = 20;
 
   private final String _name;
+  private final String _type;
   private final AutoPauseMode _mode;
   private final double _percent;
   private final int _count;
@@ -57,7 +61,13 @@ public class AutoPauseTriggerConfig {
 
   public AutoPauseTriggerConfig(String name, AutoPauseMode mode, double percent, int count,
       long durationMs, long windowMs, int minLosses) {
+    this(name, name, mode, percent, count, durationMs, windowMs, minLosses);
+  }
+
+  public AutoPauseTriggerConfig(String name, String type, AutoPauseMode mode, double percent,
+      int count, long durationMs, long windowMs, int minLosses) {
     _name = name;
+    _type = type;
     _mode = mode;
     _percent = percent;
     _count = count;
@@ -70,7 +80,12 @@ public class AutoPauseTriggerConfig {
    * A field that cannot be parsed turns the trigger OFF so a typo can never enforce.
    */
   public static AutoPauseTriggerConfig parse(String name, Map<String, String> fields) {
+    String type = name;
     try {
+      String rawType = fields.get(TYPE);
+      if (rawType != null) {
+        type = rawType.trim().toUpperCase();
+      }
       AutoPauseMode mode = AutoPauseMode.parse(fields.get(MODE), AutoPauseMode.OFF);
       double percent = fields.containsKey(PERCENT) ? Double.parseDouble(fields.get(PERCENT)) : -1;
       int count = fields.containsKey(COUNT) ? Integer.parseInt(fields.get(COUNT)) : -1;
@@ -86,22 +101,29 @@ public class AutoPauseTriggerConfig {
           || !fields.containsKey(PERCENT) && !fields.containsKey(COUNT)
           // Leave headroom so adding durations or windows to a timestamp cannot overflow a long
           || durationMs < 0 || durationMs > Long.MAX_VALUE / 3 || windowMs < 0
-          || ((AutoPauseTriggerNames.FAST_LOSS.equals(name)
-              || AutoPauseTriggerNames.SESSION_CHURN.equals(name)) && windowMs == 0)) {
-        return new AutoPauseTriggerConfig(name, AutoPauseMode.OFF, -1, -1, 0L, 0L,
+          || type.isEmpty()
+          || ((AutoPauseTriggerNames.FAST_LOSS.equals(type)
+              || AutoPauseTriggerNames.SESSION_CHURN.equals(type)) && windowMs == 0)) {
+        return new AutoPauseTriggerConfig(name, type, AutoPauseMode.OFF, -1, -1, 0L, 0L,
             DEFAULT_MIN_LOSSES);
       }
-      return new AutoPauseTriggerConfig(name, mode, percent, count, durationMs, windowMs,
+      return new AutoPauseTriggerConfig(name, type, mode, percent, count, durationMs, windowMs,
           minLosses);
     } catch (RuntimeException e) {
       // Includes null values, which parse as a NullPointerException
-      return new AutoPauseTriggerConfig(name, AutoPauseMode.OFF, -1, -1, 0L, 0L,
+      return new AutoPauseTriggerConfig(name, type, AutoPauseMode.OFF, -1, -1, 0L, 0L,
           DEFAULT_MIN_LOSSES);
     }
   }
 
+  /** @return the name rules refer to this trigger by */
   public String getName() {
     return _name;
+  }
+
+  /** @return the kind of trigger that evaluates this config, the name unless set explicitly */
+  public String getType() {
+    return _type;
   }
 
   public AutoPauseMode getMode() {

@@ -103,4 +103,32 @@ public class TestAutoPauseConfig {
     Assert.assertEquals(AutoPauseConfig.from(clusterConfig).getProblems(),
         java.util.Collections.singletonList("Rule typo references undefined trigger DOWN_INSTANCE"));
   }
+
+  @Test
+  public void testTriggerTypeDefaultsToNameAndAllowsSeveralInstances() {
+    AutoPauseTriggerConfig byName = AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
+        map("mode", "ENFORCE", "percent", "10"));
+    Assert.assertEquals(byName.getType(), "DOWN_INSTANCES");
+
+    ClusterConfig clusterConfig = new ClusterConfig("cluster");
+    clusterConfig.setAutoPauseTrigger("down_severe",
+        map("type", "down_instances", "mode", "ENFORCE", "percent", "30"));
+    clusterConfig.setAutoPauseTrigger("down_mild",
+        map("type", "DOWN_INSTANCES", "mode", "ENFORCE", "percent", "10", "durationMs", "300000"));
+    clusterConfig.setAutoPauseRule("fast", map("mode", "ENFORCE", "triggers", "down_severe"));
+    AutoPauseConfig config = AutoPauseConfig.from(clusterConfig);
+    Assert.assertEquals(config.getTriggers().get("DOWN_SEVERE").getType(), "DOWN_INSTANCES");
+    Assert.assertEquals(config.getTriggers().get("DOWN_SEVERE").getPercent(), 30.0);
+    Assert.assertEquals(config.getTriggers().get("DOWN_MILD").getPercent(), 10.0);
+    Assert.assertTrue(config.getProblems().isEmpty());
+  }
+
+  @Test
+  public void testWindowRequirementFollowsType() {
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("recent_loss",
+        map("type", "FAST_LOSS", "mode", "ENFORCE", "count", "20")).getMode(), AutoPauseMode.OFF);
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("recent_loss",
+        map("type", "FAST_LOSS", "mode", "ENFORCE", "count", "20", "windowMs", "60000")).getMode(),
+        AutoPauseMode.ENFORCE);
+  }
 }

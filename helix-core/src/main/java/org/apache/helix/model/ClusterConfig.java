@@ -797,7 +797,8 @@ public class ClusterConfig extends HelixProperty {
 
   /**
    * Define an auto-pause trigger, e.g. name DOWN_INSTANCES with fields mode, percent,
-   * durationMs. See org.apache.helix.controller.autopause.AutoPauseTriggerConfig.
+   * durationMs. The optional field type selects the trigger kind (default: the name), so one kind
+   * can be defined several times with different thresholds. See org.apache.helix.controller.autopause.AutoPauseTriggerConfig.
    */
   public void setAutoPauseTrigger(String name, Map<String, String> fields) {
     _record.setMapField(AUTO_PAUSE_TRIGGER_PREFIX + name, new HashMap<>(fields));
