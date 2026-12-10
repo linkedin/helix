@@ -20,6 +20,7 @@ package org.apache.helix.controller.autopause;
  */
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -91,6 +92,6 @@ public class AutoPauseRuleConfig {
   }
 
   public List<String> getTriggers() {
-    return _triggers;
+    return Collections.unmodifiableList(_triggers);
   }
 }

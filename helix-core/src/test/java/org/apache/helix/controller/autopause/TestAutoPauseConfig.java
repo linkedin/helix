@@ -22,7 +22,9 @@ package org.apache.helix.controller.autopause;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.apache.helix.model.AutoPauseState;
 import org.apache.helix.model.ClusterConfig;
+import org.apache.helix.model.PauseSignal;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -130,5 +132,64 @@ public class TestAutoPauseConfig {
     Assert.assertEquals(AutoPauseTriggerConfig.parse("recent_loss",
         map("type", "FAST_LOSS", "mode", "ENFORCE", "count", "20", "windowMs", "60000")).getMode(),
         AutoPauseMode.ENFORCE);
+  }
+
+  @Test
+  public void testTriggerNamesDifferingOnlyByCaseAreReported() {
+    ClusterConfig clusterConfig = new ClusterConfig("cluster");
+    clusterConfig.setAutoPauseTrigger("Dup", map("mode", "ENFORCE", "percent", "10"));
+    clusterConfig.setAutoPauseTrigger("DUP", map("mode", "ENFORCE", "percent", "20"));
+    AutoPauseConfig config = AutoPauseConfig.from(clusterConfig);
+    Assert.assertEquals(config.getTriggers().size(), 1);
+    Assert.assertEquals(config.getProblems().size(), 1);
+  }
+
+  @Test
+  public void testMinLossesBounds() {
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("SESSION_CHURN", map("mode", "ENFORCE",
+        "percent", "10", "windowMs", "1000", "minLosses", "20")).getMode(), AutoPauseMode.ENFORCE);
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("SESSION_CHURN", map("mode", "ENFORCE",
+        "percent", "10", "windowMs", "1000", "minLosses", "21")).getMode(), AutoPauseMode.OFF);
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("SESSION_CHURN", map("mode", "ENFORCE",
+        "percent", "10", "windowMs", "1000", "minLosses", "0")).getMode(), AutoPauseMode.OFF);
+  }
+
+  @Test
+  public void testPercentAndCountTogether() {
+    AutoPauseTriggerConfig both = AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
+        map("mode", "ENFORCE", "percent", "10", "count", "5"));
+    Assert.assertEquals(both.getMode(), AutoPauseMode.ENFORCE);
+    Assert.assertEquals(both.getPercent(), 10.0);
+    Assert.assertEquals(both.getCount(), 5);
+  }
+
+  @Test
+  public void testAutoPauseStateRoundTripAndCorruptEntries() {
+    AutoPauseState state = new AutoPauseState();
+    state.setBreachSince(java.util.Collections.singletonMap("ERROR_PARTITIONS", 100L));
+    state.setLatchedRules(java.util.Collections.singletonMap("rule", 200L));
+    state.setLastEvaluatedMs(300L);
+    AutoPauseState copy = new AutoPauseState(state.getRecord());
+    Assert.assertEquals(copy.getBreachSince().get("ERROR_PARTITIONS"), Long.valueOf(100L));
+    Assert.assertEquals(copy.getLatchedRules().get("rule"), Long.valueOf(200L));
+    Assert.assertEquals(copy.getLastEvaluatedMs(), 300L);
+
+    state.getRecord().setMapField("BREACH_SINCE", map("bad", "x", "ok", "5"));
+    state.getRecord().setMapField("LATCHED_RULES", map("bad", "x"));
+    // A corrupt window is dropped, but a corrupt latch stays latched
+    Assert.assertFalse(state.getBreachSince().containsKey("bad"));
+    Assert.assertEquals(state.getBreachSince().get("ok"), Long.valueOf(5L));
+    Assert.assertEquals(state.getLatchedRules().get("bad"), Long.valueOf(0L));
+  }
+
+  @Test
+  public void testPauseSignalAutoFields() {
+    PauseSignal signal = new PauseSignal("PAUSE");
+    Assert.assertFalse(signal.isAutoTriggered());
+    Assert.assertNull(signal.getAutoPauseReason());
+    signal.setAutoTriggered(true);
+    signal.setAutoPauseReason("rule r");
+    Assert.assertTrue(signal.isAutoTriggered());
+    Assert.assertEquals(signal.getAutoPauseReason(), "rule r");
   }
 }
