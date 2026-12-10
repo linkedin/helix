@@ -81,9 +81,10 @@ public class AutoPauseTriggerConfig {
           : DEFAULT_MIN_LOSSES;
       if (minLosses < 1 || minLosses > MAX_MIN_LOSSES
           || fields.containsKey(PERCENT)
-              && (!Double.isFinite(percent) || percent < 0 || percent > 100)
+              && (!Double.isFinite(percent) || percent <= 0 || percent > 100)
           || fields.containsKey(COUNT) && count <= 0
           || !fields.containsKey(PERCENT) && !fields.containsKey(COUNT)
+          // Leave headroom so adding durations or windows to a timestamp cannot overflow a long
           || durationMs < 0 || durationMs > Long.MAX_VALUE / 3 || windowMs < 0
           || ((AutoPauseTriggerNames.FAST_LOSS.equals(name)
               || AutoPauseTriggerNames.SESSION_CHURN.equals(name)) && windowMs == 0)) {

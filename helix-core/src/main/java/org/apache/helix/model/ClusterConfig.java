@@ -827,7 +827,7 @@ public class ClusterConfig extends HelixProperty {
     Map<String, Map<String, String>> result = new HashMap<>();
     for (Map.Entry<String, Map<String, String>> e : _record.getMapFields().entrySet()) {
       if (e.getKey().startsWith(prefix)) {
-        result.put(e.getKey().substring(prefix.length()), e.getValue());
+        result.put(e.getKey().substring(prefix.length()), new HashMap<>(e.getValue()));
       }
     }
     return result;

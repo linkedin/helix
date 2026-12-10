@@ -40,6 +40,8 @@ public class TestAutoPauseConfig {
     Assert.assertEquals(AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
         map("mode", "ENFORCE", "percent", "NaN")).getMode(), AutoPauseMode.OFF);
     Assert.assertEquals(AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
+        map("mode", "ENFORCE", "percent", "0")).getMode(), AutoPauseMode.OFF);
+    Assert.assertEquals(AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
         map("mode", "ENFORCE", "count", "20", "durationMs", "-1")).getMode(),
         AutoPauseMode.OFF);
     Assert.assertEquals(AutoPauseTriggerConfig.parse("FAST_LOSS",
@@ -74,5 +76,14 @@ public class TestAutoPauseConfig {
         AutoPauseRuleConfig.Operator.ANY);
     Assert.assertEquals(config.getRules().get("rule").getTriggers().size(), 2);
     Assert.assertEquals(config.getRules().get("rule").getMode(), AutoPauseMode.LOG_ONLY);
+  }
+
+  @Test
+  public void testDefinitionsAreDefensivelyCopied() {
+    ClusterConfig clusterConfig = new ClusterConfig("cluster");
+    clusterConfig.setAutoPauseRule("rule", map("mode", "ENFORCE"));
+    clusterConfig.getAutoPauseDefinitions(true).get("rule").put("mode", "OFF");
+    Assert.assertEquals(clusterConfig.getAutoPauseDefinitions(true).get("rule").get("mode"),
+        "ENFORCE");
   }
 }
