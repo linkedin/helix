@@ -135,7 +135,9 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     }
     AutoPauseConfig config = AutoPauseConfig.from(clusterConfig);
     Set<String> configIssues = new HashSet<>();
-    Map<String, Map<String, String>> rawTriggers = clusterConfig.getAutoPauseDefinitions(false);
+    Map<String, Map<String, String>> rawTriggers = new HashMap<>();
+    clusterConfig.getAutoPauseDefinitions(false)
+        .forEach((name, raw) -> rawTriggers.put(name.toUpperCase(), raw));
     clusterConfig.getAutoPauseDefinitions(true).forEach((name, raw) -> {
       if (raw.containsKey("mode") && !"OFF".equalsIgnoreCase(raw.get("mode"))
           && config.getRules().get(name).getMode() == AutoPauseMode.OFF) {
@@ -148,9 +150,12 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
           configIssues.add("Rule " + rule.getName() + " has no triggers");
         }
         rule.getTriggers().forEach(name -> {
-          if (_registry.get(name) == null || !config.getTriggers().containsKey(name)) {
+          AutoPauseTriggerConfig tc = config.getTriggers().get(name);
+          if (tc == null) {
             configIssues.add("Rule " + rule.getName() + " references unknown trigger " + name);
-          } else if (config.getTriggers().get(name).getMode() == AutoPauseMode.OFF) {
+          } else if (_registry.get(tc.getType()) == null) {
+            configIssues.add("Trigger " + name + " has unknown type " + tc.getType());
+          } else if (tc.getMode() == AutoPauseMode.OFF) {
             Map<String, String> raw = rawTriggers.get(name);
             if (raw != null && raw.containsKey("mode")
                 && !"OFF".equalsIgnoreCase(raw.get("mode"))) {
@@ -215,7 +220,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     boolean needState = false;
     boolean needSessionHistory = false;
     for (String name : referencedTriggers(config)) {
-      AutoPauseTrigger trigger = _registry.get(name);
+      AutoPauseTrigger trigger = _registry.get(config.getTriggers().get(name).getType());
       if (trigger != null) {
         needPartitionStats |= trigger.requiresPartitionStats();
         needState |= trigger.usesPersistedWindow();
