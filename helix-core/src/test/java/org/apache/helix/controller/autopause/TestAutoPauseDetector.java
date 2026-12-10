@@ -436,4 +436,29 @@ public class TestAutoPauseDetector {
     Assert.assertEquals(metrics[0], 0.0);
     Assert.assertEquals(metrics[1], 0.5);
   }
+
+  @Test
+  public void testTriggersOfOneTypeKeepSeparateThresholds() {
+    ClusterConfig cc = new ClusterConfig("c");
+    cc.setAutoPauseMode("ENFORCE");
+    cc.setAutoPauseTrigger("down_severe",
+        map("type", "DOWN_INSTANCES", "mode", "ENFORCE", "percent", "30", "durationMs", "0"));
+    cc.setAutoPauseTrigger("down_mild",
+        map("type", "DOWN_INSTANCES", "mode", "ENFORCE", "percent", "10", "durationMs", "300000"));
+    cc.setAutoPauseRule("fast", map("mode", "ENFORCE", "triggers", "down_severe"));
+    cc.setAutoPauseRule("slow", map("mode", "ENFORCE", "triggers", "down_mild"));
+    AutoPauseConfig cfg = AutoPauseConfig.from(cc);
+
+    // 35% down only just now: only the severe rule has matured
+    AutoPauseDetector.Decision severe = _detector
+        .evaluate(cfg, snapshot(NOW, 35, NOW - 10_000, 0, 0, 0), new HashMap<>(), 0);
+    Assert.assertEquals(severe.getFirings().size(), 1);
+    Assert.assertEquals(severe.getFirings().get(0).getRule(), "fast");
+
+    // 15% down for a long time: below the severe threshold, above the mild one for long enough
+    AutoPauseDetector.Decision mild = _detector
+        .evaluate(cfg, snapshot(NOW, 15, NOW - 400_000, 0, 0, 0), new HashMap<>(), 0);
+    Assert.assertEquals(mild.getFirings().size(), 1);
+    Assert.assertEquals(mild.getFirings().get(0).getRule(), "slow");
+  }
 }

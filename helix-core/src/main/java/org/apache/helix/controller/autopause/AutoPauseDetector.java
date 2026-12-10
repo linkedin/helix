@@ -177,9 +177,13 @@ public class AutoPauseDetector {
     Map<String, Long> breachSince = new TreeMap<>();
     long minRemainingMs = Long.MAX_VALUE;
     for (String name : referenced) {
-      AutoPauseTrigger trigger = _registry.get(name);
       AutoPauseTriggerConfig tc = config.getTriggers().get(name);
-      if (trigger == null || tc == null || tc.getMode() == AutoPauseMode.OFF) {
+      if (tc == null || tc.getMode() == AutoPauseMode.OFF) {
+        continue;
+      }
+      // Several triggers of one type can have different thresholds, so look up by type
+      AutoPauseTrigger trigger = _registry.get(tc.getType());
+      if (trigger == null) {
         continue;
       }
       if (trigger.requiresSessionHistory() && !snapshot.isSessionHistoryAvailable()) {
@@ -302,7 +306,7 @@ public class AutoPauseDetector {
       AutoPauseTriggerConfig tc = config.getTriggers().get(name);
       if (tc != null) {
         clearAfter = Math.max(clearAfter, Math.max(tc.getDurationMs(), tc.getWindowMs()));
-        if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(name)) {
+        if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(tc.getType())) {
           clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.STUCK_MIN_DURATION_MS);
         }
       }
