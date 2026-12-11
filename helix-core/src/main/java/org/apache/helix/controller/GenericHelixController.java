@@ -214,6 +214,13 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
   // Bumped on every start and stop, so a run from an earlier start does not schedule another.
   private long _instanceGarbageCollectionGeneration = 0;
 
+  // Runs the CustomizedViewAuditor on its own schedule, independent of cluster events.
+  private final ScheduledExecutorService _customizedViewAuditExecutor =
+      Executors.newSingleThreadScheduledExecutor(r -> new Thread(r,
+          "HelixController-customized_view_audit-" + GenericHelixController.this._clusterName));
+  private final CustomizedViewAuditor _customizedViewAuditor;
+  private ScheduledFuture<?> _customizedViewAuditFutureTask = null;
+
   /**
    * The timer that triggers the on-demand rebalance pipeline.
    */
@@ -543,6 +550,34 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     }
   }
 
+  private void startCustomizedViewAudit(HelixManager manager) {
+    synchronized (_customizedViewAuditExecutor) {
+      if (_customizedViewAuditFutureTask != null || _customizedViewAuditExecutor.isShutdown()) {
+        return;
+      }
+      _customizedViewAuditor.reset();
+      _customizedViewAuditFutureTask = _customizedViewAuditExecutor.scheduleWithFixedDelay(() -> {
+        try {
+          _customizedViewAuditor.audit(manager);
+        } catch (Throwable t) {
+          // Also an Error, which would otherwise cancel the later runs.
+          logger.warn("Customized view audit failed for cluster {}", _clusterName, t);
+        }
+      }, CustomizedViewAuditor.AUDIT_PERIOD_MS, CustomizedViewAuditor.AUDIT_PERIOD_MS,
+          TimeUnit.MILLISECONDS);
+    }
+  }
+
+  private void stopCustomizedViewAudit() {
+    synchronized (_customizedViewAuditExecutor) {
+      if (_customizedViewAuditFutureTask != null) {
+        _customizedViewAuditFutureTask.cancel(false /* mayInterruptIfRunning */);
+        _customizedViewAuditFutureTask = null;
+        _customizedViewAuditor.reset();
+      }
+    }
+  }
+
   // Visible for testing.
   boolean isInstanceGarbageCollectionScheduled() {
     synchronized (_instanceGarbageCollectionExecutor) {
@@ -832,6 +867,7 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     _clusterName = clusterName;
     _lastPipelineEndTimestamp = TopStateHandoffReportStage.TIMESTAMP_NOT_RECORDED;
     _clusterStatusMonitor = new ClusterStatusMonitor(_clusterName);
+    _customizedViewAuditor = new CustomizedViewAuditor(_clusterStatusMonitor);
 
     _asyncTasksThreadPool =
         Executors.newScheduledThreadPool(ASYNC_TASKS_THREADPOOL_SIZE, new ThreadFactory() {
@@ -1023,12 +1059,14 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
       if (context.getType() == NotificationContext.Type.FINALIZE) {
         stopPeriodRebalance();
         stopInstanceGarbageCollection();
+        stopCustomizedViewAudit();
         logger.info("Get FINALIZE notification, skip the pipeline. Event :" + event.getEventType());
         return;
       } else {
         // TODO: should be in the initialization of controller.
         if (_resourceControlDataProvider != null) {
           checkRebalancingTimer(manager, dataProvider.getClusterConfig());
+          startCustomizedViewAudit(manager);
         }
         startInstanceGarbageCollection(manager);
         if (_isMonitoring) {
@@ -1541,6 +1579,7 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
       // The FINALIZE event that would also stop it is dropped on a session expiry, since it carries
       // the new session.
       stopInstanceGarbageCollection();
+      stopCustomizedViewAudit();
       // Note that onControllerChange is executed in parallel with the event processing thread. It
       // is possible that the current WAGED rebalancer object is in use for handling callback. So
       // mark the rebalancer invalid only, instead of closing it here.
@@ -1695,6 +1734,15 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     if (!_instanceGarbageCollectionExecutor
         .awaitTermination(EVENT_THREAD_JOIN_TIMEOUT, TimeUnit.MILLISECONDS)) {
       _instanceGarbageCollectionExecutor.shutdownNow();
+    }
+
+    synchronized (_customizedViewAuditExecutor) {
+      stopCustomizedViewAudit();
+      _customizedViewAuditExecutor.shutdown();
+    }
+    if (!_customizedViewAuditExecutor
+        .awaitTermination(EVENT_THREAD_JOIN_TIMEOUT, TimeUnit.MILLISECONDS)) {
+      _customizedViewAuditExecutor.shutdownNow();
     }
 
     shutdownOnDemandTimer();
