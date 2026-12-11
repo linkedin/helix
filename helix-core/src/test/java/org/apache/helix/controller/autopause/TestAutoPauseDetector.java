@@ -461,4 +461,99 @@ public class TestAutoPauseDetector {
     Assert.assertEquals(mild.getFirings().size(), 1);
     Assert.assertEquals(mild.getFirings().get(0).getRule(), "slow");
   }
+
+  private static ClusterConfig mixedConfig(String operator, String downMode, String stuckMode) {
+    ClusterConfig cc = new ClusterConfig("c");
+    cc.setAutoPauseMode("ENFORCE");
+    cc.setAutoPauseTrigger("DOWN_INSTANCES",
+        map("mode", downMode, "percent", "10", "durationMs", "120000"));
+    cc.setAutoPauseTrigger("STUCK_TRANSITIONS",
+        map("mode", stuckMode, "percent", "5", "durationMs", "180000"));
+    cc.setAutoPauseRule("r", map("mode", "ENFORCE", "operator", operator,
+        "triggers", "DOWN_INSTANCES,STUCK_TRANSITIONS"));
+    return cc;
+  }
+
+  @Test
+  public void testAnyRuleEnforcesWhenLogOnlySiblingAlsoBreaches() {
+    AutoPauseConfig cfg = AutoPauseConfig.from(mixedConfig("ANY", "ENFORCE", "LOG_ONLY"));
+    AutoPauseDetector.Decision both = _detector.evaluate(cfg,
+        snapshot(NOW, 15, NOW - 130_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
+    Assert.assertNotNull(both.getEnforcedFiring());
+    Assert.assertEquals(both.getRulesToLatch().size(), 1);
+    Assert.assertTrue(both.getEnforcedFiring().getDescription().contains("STUCK_TRANSITIONS"));
+
+    // Only the LOG_ONLY trigger breaches: report, never pause
+    AutoPauseDetector.Decision logOnly = _detector.evaluate(cfg,
+        snapshot(NOW, 0, 0, 6, NOW - 400_000, 0), new HashMap<>(), 0);
+    Assert.assertEquals(logOnly.getFirings().size(), 1);
+    Assert.assertNull(logOnly.getEnforcedFiring());
+    Assert.assertTrue(logOnly.getRulesToLatch().isEmpty());
+  }
+
+  @Test
+  public void testAllRuleIgnoresLogOnlyTriggerForPausing() {
+    AutoPauseConfig cfg = AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "LOG_ONLY"));
+    // The LOG_ONLY trigger does not breach, yet the ENFORCE trigger alone pauses
+    Assert.assertNotNull(_detector.evaluate(cfg,
+        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0).getEnforcedFiring());
+    // Only the LOG_ONLY trigger breaches: nothing enforcing is true
+    Assert.assertTrue(_detector.evaluate(cfg,
+        snapshot(NOW, 0, 0, 6, NOW - 400_000, 0), new HashMap<>(), 0).getFirings().isEmpty());
+
+    // With only LOG_ONLY triggers the rule just logs
+    AutoPauseConfig shadow = AutoPauseConfig.from(mixedConfig("ALL", "LOG_ONLY", "LOG_ONLY"));
+    AutoPauseDetector.Decision d = _detector.evaluate(shadow,
+        snapshot(NOW, 15, NOW - 130_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
+    Assert.assertEquals(d.getFirings().size(), 1);
+    Assert.assertNull(d.getEnforcedFiring());
+  }
+
+  @Test
+  public void testLatchReleasesWhenAnotherTriggerOfTheRuleIsOff() {
+    Map<String, Long> latched = new HashMap<>(Collections.singletonMap("r", 0L));
+    AutoPauseSnapshot healthy = snapshot(NOW, 0, 0, 0, 0, 0);
+
+    // ANY: the OFF trigger can never fire, so it must not hold the latch
+    AutoPauseDetector.Decision any = _detector.evaluate(
+        AutoPauseConfig.from(mixedConfig("ANY", "ENFORCE", "OFF")), healthy, new HashMap<>(), 0,
+        latched);
+    Assert.assertEquals(any.getLatched().get("r"), Long.valueOf(NOW));
+
+    // ALL with an OFF trigger cannot fire at all
+    AutoPauseDetector.Decision all = _detector.evaluate(
+        AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "OFF")),
+        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0, latched);
+    Assert.assertEquals(all.getLatched().get("r"), Long.valueOf(NOW));
+  }
+
+  @Test
+  public void testAllLatchReleasesOnceOneKnownTriggerIsClear() {
+    Map<String, Long> latched = new HashMap<>(Collections.singletonMap("r", 0L));
+    // DOWN_INSTANCES is still down but STUCK_TRANSITIONS is clear, so the ALL rule cannot fire
+    AutoPauseDetector.Decision d = _detector.evaluate(
+        AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "ENFORCE")),
+        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0, latched);
+    Assert.assertEquals(d.getLatched().get("r"), Long.valueOf(NOW));
+  }
+
+  @Test
+  public void testUnknownLastEvaluationOrBadWindowStartDoesNotFireImmediately() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS"));
+    AutoPauseSnapshot errors = snapshot(NOW, 0, 0, 0, 0, 50);
+
+    // A day-old window with an unreadable last evaluation time restarts
+    Map<String, Long> old = new HashMap<>(
+        Collections.singletonMap("ERROR_PARTITIONS", NOW - 86_400_000L));
+    AutoPauseDetector.Decision unknown = _detector.evaluate(cfg, errors, old, 0);
+    Assert.assertNull(unknown.getEnforcedFiring());
+    Assert.assertEquals(unknown.getBreachSince().get("ERROR_PARTITIONS"), Long.valueOf(NOW));
+
+    // A zero or negative window start is not trusted either
+    Map<String, Long> zero = new HashMap<>(Collections.singletonMap("ERROR_PARTITIONS", 0L));
+    AutoPauseDetector.Decision bad = _detector.evaluate(cfg, errors, zero, NOW - 1000);
+    Assert.assertNull(bad.getEnforcedFiring());
+    Assert.assertEquals(bad.getBreachSince().get("ERROR_PARTITIONS"), Long.valueOf(NOW));
+  }
 }

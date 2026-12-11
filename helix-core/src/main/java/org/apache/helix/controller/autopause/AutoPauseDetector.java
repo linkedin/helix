@@ -147,7 +147,7 @@ public class AutoPauseDetector {
 
   /**
    * @param prevBreachSince persisted start times of breaches for persisted-window triggers
-   * @param prevEvaluatedMs persisted time of the last evaluation, or 0 if none
+   * @param prevEvaluatedMs persisted time of the last evaluation, or 0 if none or unreadable
    * @param prevLatched persisted latched rules, see {@link Decision#getLatched()}
    */
   public Decision evaluate(AutoPauseConfig config, AutoPauseSnapshot snapshot,
@@ -168,22 +168,26 @@ public class AutoPauseDetector {
     }
 
     // Without a recent evaluation we cannot know the condition held, so windows restart
-    boolean gapExceeded = prevEvaluatedMs > 0 && now - prevEvaluatedMs > MAX_EVALUATION_GAP_MS;
+    boolean gapExceeded = prevEvaluatedMs <= 0 || now - prevEvaluatedMs > MAX_EVALUATION_GAP_MS;
 
     Map<String, Boolean> breached = new HashMap<>();
     Map<String, Boolean> clear = new HashMap<>();
     Map<String, String> observed = new HashMap<>();
     Map<String, double[]> metrics = new HashMap<>();
     Map<String, Long> breachSince = new TreeMap<>();
+    // Triggers that can never breach, as opposed to triggers whose data is unavailable right now
+    Set<String> unusable = new HashSet<>();
     long minRemainingMs = Long.MAX_VALUE;
     for (String name : referenced) {
       AutoPauseTriggerConfig tc = config.getTriggers().get(name);
       if (tc == null || tc.getMode() == AutoPauseMode.OFF) {
+        unusable.add(name);
         continue;
       }
       // Several triggers of one type can have different thresholds, so look up by type
       AutoPauseTrigger trigger = _registry.get(tc.getType());
       if (trigger == null) {
+        unusable.add(name);
         continue;
       }
       if (trigger.requiresSessionHistory() && !snapshot.isSessionHistoryAvailable()) {
@@ -210,7 +214,7 @@ public class AutoPauseDetector {
         continue;
       }
       Long since = gapExceeded ? null : prevBreachSince.get(name);
-      if (since == null || since > now) {
+      if (since == null || since <= 0 || since > now) {
         since = now;
       }
       breachSince.put(name, since);
@@ -233,10 +237,15 @@ public class AutoPauseDetector {
       }
       boolean all = true;
       boolean any = false;
+      // The enforcing view ignores LOG_ONLY triggers: they are reported but never decide a pause
+      boolean hasEnforcing = false;
+      boolean enforcingAll = true;
+      boolean enforcingAny = false;
+      boolean hasUnusable = false;
       boolean allClear = true;
       boolean anyClear = false;
       boolean known = true;
-      AutoPauseMode mode = AutoPauseMode.mostConservative(config.getMode(), rule.getMode());
+      AutoPauseMode cap = AutoPauseMode.mostConservative(config.getMode(), rule.getMode());
       StringBuilder description = new StringBuilder("rule " + rule.getName() + " (")
           .append(rule.getOperator()).append("):");
       for (String name : rule.getTriggers()) {
@@ -245,22 +254,39 @@ public class AutoPauseDetector {
         boolean b = breached.getOrDefault(name, false);
         all &= b;
         any |= b;
-        boolean c = clear.getOrDefault(name, false);
-        known &= clear.containsKey(name);
-        allClear &= c;
-        anyClear |= c;
         if (b) {
-          mode = AutoPauseMode.mostConservative(mode, config.getTriggers().get(name).getMode());
           description.append(' ').append(name).append('=').append(observed.get(name));
         }
+        if (unusable.contains(name)) {
+          hasUnusable = true;
+          enforcingAll = false;
+          continue;
+        }
+        if (config.getTriggers().get(name).getMode() == AutoPauseMode.LOG_ONLY) {
+          continue;
+        }
+        hasEnforcing = true;
+        enforcingAll &= b;
+        enforcingAny |= b;
+        if (clear.containsKey(name)) {
+          allClear &= clear.get(name);
+          anyClear |= clear.get(name);
+        } else {
+          known = false;
+        }
       }
-      boolean fires = rule.getOperator() == AutoPauseRuleConfig.Operator.ALL ? all : any;
+      boolean isAll = rule.getOperator() == AutoPauseRuleConfig.Operator.ALL;
+      boolean fires = isAll ? all : any;
+      boolean enforcingFires = hasEnforcing && (isAll ? enforcingAll : enforcingAny);
+      AutoPauseMode mode = enforcingFires ? cap
+          : AutoPauseMode.mostConservative(cap, AutoPauseMode.LOG_ONLY);
       if (prevLatched.containsKey(rule.getName())) {
         // A latched rule stays quiet until its condition has been false for as long as it takes
         // to fire again; clearing earlier would let derived triggers re-fire at once
         long falseSince = prevLatched.get(rule.getName());
-        boolean ruleClear = known
-            && (rule.getOperator() == AutoPauseRuleConfig.Operator.ALL ? anyClear : allClear);
+        // A rule that cannot enforce is clear. ALL needs just one clear trigger, ANY needs every
+        // enforcing trigger clear, and ANY is held while a trigger's data is unavailable.
+        boolean ruleClear = !hasEnforcing || (isAll ? hasUnusable || anyClear : known && allClear);
         if (!ruleClear) {
           falseSince = 0L;
         } else if (falseSince <= 0 || falseSince > now) {
@@ -274,7 +300,7 @@ public class AutoPauseDetector {
         }
         continue;
       }
-      if (fires && mode != AutoPauseMode.OFF) {
+      if ((fires || enforcingFires) && mode != AutoPauseMode.OFF) {
         decision._firings.add(new Firing(rule.getName(), mode, description.toString()));
         if (mode == AutoPauseMode.ENFORCE) {
           decision._rulesToLatch.add(rule.getName());
