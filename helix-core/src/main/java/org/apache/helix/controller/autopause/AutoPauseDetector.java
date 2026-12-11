@@ -325,6 +325,14 @@ public class AutoPauseDetector {
     if (minRemainingMs != Long.MAX_VALUE) {
       decision._nextEvalDelayMs = Math.max(1000L, Math.min(minRemainingMs, POLL_INTERVAL_MS));
     }
+    // An open window needs a run within one heartbeat even when nothing is counting down,
+    // otherwise a quiet cluster looks like a gap and the window restarts
+    if (!breachSince.isEmpty()) {
+      long sinceWrite = decision._stateChanged ? 0L : now - prevEvaluatedMs;
+      long untilHeartbeat = Math.max(1000L, HEARTBEAT_INTERVAL_MS - sinceWrite);
+      decision._nextEvalDelayMs = decision._nextEvalDelayMs < 0 ? untilHeartbeat
+          : Math.min(decision._nextEvalDelayMs, untilHeartbeat);
+    }
     return decision;
   }
 
@@ -336,7 +344,11 @@ public class AutoPauseDetector {
       if (tc != null) {
         clearAfter = Math.max(clearAfter, Math.max(tc.getDurationMs(), tc.getWindowMs()));
         if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(tc.getType())) {
-          clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.STUCK_MIN_DURATION_MS);
+          clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.STUCK_MIN_DURATION_MS
+              + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS);
+        } else if (BuiltInAutoPauseTriggers.DOWN_INSTANCES.equals(tc.getType())) {
+          clearAfter = Math.max(clearAfter,
+              BuiltInAutoPauseTriggers.skewedDurationMs(tc.getDurationMs()));
         }
       }
 

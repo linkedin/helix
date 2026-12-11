@@ -40,6 +40,12 @@ public final class BuiltInAutoPauseTriggers {
   // against. A shorter durationMs would count long but legitimate transitions as stuck.
   public static final long STUCK_MIN_DURATION_MS = 5 * 60 * 1000L;
 
+  /**
+   * Participants stamp some times with their own clock. A controller clock running ahead makes
+   * those look older than they are, so durations compared against them get this much extra.
+   */
+  public static final long CLOCK_SKEW_TOLERANCE_MS = 60_000L;
+
   private BuiltInAutoPauseTriggers() {
   }
 
@@ -81,10 +87,6 @@ public final class BuiltInAutoPauseTriggers {
     return String.format(Locale.ROOT, "%.2f%% (%d/%d)", percent(observed, total), observed, total);
   }
 
-  static long minRemaining(long remaining, long current) {
-    return current < 0 ? remaining : Math.min(current, remaining);
-  }
-
   /**
    * Instances with a known offline time. Instances that are live but disabled have none, so they
    * can never make DOWN_INSTANCES or FAST_LOSS fire, and must not keep a latch from releasing.
@@ -99,14 +101,53 @@ public final class BuiltInAutoPauseTriggers {
     return count;
   }
 
-  static double durationProgress(Collection<Long> times, long now, long duration,
-      int total, AutoPauseTriggerConfig config) {
+  /** A zero duration means "immediately", which clock skew cannot make premature. */
+  static long skewedDurationMs(long durationMs) {
+    return durationMs > 0 ? durationMs + CLOCK_SKEW_TOLERANCE_MS : 0L;
+  }
+
+  /** Instances or messages needed to meet the threshold, or -1 if the config has none. */
+  static int thresholdCohort(int total, AutoPauseTriggerConfig config) {
     if (total <= 0 || (config.getCount() <= 0 && config.getPercent() < 0)) {
-      return -1.0;
+      return -1;
     }
     int count = Math.max(1, config.getCount());
     if (config.getPercent() >= 0) {
       count = Math.max(count, minCountForPercent(total, config.getPercent()));
+    }
+    return count;
+  }
+
+  /**
+   * Time until the threshold cohort could first have all matured, or -1 when waiting cannot make
+   * the trigger fire: too few candidates exist, and a new one is an event that re-runs the
+   * controller anyway.
+   */
+  static long remainingForCohort(Collection<Long> times, long now, long duration, int total,
+      AutoPauseTriggerConfig config) {
+    int needed = thresholdCohort(total, config);
+    if (needed < 0) {
+      return -1L;
+    }
+    List<Long> valid = new ArrayList<>();
+    for (long time : times) {
+      if (time > 0 && time <= now) {
+        valid.add(time);
+      }
+    }
+    if (valid.size() < needed) {
+      return -1L;
+    }
+    Collections.sort(valid);
+    long remaining = duration - (now - valid.get(needed - 1));
+    return remaining > 0 ? remaining : -1L;
+  }
+
+  static double durationProgress(Collection<Long> times, long now, long duration,
+      int total, AutoPauseTriggerConfig config) {
+    int count = thresholdCohort(total, config);
+    if (count < 0) {
+      return -1.0;
     }
     if (times.size() < count) {
       return 0.0;
@@ -146,29 +187,20 @@ public final class BuiltInAutoPauseTriggers {
         }
       }
       return durationProgress(known, s.getNowMs(),
-          c.getDurationMs(), s.getRoutableInstances(), c);
+          skewedDurationMs(c.getDurationMs()), s.getRoutableInstances(), c);
     }
 
     @Override
     public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
-      long min = -1L;
-      for (long since : s.getDownInstanceSinceMs().values()) {
-        if (since <= 0) {
-          continue;
-        }
-        long age = s.getNowMs() - since;
-        if (age >= 0 && age < c.getDurationMs()) {
-          min = minRemaining(c.getDurationMs() - age, min);
-        }
-      }
-      return min;
+      return remainingForCohort(s.getDownInstanceSinceMs().values(), s.getNowMs(),
+          skewedDurationMs(c.getDurationMs()), s.getRoutableInstances(), c);
     }
 
     @Override
     public Result evaluate(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
       int down = 0;
       for (long since : s.getDownInstanceSinceMs().values()) {
-        if (since > 0 && s.getNowMs() - since >= c.getDurationMs()) {
+        if (since > 0 && s.getNowMs() - since >= skewedDurationMs(c.getDurationMs())) {
           down++;
         }
       }
@@ -236,7 +268,7 @@ public final class BuiltInAutoPauseTriggers {
     }
 
     private static long effectiveDurationMs(AutoPauseTriggerConfig c) {
-      return Math.max(c.getDurationMs(), STUCK_MIN_DURATION_MS);
+      return Math.max(c.getDurationMs(), STUCK_MIN_DURATION_MS) + CLOCK_SKEW_TOLERANCE_MS;
     }
 
     @Override
@@ -247,15 +279,8 @@ public final class BuiltInAutoPauseTriggers {
 
     @Override
     public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
-      long min = -1L;
-      long duration = effectiveDurationMs(c);
-      for (long readTime : s.getOldestPendingTransitionMs().values()) {
-        long age = s.getNowMs() - readTime;
-        if (age < duration) {
-          min = minRemaining(duration - age, min);
-        }
-      }
-      return min;
+      return remainingForCohort(s.getOldestPendingTransitionMs().values(), s.getNowMs(),
+          effectiveDurationMs(c), s.getEnabledLiveInstances(), c);
     }
 
     @Override

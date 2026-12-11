@@ -75,11 +75,11 @@ public class TestAutoPauseDetector {
         .from(config("ENFORCE", "ENFORCE", "ALL", "DOWN_INSTANCES,STUCK_TRANSITIONS"));
     Map<String, Long> none = new HashMap<>();
     // Down long enough, nothing stuck
-    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), none, 0)
+    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), none, 0)
         .getFirings().isEmpty());
     // Both hold
     AutoPauseDetector.Decision d =
-        _detector.evaluate(cfg, snapshot(NOW, 15, NOW - 130_000, 6, NOW - 400_000, 0), none, 0);
+        _detector.evaluate(cfg, snapshot(NOW, 15, NOW - 190_000, 6, NOW - 400_000, 0), none, 0);
     Assert.assertNotNull(d.getEnforcedFiring());
     Assert.assertTrue(d.getEnforcedFiring().getDescription().contains("DOWN_INSTANCES"));
   }
@@ -103,7 +103,7 @@ public class TestAutoPauseDetector {
         .getNextEvalDelayMs() < 0);
     // Already past the duration but below the threshold: events drive any change
     Assert.assertTrue(_detector
-        .evaluate(cfg, snapshot(NOW, 5, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0)
+        .evaluate(cfg, snapshot(NOW, 5, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0)
         .getNextEvalDelayMs() < 0);
   }
 
@@ -122,13 +122,13 @@ public class TestAutoPauseDetector {
     AutoPauseConfig logOnlyRule =
         AutoPauseConfig.from(config("ENFORCE", "LOG_ONLY", "ANY", "DOWN_INSTANCES"));
     AutoPauseDetector.Decision d = _detector.evaluate(logOnlyRule,
-        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0);
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0);
     Assert.assertEquals(d.getFirings().size(), 1);
     Assert.assertNull(d.getEnforcedFiring());
 
     AutoPauseConfig off = AutoPauseConfig.from(config("OFF", "ENFORCE", "ANY", "DOWN_INSTANCES"));
     Assert.assertTrue(_detector
-        .evaluate(off, snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0).getFirings()
+        .evaluate(off, snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0).getFirings()
         .isEmpty());
   }
 
@@ -232,7 +232,7 @@ public class TestAutoPauseDetector {
         .evaluate(cfg, snapshot(NOW, 0, 0, 6, NOW - 200_000, 0), new HashMap<>(), 0).getFirings()
         .isEmpty());
     Assert.assertEquals(_detector
-        .evaluate(cfg, snapshot(NOW, 0, 0, 6, NOW - 310_000, 0), new HashMap<>(), 0).getFirings()
+        .evaluate(cfg, snapshot(NOW, 0, 0, 6, NOW - 370_000, 0), new HashMap<>(), 0).getFirings()
         .size(), 1);
   }
 
@@ -295,14 +295,14 @@ public class TestAutoPauseDetector {
     Map<String, Long> none = new HashMap<>();
 
     AutoPauseDetector.Decision first =
-        _detector.evaluate(cfg, snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), none, 0);
+        _detector.evaluate(cfg, snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), none, 0);
     Assert.assertEquals(first.getRulesToLatch().size(), 1);
 
     // Outage continues after resume: latched rule does not fire again
     Map<String, Long> latched = new HashMap<>();
     latched.put("r", 0L);
     AutoPauseDetector.Decision still = _detector.evaluate(cfg,
-        snapshot(NOW + 1000, 20, NOW - 130_000, 0, 0, 0), none, 0, latched);
+        snapshot(NOW + 1000, 20, NOW - 190_000, 0, 0, 0), none, 0, latched);
     Assert.assertNull(still.getEnforcedFiring());
     Assert.assertEquals(still.getLatched().get("r"), Long.valueOf(0L));
 
@@ -312,16 +312,16 @@ public class TestAutoPauseDetector {
     Assert.assertEquals(healthy.getLatched().get("r"), Long.valueOf(NOW + 2000));
     Assert.assertTrue(healthy.getNextEvalDelayMs() > 0);
     AutoPauseDetector.Decision again = _detector.evaluate(cfg,
-        snapshot(NOW + 3000, 20, NOW - 130_000, 0, 0, 0), none, 0, healthy.getLatched());
+        snapshot(NOW + 3000, 20, NOW - 190_000, 0, 0, 0), none, 0, healthy.getLatched());
     Assert.assertNull(again.getEnforcedFiring());
     Assert.assertEquals(again.getLatched().get("r"), Long.valueOf(0L));
 
     // False for the clear period releases the latch, then the rule can fire again
     AutoPauseDetector.Decision cleared = _detector.evaluate(cfg,
-        snapshot(NOW + 140_000, 0, 0, 0, 0, 0), none, 0, healthy.getLatched());
+        snapshot(NOW + 200_000, 0, 0, 0, 0, 0), none, 0, healthy.getLatched());
     Assert.assertTrue(cleared.getLatched().isEmpty());
     Assert.assertNotNull(_detector.evaluate(cfg,
-        snapshot(NOW + 141_000, 20, NOW + 141_000 - 130_000, 0, 0, 0), none, 0,
+        snapshot(NOW + 201_000, 20, NOW + 201_000 - 190_000, 0, 0, 0), none, 0,
         cleared.getLatched()).getEnforcedFiring());
   }
 
@@ -335,7 +335,7 @@ public class TestAutoPauseDetector {
     latched.put("r", 0L);
     latched.put("gone", 0L);
     AutoPauseDetector.Decision d = _detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 130_000, 0, 0, 100),
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 100),
         new HashMap<>(Collections.singletonMap("ERROR_PARTITIONS", NOW - 400_000)), NOW - 1000,
         latched);
     Assert.assertEquals(d.getEnforcedFiring().getRule(), "other");
@@ -431,7 +431,7 @@ public class TestAutoPauseDetector {
     AutoPauseConfig cfg =
         AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "DOWN_INSTANCES"));
     AutoPauseDetector.Decision decision = _detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 60_000, 0, 0, 0), new HashMap<>(), 0);
+        snapshot(NOW, 15, NOW - 90_000, 0, 0, 0), new HashMap<>(), 0);
     double[] metrics = decision.getMetrics().get("r").get("DOWN_INSTANCES");
     Assert.assertEquals(metrics[0], 0.0);
     Assert.assertEquals(metrics[1], 0.5);
@@ -478,7 +478,7 @@ public class TestAutoPauseDetector {
   public void testAnyRuleEnforcesWhenLogOnlySiblingAlsoBreaches() {
     AutoPauseConfig cfg = AutoPauseConfig.from(mixedConfig("ANY", "ENFORCE", "LOG_ONLY"));
     AutoPauseDetector.Decision both = _detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 130_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
+        snapshot(NOW, 15, NOW - 190_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
     Assert.assertNotNull(both.getEnforcedFiring());
     Assert.assertEquals(both.getRulesToLatch().size(), 1);
     Assert.assertTrue(both.getEnforcedFiring().getDescription().contains("STUCK_TRANSITIONS"));
@@ -496,7 +496,7 @@ public class TestAutoPauseDetector {
     AutoPauseConfig cfg = AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "LOG_ONLY"));
     // The LOG_ONLY trigger does not breach, yet the ENFORCE trigger alone pauses
     Assert.assertNotNull(_detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0).getEnforcedFiring());
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0).getEnforcedFiring());
     // Only the LOG_ONLY trigger breaches: nothing enforcing is true
     Assert.assertTrue(_detector.evaluate(cfg,
         snapshot(NOW, 0, 0, 6, NOW - 400_000, 0), new HashMap<>(), 0).getFirings().isEmpty());
@@ -504,7 +504,7 @@ public class TestAutoPauseDetector {
     // With only LOG_ONLY triggers the rule just logs
     AutoPauseConfig shadow = AutoPauseConfig.from(mixedConfig("ALL", "LOG_ONLY", "LOG_ONLY"));
     AutoPauseDetector.Decision d = _detector.evaluate(shadow,
-        snapshot(NOW, 15, NOW - 130_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
+        snapshot(NOW, 15, NOW - 190_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
     Assert.assertEquals(d.getFirings().size(), 1);
     Assert.assertNull(d.getEnforcedFiring());
   }
@@ -523,7 +523,7 @@ public class TestAutoPauseDetector {
     // ALL with an OFF trigger cannot fire at all
     AutoPauseDetector.Decision all = _detector.evaluate(
         AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "OFF")),
-        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0, latched);
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0, latched);
     Assert.assertEquals(all.getLatched().get("r"), Long.valueOf(NOW));
   }
 
@@ -533,7 +533,7 @@ public class TestAutoPauseDetector {
     // DOWN_INSTANCES is still down but STUCK_TRANSITIONS is clear, so the ALL rule cannot fire
     AutoPauseDetector.Decision d = _detector.evaluate(
         AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "ENFORCE")),
-        snapshot(NOW, 15, NOW - 130_000, 0, 0, 0), new HashMap<>(), 0, latched);
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0, latched);
     Assert.assertEquals(d.getLatched().get("r"), Long.valueOf(NOW));
   }
 
@@ -619,5 +619,111 @@ public class TestAutoPauseDetector {
         snapshot(NOW, 0, 0, 0, 0, 50), persisted, NOW - 1000);
     Assert.assertEquals(d.getFirings().get(0).getRule(), "a");
     Assert.assertEquals(d.getEnforcedFiring().getRule(), "a");
+  }
+
+  private static AutoPauseSnapshot bigCluster(long now, int down, long downSince, int stuck,
+      long stuckSince) {
+    Map<String, Long> d = new HashMap<>();
+    for (int i = 0; i < down; i++) {
+      d.put("d" + i, downSince);
+    }
+    Map<String, Long> st = new HashMap<>();
+    for (int i = 0; i < stuck; i++) {
+      st.put("l" + i, stuckSince);
+    }
+    return new AutoPauseSnapshot(now, 500, 500 - down, d, st, 1000, 0, 0);
+  }
+
+  @Test
+  public void testNoPollingUntilEnoughInstancesCouldMature() {
+    // 10% of 500 is 50 instances held for 120s
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "DOWN_INSTANCES"));
+
+    // One host down is far below 50: waiting cannot make the trigger fire
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 1, NOW - 10_000, 0, 0),
+        new HashMap<>(), 0).getNextEvalDelayMs() < 0);
+    // 49 is still one short
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 49, NOW - 10_000, 0, 0),
+        new HashMap<>(), 0).getNextEvalDelayMs() < 0);
+    // 50 are down but not for long enough: poll until they mature
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 50, NOW - 10_000, 0, 0),
+        new HashMap<>(), 0).getNextEvalDelayMs() > 0);
+  }
+
+  @Test
+  public void testRemainingIsTimeUntilThresholdCohortMatures() {
+    AutoPauseTriggerConfig c = AutoPauseTriggerConfig.parse("DOWN_INSTANCES",
+        map("mode", "ENFORCE", "percent", "10", "durationMs", "120000"));
+    Map<String, Long> down = new HashMap<>();
+    for (int i = 0; i < 40; i++) {
+      down.put("old" + i, NOW - 100_000);
+    }
+    for (int i = 0; i < 20; i++) {
+      down.put("new" + i, NOW - 30_000);
+    }
+    AutoPauseSnapshot s = new AutoPauseSnapshot(NOW, 500, 440, down, new HashMap<>(), 1000, 0, 0);
+    // The 50th oldest is a "new" host down 30s; 120s plus the skew tolerance must pass for it
+    Assert.assertEquals(
+        new BuiltInAutoPauseTriggers.DownInstances().remainingUntilMatureMs(s, c),
+        120_000L + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS - 30_000L);
+  }
+
+  @Test
+  public void testOrdinaryPendingMessagesDoNotCausePolling() {
+    // 5% of 500 live instances must hold a stuck candidate before polling is useful
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "STUCK_TRANSITIONS"));
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 0, 0, 3, NOW - 1000),
+        new HashMap<>(), 0).getNextEvalDelayMs() < 0);
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 0, 0, 25, NOW - 1000),
+        new HashMap<>(), 0).getNextEvalDelayMs() > 0);
+  }
+
+  @Test
+  public void testMatureWindowStillSchedulesHeartbeat() {
+    AutoPauseConfig cfg = AutoPauseConfig.from(
+        config("ENFORCE", "ENFORCE", "ALL", "ERROR_PARTITIONS,DOWN_INSTANCES"));
+    // Errors held past their 300s duration but DOWN_INSTANCES is not breached: no firing
+    Map<String, Long> persisted =
+        new HashMap<>(Collections.singletonMap("ERROR_PARTITIONS", NOW - 310_000));
+    AutoPauseSnapshot errors = snapshot(NOW, 0, 0, 0, 0, 50);
+
+    // Just evaluated 20s ago, so the next run is due in 40s
+    AutoPauseDetector.Decision recent = _detector.evaluate(cfg, errors, persisted, NOW - 20_000);
+    Assert.assertTrue(recent.getFirings().isEmpty());
+    Assert.assertEquals(recent.getNextEvalDelayMs(), 40_000L);
+
+    // The heartbeat is written now, so the next run is a full interval away
+    AutoPauseDetector.Decision due = _detector.evaluate(cfg, errors, persisted, NOW - 70_000);
+    Assert.assertTrue(due.isStateChanged());
+    Assert.assertEquals(due.getNextEvalDelayMs(), AutoPauseDetector.HEARTBEAT_INTERVAL_MS);
+  }
+
+  @Test
+  public void testNoHeartbeatWhenNoWindowIsOpen() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS"));
+    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 0, 0, 0, 0, 0), new HashMap<>(),
+        NOW - 1000).getNextEvalDelayMs() < 0);
+  }
+
+  @Test
+  public void testControllerClockAheadDoesNotMakeFreshMessagesStuck() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "STUCK_TRANSITIONS"));
+    // Read 5 minutes ago by a participant clock that is 40s behind: really 4m20s old
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 0, 0, 50, NOW - 300_000),
+        new HashMap<>(), 0).getFirings().isEmpty());
+    // Old enough even after allowing for the skew
+    Assert.assertNotNull(_detector.evaluate(cfg,
+        bigCluster(NOW, 0, 0, 50, NOW - 370_000), new HashMap<>(), 0).getEnforcedFiring());
+  }
+
+  @Test
+  public void testSkewToleranceDoesNotDelayImmediateTriggers() {
+    Assert.assertEquals(BuiltInAutoPauseTriggers.skewedDurationMs(0), 0L);
+    Assert.assertEquals(BuiltInAutoPauseTriggers.skewedDurationMs(120_000),
+        120_000L + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS);
   }
 }
