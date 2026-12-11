@@ -19,15 +19,19 @@ package org.apache.helix.controller.rebalancer.waged.constraints;
  * under the License.
  */
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinPool.ForkJoinWorkerThreadFactory;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
@@ -91,6 +95,23 @@ public class ConstraintBasedAlgorithmFactory {
 
   public static RebalanceAlgorithm getInstance(
       Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> preferences) {
+    return getInstance(preferences, Collections.emptyMap());
+  }
+
+  /**
+   * Same as {@link #getInstance(Map)}, with base weights supplied for this algorithm instance only.
+   * Keys are soft constraint class simple names, as in soft-constraint-weight.properties; a value
+   * replaces the configured base weight before the preference multipliers apply. The shared
+   * configured weights are not modified, so instances with different weights can run side by side.
+   *
+   * @param preferences the global rebalance preferences
+   * @param constraintWeightOverrides base weight per soft constraint class simple name
+   * @throws IllegalArgumentException if a key does not name a soft constraint this algorithm uses, or
+   *         a weight is null, not finite or negative
+   */
+  public static RebalanceAlgorithm getInstance(
+      Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> preferences,
+      Map<String, Float> constraintWeightOverrides) {
     List<HardConstraint> hardConstraints =
         ImmutableList.of(new FaultZoneAwareConstraint(), new NodeCapacityConstraint(),
             new ReplicaActivateConstraint(), new NodeMaxPartitionLimitConstraint(),
@@ -117,12 +138,14 @@ public class ConstraintBasedAlgorithmFactory {
             new InstancePartitionsCountConstraint(), new ResourcePartitionAntiAffinityConstraint(),
             new TopStateMaxCapacityUsageInstanceConstraint(),
             new MaxCapacityUsageInstanceConstraint());
+    checkWeightOverrides(softConstraints, constraintWeightOverrides);
     Map<SoftConstraint, Float> softConstraintsWithWeight = Maps.toMap(softConstraints, key -> {
       if (key instanceof BaselineInfluenceConstraint && forceBaselineConverge) {
         return FORCE_BASELINE_CONVERGE_WEIGHT;
       }
 
-      float weight = MODEL.get(key.getClass().getSimpleName());
+      String constraintName = key.getClass().getSimpleName();
+      float weight = constraintWeightOverrides.getOrDefault(constraintName, MODEL.get(constraintName));
       // Note that BaselineInfluenceConstraint is a constraint that promotes movement for evenness,
       // and is therefore controlled by the evenness preference. Only PartitionMovementConstraint
       // contributes to less movement.
@@ -139,6 +162,31 @@ public class ConstraintBasedAlgorithmFactory {
 
     ForkJoinPool constraintEvaluationPool = getSharedConstraintEvaluationPool();
     return new ConstraintBasedAlgorithm(hardConstraints, softConstraintsWithWeight, constraintEvaluationPool);
+  }
+
+  private static void checkWeightOverrides(List<SoftConstraint> softConstraints,
+      Map<String, Float> constraintWeightOverrides) {
+    Set<String> used = softConstraints.stream().map(c -> c.getClass().getSimpleName())
+        .collect(Collectors.toCollection(TreeSet::new));
+    for (Map.Entry<String, Float> override : constraintWeightOverrides.entrySet()) {
+      if (!used.contains(override.getKey())) {
+        throw new IllegalArgumentException(
+            "Unknown soft constraint " + override.getKey() + "; the algorithm uses: " + used);
+      }
+      Float weight = override.getValue();
+      if (weight == null || !Float.isFinite(weight) || weight < 0) {
+        throw new IllegalArgumentException("Weight of " + override.getKey()
+            + " must be a finite number of at least 0, got " + weight);
+      }
+    }
+  }
+
+  /**
+   * @return a copy of the configured base weights of the soft constraints, keyed by class simple
+   *         name, before the preference multipliers apply
+   */
+  public static Map<String, Float> getConstraintWeights() {
+    return Collections.unmodifiableMap(new HashMap<>(MODEL));
   }
 
   /**
