@@ -150,6 +150,10 @@ public class CallbackHandler implements IZkChildListener, IZkDataListener {
   // (see subscribeForChanges), so a transient read failure cannot pin a wrong classification.
   private final Map<String, Integer> _childPathBucketSize = new ConcurrentHashMap<>();
 
+  // Children found without this handler's data listener by the previous unwatched child audit.
+  // Only the audit timer thread uses it.
+  private volatile Set<String> _unwatchedChildren = Collections.emptySet();
+
   /**
    * maintain the expected notification types
    * this is fix for HELIX-195: race condition between FINALIZE callbacks and Zk callbacks
@@ -309,6 +313,45 @@ public class CallbackHandler implements IZkChildListener, IZkDataListener {
 
   public String getPath() {
     return _path;
+  }
+
+  ChangeType getChangeType() {
+    return _changeType;
+  }
+
+  /*
+   * Counts children of the watched path that have no data listener from this handler, which
+   * subscribeForChanges installs on every child. A lost child-change callback leaves a new child
+   * unwatched and its updates invisible. A child is counted only if the previous audit also found
+   * it unwatched, so a subscription that is merely still in flight is not reported.
+   */
+  int auditUnwatchedChildren() {
+    if (!_ready || !_watchChild || !_eventTypes.contains(EventType.NodeChildrenChanged)) {
+      _unwatchedChildren = Collections.emptySet();
+      return 0;
+    }
+    List<String> children;
+    try {
+      children = _zkClient.getChildren(_path);
+    } catch (ZkNoNodeException e) {
+      children = Collections.emptyList();
+    }
+    Set<String> unwatched = new HashSet<>();
+    List<String> unwatchedTwice = new ArrayList<>();
+    for (String child : children) {
+      if (!_zkClient.hasDataListener(_path + "/" + child, this)) {
+        unwatched.add(child);
+        if (_unwatchedChildren.contains(child)) {
+          unwatchedTwice.add(child);
+        }
+      }
+    }
+    _unwatchedChildren = unwatched;
+    if (!unwatchedTwice.isEmpty()) {
+      logger.warn("CallbackHandler {}, {} children of path: {} have no data listener: {}", _uid,
+          unwatchedTwice.size(), _path, unwatchedTwice);
+    }
+    return unwatchedTwice.size();
   }
 
   public void enqueueTask(NotificationContext changeContext) throws Exception {

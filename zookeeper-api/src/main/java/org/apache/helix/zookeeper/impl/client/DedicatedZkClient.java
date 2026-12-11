@@ -147,6 +147,11 @@ public class DedicatedZkClient implements RealmAwareZkClient {
   }
 
   @Override
+  public boolean hasDataListener(String path, IZkDataListener listener) {
+    return _rawZkClient.hasDataListener(path, listener);
+  }
+
+  @Override
   public void subscribeStateChanges(IZkStateListener listener) {
     _rawZkClient.subscribeStateChanges(listener);
   }
