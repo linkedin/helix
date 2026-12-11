@@ -224,6 +224,36 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
         .isFeasible());
   }
 
+  @DataProvider(name = "inactiveTargets")
+  public Object[][] inactiveTargets() {
+    // {target is live, target's current operation, proposed operation}
+    return new Object[][] {
+        {false, InstanceConstants.InstanceOperation.ENABLE,
+            InstanceConstants.InstanceOperation.EVACUATE},
+        {false, InstanceConstants.InstanceOperation.ENABLE,
+            InstanceConstants.InstanceOperation.UNKNOWN},
+        {true, InstanceConstants.InstanceOperation.DISABLE,
+            InstanceConstants.InstanceOperation.UNKNOWN}};
+  }
+
+  /**
+   * The what-if runs with delayed rebalance off, where WAGED places replicas only on live ENABLE
+   * instances. A target that is down or DISABLE holds none in either run, so draining it is
+   * certified without running the what-if.
+   */
+  @Test(dataProvider = "inactiveTargets")
+  public void testInactiveTargetSkipsWhatIf(boolean live,
+      InstanceConstants.InstanceOperation currentOp,
+      InstanceConstants.InstanceOperation proposedOp) {
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    doReturn(instance(INSTANCE, currentOp)).when(dataAccessor)
+        .getProperty(BUILDER.instanceConfig(INSTANCE));
+    doReturn(live ? ImmutableList.of(INSTANCE, "instance1") : ImmutableList.of("instance1"))
+        .when(dataAccessor).getChildNames(BUILDER.liveInstances());
+    Assert.assertTrue(
+        rule.validate(context(dataAccessor, proposedOp, PROVIDER_MUST_NOT_RUN)).isFeasible());
+  }
+
   @Test
   public void testEvacuateFeasibleWhenReplicasFitElsewhere() {
     // Every partition keeps the same replica count after the drain: the operation is safe.
@@ -304,6 +334,80 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
     Assert.assertFalse(result.isFeasible());
     Assert.assertTrue(result.getViolations().get(0).getMessage()
         .contains("on instances instance0, instance1 reduces"), result.getViolations().toString());
+  }
+
+  @Test
+  public void testBatchDrainsOnlyLiveEnabledTargets() {
+    // instance0 is live and ENABLE; instance3 is down. Only instance0 is drained in the what-if, so
+    // the verdict names it alone.
+    Map<String, ResourceAssignment> baseline = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0",
+            ImmutableMap.of("instance0", "MASTER", "instance1", "SLAVE"))));
+    Map<String, ResourceAssignment> candidate = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
+    WagedAssignmentProvider provider =
+        (cfg, instanceConfigs, liveInstances, idealStates, resourceConfigs) -> {
+          Assert.assertTrue(instanceConfigs.stream()
+                  .filter(ic -> ic != null && "instance3".equals(ic.getInstanceName()))
+                  .allMatch(InstanceConfig::isAssignable),
+              "the down target must not be drained in either what-if run");
+          return fixedProvider(baseline, candidate).computeTargetAssignment(cfg, instanceConfigs,
+              liveInstances, idealStates, resourceConfigs);
+        };
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    doReturn(assignableInstance("instance3")).when(dataAccessor)
+        .getProperty(BUILDER.instanceConfig("instance3"));
+    doReturn(ImmutableList.of(assignableInstance(INSTANCE), assignableInstance("instance1"),
+        assignableInstance("instance2"), assignableInstance("instance3"))).when(dataAccessor)
+        .getChildValues(BUILDER.instanceConfigs(), true);
+
+    ValidationResult result = rule.validate(GuardrailContext.newBuilder(CLUSTER)
+        .dataAccessor(dataAccessor)
+        .instanceNames(ImmutableList.of(INSTANCE, "instance3"))
+        .proposedInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE)
+        .wagedAssignmentProvider(provider)
+        .build());
+    Assert.assertFalse(result.isFeasible());
+    Assert.assertTrue(result.getViolations().get(0).getMessage()
+        .contains("on instance instance0 reduces"), result.getViolations().toString());
+  }
+
+  @Test
+  public void testNoLiveInstancesStillRunsWhatIf() {
+    // An empty live list cannot be told apart from a missing LIVEINSTANCES path, so the target is
+    // not skipped as down and the what-if still decides.
+    Map<String, ResourceAssignment> baseline = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0",
+            ImmutableMap.of("instance0", "MASTER", "instance1", "SLAVE"))));
+    Map<String, ResourceAssignment> candidate = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    doReturn(ImmutableList.of()).when(dataAccessor).getChildNames(BUILDER.liveInstances());
+    ValidationResult result = rule.validate(context(dataAccessor,
+        InstanceConstants.InstanceOperation.EVACUATE, fixedProvider(baseline, candidate)));
+    Assert.assertFalse(result.isFeasible());
+  }
+
+  @Test
+  public void testSkipAndWhatIfUseOneLiveInstanceRead() {
+    // The live set is read once, so the what-if simulates the same live instances the skip judged
+    // even if the set changes between reads.
+    List<String> firstRead = ImmutableList.of(INSTANCE, "instance1", "instance2");
+    Map<String, ResourceAssignment> assignment = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
+    List<List<String>> simulatedLiveInstances = new ArrayList<>();
+    WagedAssignmentProvider provider =
+        (cfg, instanceConfigs, liveInstances, idealStates, resourceConfigs) -> {
+          simulatedLiveInstances.add(liveInstances);
+          return assignment;
+        };
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    doReturn(firstRead, ImmutableList.of("instance1")).when(dataAccessor)
+        .getChildNames(BUILDER.liveInstances());
+    Assert.assertTrue(rule.validate(
+        context(dataAccessor, InstanceConstants.InstanceOperation.EVACUATE, provider))
+        .isFeasible());
+    Assert.assertEquals(simulatedLiveInstances, ImmutableList.of(firstRead, firstRead));
   }
 
   @Test
