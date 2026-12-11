@@ -198,7 +198,6 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
     doReturn(clusterConfig).when(dataAccessor).getProperty(BUILDER.clusterConfig());
     doReturn(assignableInstance(INSTANCE)).when(dataAccessor)
         .getProperty(BUILDER.instanceConfig(INSTANCE));
-    doReturn(ImmutableList.of(INSTANCE)).when(dataAccessor).getChildNames(BUILDER.liveInstances());
     doReturn(ImmutableList.of(new IdealState("nonWagedResource"))).when(dataAccessor)
         .getChildValues(BUILDER.idealStates(), true);
     Assert.assertTrue(rule.validate(
@@ -218,7 +217,6 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
     doReturn(clusterConfig).when(dataAccessor).getProperty(BUILDER.clusterConfig());
     doReturn(assignableInstance(INSTANCE)).when(dataAccessor)
         .getProperty(BUILDER.instanceConfig(INSTANCE));
-    doReturn(ImmutableList.of(INSTANCE)).when(dataAccessor).getChildNames(BUILDER.liveInstances());
     doReturn(ImmutableList.of(anyLiveInstanceWagedIdealState(RESOURCE))).when(dataAccessor)
         .getChildValues(BUILDER.idealStates(), true);
     Assert.assertTrue(rule.validate(
@@ -375,18 +373,41 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
   }
 
   @Test
-  public void testUnknownLivenessStillRunsWhatIf() {
-    // A failed live-instance read (null) cannot show the target is down, so it is still simulated.
+  public void testNoLiveInstancesStillRunsWhatIf() {
+    // An empty live list cannot be told apart from a missing LIVEINSTANCES path, so the target is
+    // not skipped as down and the what-if still decides.
     Map<String, ResourceAssignment> baseline = ImmutableMap.of(RESOURCE, resourceAssignment(
         ImmutableMap.of(RESOURCE + "_0",
             ImmutableMap.of("instance0", "MASTER", "instance1", "SLAVE"))));
     Map<String, ResourceAssignment> candidate = ImmutableMap.of(RESOURCE, resourceAssignment(
         ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
     HelixDataAccessor dataAccessor = simulationAccessor();
-    doReturn(null).when(dataAccessor).getChildNames(BUILDER.liveInstances());
+    doReturn(ImmutableList.of()).when(dataAccessor).getChildNames(BUILDER.liveInstances());
     ValidationResult result = rule.validate(context(dataAccessor,
         InstanceConstants.InstanceOperation.EVACUATE, fixedProvider(baseline, candidate)));
     Assert.assertFalse(result.isFeasible());
+  }
+
+  @Test
+  public void testSkipAndWhatIfUseOneLiveInstanceRead() {
+    // The live set is read once, so the what-if simulates the same live instances the skip judged
+    // even if the set changes between reads.
+    List<String> firstRead = ImmutableList.of(INSTANCE, "instance1", "instance2");
+    Map<String, ResourceAssignment> assignment = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
+    List<List<String>> simulatedLiveInstances = new ArrayList<>();
+    WagedAssignmentProvider provider =
+        (cfg, instanceConfigs, liveInstances, idealStates, resourceConfigs) -> {
+          simulatedLiveInstances.add(liveInstances);
+          return assignment;
+        };
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    doReturn(firstRead, ImmutableList.of("instance1")).when(dataAccessor)
+        .getChildNames(BUILDER.liveInstances());
+    Assert.assertTrue(rule.validate(
+        context(dataAccessor, InstanceConstants.InstanceOperation.EVACUATE, provider))
+        .isFeasible());
+    Assert.assertEquals(simulatedLiveInstances, ImmutableList.of(firstRead, firstRead));
   }
 
   @Test

@@ -112,11 +112,23 @@ final class WagedRebalanceFeasibilityWhatIf {
   }
 
   /**
+   * The live instance names, never null. Callers read them once and pass the same list to
+   * {@link #evaluate}, so their own checks and the what-if see the same live set.
+   */
+  static List<String> readLiveInstances(ReadOnlyDataAccessor dataAccessor) {
+    List<String> liveInstances =
+        dataAccessor.getChildNames(dataAccessor.keyBuilder().liveInstances());
+    return liveInstances == null ? Collections.emptyList() : liveInstances;
+  }
+
+  /**
    * Run the baseline-vs-candidate WAGED what-if and report partitions that lose placeable replicas.
    *
    * @param context the guard-rail context (supplies the {@link WagedAssignmentProvider}, the
    *     read-only accessor and the cluster name)
    * @param clusterConfig the cluster config to simulate against (already read by the caller)
+   * @param liveInstances the live instance names from {@link #readLiveInstances}, used by both
+   *     simulations
    * @param currentConfigs the targets' current {@link InstanceConfig}s (baseline), by instance name
    * @param candidateConfigs the targets' {@link InstanceConfig}s with the mutation applied
    *     (candidate), keyed like {@code currentConfigs}; every target is mutated in one candidate run
@@ -130,9 +142,10 @@ final class WagedRebalanceFeasibilityWhatIf {
    * @param ruleId the reporting rule's id, used to tag every {@link Violation}
    */
   static ValidationResult evaluate(GuardrailContext context, ClusterConfig clusterConfig,
-      Map<String, InstanceConfig> currentConfigs, Map<String, InstanceConfig> candidateConfigs,
-      List<IdealState> wagedIdealStates, String mutationDescription, String remedyHint,
-      String ruleId, boolean attemptDrainFastPath) {
+      List<String> liveInstances, Map<String, InstanceConfig> currentConfigs,
+      Map<String, InstanceConfig> candidateConfigs, List<IdealState> wagedIdealStates,
+      String mutationDescription, String remedyHint, String ruleId,
+      boolean attemptDrainFastPath) {
     String targets = (candidateConfigs.size() == 1 ? "instance " : "instances ")
         + String.join(", ", candidateConfigs.keySet());
     ReadOnlyDataAccessor dataAccessor = context.getDataAccessor();
@@ -156,10 +169,6 @@ final class WagedRebalanceFeasibilityWhatIf {
 
     List<InstanceConfig> baselineInstanceConfigs =
         dataAccessor.getChildValues(keyBuilder.instanceConfigs(), true);
-    List<String> liveInstances = dataAccessor.getChildNames(keyBuilder.liveInstances());
-    if (liveInstances == null) {
-      liveInstances = Collections.emptyList();
-    }
 
     // Candidate instance-config list = baseline with each target replaced by its mutated copy.
     List<InstanceConfig> candidateInstanceConfigs =

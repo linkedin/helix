@@ -55,10 +55,14 @@ import org.slf4j.LoggerFactory;
  * than a hard-coded operation list, so it covers the capacity-reducing transitions
  * ({@code ENABLE|DISABLE -> EVACUATE|UNKNOWN}) and skips operations that keep or return the instance to
  * the pool ({@code ENABLE}, {@code DISABLE}, {@code SWAP_IN}) or act on an already non-assignable one.
- * It also skips a target that is down or {@code DISABLE}d: the what-if simulates the steady state
- * with delayed rebalance off, where WAGED places replicas only on live {@code ENABLE} instances, so
- * such a target holds no replicas in either the baseline or the candidate and draining it cannot
- * change the simulated placement.
+ * It also skips a target that is down or {@code DISABLE}d. The what-if runs with delayed rebalance
+ * off, where only live {@code ENABLE} instances are active and hold replicas, so such a target
+ * holds none in either run and both runs place replicas on the same active instances: each
+ * partition's placeable replica count, which is all this rule compares, is the same. Draining it
+ * still changes WAGED's global baseline, which spans every assignable instance. In theory that
+ * could make the candidate's baseline fail (for example {@code CAPACITY_DEFICIT}), which the full
+ * what-if would report as a block and this skip certifies instead. That is very unlikely, because
+ * the remaining assignable instances still include every active one.
  * <p>
  * <b>Check.</b> When the operation moves the target out of the pool, the rule delegates to the shared
  * {@link WagedRebalanceFeasibilityWhatIf}: it runs the read-only WAGED what-if (via the injected
@@ -147,8 +151,9 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       return ValidationResult.feasible();
     }
 
+    List<String> liveInstances = WagedRebalanceFeasibilityWhatIf.readLiveInstances(dataAccessor);
     List<String> inactiveTargets =
-        removeTargetsOutsideSteadyStateActivePool(dataAccessor, currentConfigs, candidateConfigs);
+        removeTargetsOutsideSteadyStateActivePool(liveInstances, currentConfigs, candidateConfigs);
     if (!inactiveTargets.isEmpty()) {
       LOG.info("Skipped the WAGED what-if for operation {} on {} in cluster {}: down or DISABLE, "
               + "so outside the steady-state active pool in both the baseline and the candidate.",
@@ -167,21 +172,20 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       return ValidationResult.feasible();
     }
 
-    return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig, currentConfigs,
-        candidateConfigs, wagedIdealStates, "operation " + proposedOp,
+    return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig, liveInstances,
+        currentConfigs, candidateConfigs, wagedIdealStates, "operation " + proposedOp,
         "Free up assignable capacity, or add instances to the assignable pool", RULE_ID, true);
   }
 
   // The what-if disables delayed rebalance, so WAGED's active pool is exactly the live instances
-  // whose operation is ENABLE (getEnabledLiveInstances). A target outside it places no replicas in
-  // the baseline or the candidate, so both runs would compute the same assignment. Removes such
-  // targets from both maps and returns their names. If liveness cannot be read, keeps every target.
+  // whose operation is ENABLE (getEnabledLiveInstances). A target outside it holds no replicas in
+  // either run, so every partition's placeable replica count is the same (see the class Javadoc).
+  // Removes such targets from both maps and returns their names. An empty live list cannot be told
+  // apart from a missing LIVEINSTANCES path, so it keeps every target and the what-if decides.
   private static List<String> removeTargetsOutsideSteadyStateActivePool(
-      ReadOnlyDataAccessor dataAccessor, Map<String, InstanceConfig> currentConfigs,
+      List<String> liveInstanceNames, Map<String, InstanceConfig> currentConfigs,
       Map<String, InstanceConfig> candidateConfigs) {
-    List<String> liveInstanceNames =
-        dataAccessor.getChildNames(dataAccessor.keyBuilder().liveInstances());
-    if (liveInstanceNames == null) {
+    if (liveInstanceNames.isEmpty()) {
       return Collections.emptyList();
     }
     Set<String> liveInstances = new HashSet<>(liveInstanceNames);
