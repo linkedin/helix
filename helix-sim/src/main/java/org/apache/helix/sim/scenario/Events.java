@@ -299,11 +299,13 @@ public final class Events {
         throw new IllegalArgumentException("{pick: " + pick + "} needs pattern: <regex>");
       }
       if (pick == null || "zone".equals(pick) || "re".equals(pick) || "regex".equals(pick)) {
-        if (pick == null && (map.containsKey("count") || map.containsKey("key"))) {
-          throw new IllegalArgumentException("A selector with count or key needs a pick, for example "
-              + "{pick: hottest-top, count: 2}");
+        boolean filtered = map.get("zone") != null || map.get("pattern") != null;
+        if (map.containsKey("key") || (map.containsKey("count") && !filtered)) {
+          throw new IllegalArgumentException("A selector with " + (map.containsKey("key") ? "key" : "count")
+              + " needs a pick, for example {pick: hottest-top, count: 2}");
         }
-        pick = "all";
+        // With a zone or pattern, count takes that many of the matching instances, in name order.
+        pick = map.containsKey("count") ? "first" : "all";
       }
       count = map.get("count") == null ? 1 : ((Number) map.get("count")).intValue();
       key = map.get("key") == null ? key : map.get("key").toString();
@@ -331,6 +333,9 @@ public final class Events {
     switch (pick) {
       case "all":
         return universe;
+      case "first":
+        return universe.stream().sorted(RemovalOrder.ZONE_ORDER).limit(Math.max(0, count))
+            .collect(Collectors.toList());
       case "previously-disabled":
         return ctx.disabled.stream().filter(universe::contains).collect(Collectors.toList());
       case "previously-killed":
@@ -364,7 +369,8 @@ public final class Events {
             : new StatsCollector(state, key).nodes(state.getServedLayout());
         List<String> serving = universe.stream().filter(i -> nodes.containsKey(i) && nodes.get(i).serving)
             .collect(Collectors.toList());
-        List<String> order = RemovalOrder.order(RemovalOrder.Strategy.parse(pick), serving, nodes, key, ctx.random);
+        List<String> order = RemovalOrder.order(RemovalOrder.Strategy.parse(pick), serving, nodes, key, ctx.random,
+            Collections.emptyList(), RemovalOrder.tagGroups(state));
         return order.subList(0, Math.min(count, order.size()));
       }
       case "zone": {

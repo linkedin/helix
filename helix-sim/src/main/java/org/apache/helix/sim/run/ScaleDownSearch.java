@@ -297,7 +297,7 @@ class ScaleDownSearch {
     // Instances brought back up hold their share of their zone: order by WAGED's assignment, which still
     // has their replicas, and count their capacity.
     Map<String, NodeStats> orderNodes = !_reviveFirst.isEmpty() && state.getBestPossible() != null
-        ? withFaultZones(collector.nodes(state.getBestPossible())) : nodes;
+        ? withFaultZones(collector.nodes(assignment(state))) : nodes;
     List<String> order;
     if (_spec.nodes != null) {
       for (String instance : _spec.nodes) {
@@ -308,7 +308,8 @@ class ScaleDownSearch {
       }
       order = new ArrayList<>(new java.util.LinkedHashSet<>(_spec.nodes));
     } else {
-      order = RemovalOrder.order(strategy, candidates, orderNodes, _focusKey, new Random(seed), _reviveFirst);
+      order = RemovalOrder.order(strategy, candidates, orderNodes, _focusKey, new Random(seed), _reviveFirst,
+          RemovalOrder.tagGroups(state));
     }
     int maxK = _spec.max != null ? Math.min(_spec.max, order.size()) : order.size();
     _console.println("[" + variant.name + "] scale-down search: " + order.size() + " serving instances, order "
@@ -317,9 +318,9 @@ class ScaleDownSearch {
     List<Probe> probes = new ArrayList<>();
     Probe best = null;
     Probe firstFailure = null;
-    // Moves are counted against WAGED's assignment at the start, when the source has one.
-    Map<String, Map<String, Map<String, String>>> startAssignment =
-        state.getBestPossible() != null ? state.getBestPossible() : served;
+    // Moves are counted against the assignment at the start: WAGED's, when the source has one, and the
+    // served layout of the other resources.
+    Map<String, Map<String, Map<String, String>>> startAssignment = assignment(state);
     Probe zero = probe(state, settings, order, 0, variant.name, probes, startAssignment, null);
     // Start and end both describe WAGED's assignment: with nothing removed, and with the most removed.
     result.start = zero.stats;
@@ -725,15 +726,19 @@ class ScaleDownSearch {
     return union;
   }
 
-  /** @return the replicas the instances still serve: resource, partition, instance and state */
   /**
-   * @return the replicas on the instances, with a peer of the partition in ERROR on another instance
+   * @return the replicas of FULL_AUTO resources still on the instances (the ones an evacuation must move;
+   *         {@link #replicasOn} counts the same), with a peer of the partition in ERROR on another instance
    *         ("peerError") when there is one
    */
   static List<Map<String, String>> leftOn(ClusterState state, List<String> instances) {
     Set<String> set = new java.util.HashSet<>(instances);
     List<Map<String, String>> left = new ArrayList<>();
     state.getServedLayout().forEach((resource, partitions) -> partitions.forEach((partition, replicas) -> {
+      IdealState idealState = state.getSimulatedIdealStates().get(resource);
+      if (idealState == null || idealState.getRebalanceMode() != IdealState.RebalanceMode.FULL_AUTO) {
+        return;
+      }
       String peerError = replicas.entrySet().stream()
           .filter(r -> !set.contains(r.getKey()) && HelixDefinedState.ERROR.name().equals(r.getValue()))
           .map(Map.Entry::getKey).findFirst().orElse(null);

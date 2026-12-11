@@ -66,6 +66,8 @@ public class LocalClusterEngine implements Engine {
   private Thread _shutdownHook;
   /** Notes from the start (controller errors, a start that differs from the copy), reported with round 1. */
   private final List<String> _startNotes = new ArrayList<>();
+  /** Controller failures during the start: the controller does not retry them, so round 1 reports them. */
+  private final List<String> _startFailures = new ArrayList<>();
 
   @Override
   public String mode() {
@@ -113,9 +115,13 @@ public class LocalClusterEngine implements Engine {
     awaitController(withViews, System.currentTimeMillis() + _settings.roundTimeoutMillis);
     settle(bootstrap);
     readBack();
-    // Round 1 counts only its own passes and errors; what the start produced is a note.
+    // Round 1 counts only its own passes; a failure at the start counts for round 1, as the dry run
+    // would compute it there, since the controller does not retry a failed rebalance by itself.
     _versions = _cluster.assignmentVersions();
-    newControllerErrors().forEach(error -> _startNotes.add("at start: " + error));
+    _startFailures.addAll(newControllerErrors());
+    if (!_startFailures.isEmpty()) {
+      _startNotes.add(_startFailures.size() + " controller failure(s) at the start, counted in this round");
+    }
     if (!bootstrap.settled) {
       _startNotes.add("the start did not settle within the round timeout");
     }
@@ -259,6 +265,8 @@ public class LocalClusterEngine implements Engine {
     result.passes.put("global", versions[0] != _versions[0] ? 1L : 0L);
     result.passes.put("partial", versions[1] != _versions[1] ? 1L : 0L);
     _versions = versions;
+    result.failures.addAll(_startFailures);
+    _startFailures.clear();
     result.failures.addAll(newControllerErrors());
     for (String failure : result.failures) {
       result.failureCategories.add(failure.startsWith(ISOLATION_SKIPPED) ? "ISOLATION_SKIPPED"

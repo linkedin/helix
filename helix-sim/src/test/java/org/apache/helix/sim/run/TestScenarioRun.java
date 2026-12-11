@@ -38,6 +38,7 @@ import org.apache.helix.sim.report.RunData;
 import org.apache.helix.sim.scenario.ClusterConfigOverrides;
 import org.apache.helix.sim.scenario.EventSpec;
 import org.apache.helix.sim.scenario.Events;
+import org.apache.helix.sim.scenario.RemovalOrder;
 import org.apache.helix.sim.scenario.Scenario;
 import org.apache.helix.sim.scenario.ScenarioLoader;
 import org.apache.helix.sim.source.SpecSource;
@@ -120,6 +121,25 @@ public class TestScenarioRun {
     Assert.assertEquals(new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(
         new String[]{"report", runDir.toString(), "--format", "md"}), 0);
     Assert.assertTrue(Files.exists(runDir.resolve("report.md")));
+  }
+
+  @Test
+  public void testCliWritesTheRunWhenTheScenarioConfigFails() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli-bad-config");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI_BAD_CONFIG", 6, 1, 6, false)), clusterDir);
+    Path scenarioFile = work.resolve("scenario.yaml");
+    Files.write(scenarioFile, String.join("\n", "name: bad-config",
+        "clusterConfig: {defaultInstanceCapacity: {CU: -5}}", "variants: {prod: {}}",
+        "exit: {maxRounds: 2}").getBytes(StandardCharsets.UTF_8));
+    Path runDir = work.resolve("run");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", scenarioFile.toString(), "-o", runDir.toString()});
+    String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+    Assert.assertEquals(code, 2, text);
+    Assert.assertTrue(Files.exists(runDir.resolve("run.json")), text);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")), text);
   }
 
   @Test
@@ -260,6 +280,11 @@ public class TestScenarioRun {
       } catch (IllegalArgumentException expected) {
         Assert.assertTrue(expected.getMessage().contains("needs a pick"), expected.getMessage());
       }
+      // With a zone or a pattern, count takes that many of the matching instances, in name order.
+      Assert.assertEquals(Events.select(TestClusters.map("pick", "zone", "zone", "z01", "count", 1), ctx, i -> true),
+          java.util.Collections.singletonList(zone.stream().sorted(RemovalOrder.ZONE_ORDER).findFirst().get()));
+      Assert.assertEquals(Events.select(TestClusters.map("pattern", "node_[0-3]", "count", 2), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
       // zone and pattern narrow the instances a pick chooses from.
       List<String> hottestInZone = Events.select(TestClusters.map("pick", "hottest-top", "count", 2, "zone", "z01"),
           ctx, i -> true);
@@ -311,6 +336,56 @@ public class TestScenarioRun {
     }
   }
 
+  @Test
+  public void testConditionStatNames() throws Exception {
+    // A misspelled stat is rejected before anything runs.
+    try {
+      runOne(String.join("\n", "name: typo", "variants: {prod: {}}",
+          "exit: {failIf: \"violations.capcity > 0\", maxRounds: 2}"), DryRunEngine::new);
+      Assert.fail("a misspelled stat was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("exit.failIf reads violations.capcity"),
+          expected.getMessage());
+    }
+    Runner.VariantResult right = runOne(String.join("\n", "name: right", "variants: {prod: {}}",
+        "exit: {failIf: \"violations.capacity > 0\", maxRounds: 2}"), DryRunEngine::new);
+    Assert.assertEquals(right.verdict.status, Verdict.Status.PASS);
+    // A known stat the cluster does not report (drift.baseline needs WAGED resources) keeps the verdict.
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n", "name: optional-stat",
+        "variants: {prod: {}}", "exit: {until: \"missingTopState == 0\", failIf: \"drift.baseline > 0.5\", "
+            + "maxRounds: 2}")));
+    ByteArrayOutputStream console = new ByteArrayOutputStream();
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-optional-stat")),
+        new PrintStream(console, true, "UTF-8"), DryRunEngine::new, "CU");
+    ClusterState semiAuto = SpecSource.build(TestClusters.rebalancerSpec("TEST_NO_WAGED", 4, false,
+        TestClusters.map("name", "semi", "partitions", 4, "replicas", 2, "rebalancer", "semi-auto")));
+    Runner.VariantResult result = runner.run(semiAuto, 1).get(0);
+    Assert.assertEquals(result.verdict.status, Verdict.Status.PASS, result.verdict.toString());
+    Assert.assertTrue(console.toString("UTF-8").contains("warning: no round reported drift.baseline"),
+        console.toString("UTF-8"));
+  }
+
+  @Test
+  public void testScenariosThatCannotPassAreRejected() throws Exception {
+    // stableFor 2 counts from the last event's round (8), so a pass needs round 9.
+    for (String exit : new String[] {"{until: \"missingTopState == 0\", stableFor: 2, maxRounds: 8}",
+        "{stableFor: 2, maxRounds: 8}"}) {
+      Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n",
+          "name: cannot-pass",
+          "variants: {prod: {}}",
+          "events: [{at: 8, advanceClock: 1h}]",
+          "exit: " + exit)));
+      Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-cannot-pass")),
+          new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), DryRunEngine::new, "CU");
+      try {
+        runner.run(SpecSource.build(TestClusters.spec("TEST_CANNOT_PASS", 6, 1, 6, false)), 1);
+        Assert.fail("a scenario that cannot pass was accepted: " + exit);
+      } catch (IllegalArgumentException expected) {
+        Assert.assertTrue(expected.getMessage().contains("needs maxRounds 9"), expected.getMessage());
+      }
+    }
+  }
+
   private static Runner.VariantResult runOne(String scenarioText, java.util.function.Supplier<org.apache.helix.sim.engine.Engine> engines)
       throws Exception {
     Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(scenarioText));
@@ -334,17 +409,6 @@ public class TestScenarioRun {
     });
     Assert.assertEquals(result.verdict.status, Verdict.Status.FAIL);
     Assert.assertTrue(result.verdict.reason.contains("did not settle"), result.verdict.reason);
-  }
-
-  @Test
-  public void testMisspelledStatIsAnError() throws Exception {
-    Runner.VariantResult typo = runOne(String.join("\n", "name: typo", "variants: {prod: {}}",
-        "exit: {failIf: \"violations.capcity > 0\", maxRounds: 2}"), DryRunEngine::new);
-    Assert.assertEquals(typo.verdict.status, Verdict.Status.ERROR);
-    Assert.assertTrue(typo.verdict.reason.contains("violations.capcity"), typo.verdict.reason);
-    Runner.VariantResult right = runOne(String.join("\n", "name: right", "variants: {prod: {}}",
-        "exit: {failIf: \"violations.capacity > 0\", maxRounds: 2}"), DryRunEngine::new);
-    Assert.assertEquals(right.verdict.status, Verdict.Status.PASS);
   }
 
   @Test

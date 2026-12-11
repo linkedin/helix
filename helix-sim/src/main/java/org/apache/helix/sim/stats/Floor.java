@@ -43,7 +43,10 @@ public final class Floor {
     if (nodes == 0 || serving.stream().map(n -> n.capacity.get(key)).distinct().count() > 1) {
       return null;
     }
-    List<Long> weights = collector.topWeights(layout, key);
+    // Only what the serving instances hold: skew is measured over them, and a top state still on an
+    // evacuating or disabled instance is not part of the load they share.
+    List<Long> weights = collector.topWeights(layout, key,
+        serving.stream().map(n -> n.instance).collect(java.util.stream.Collectors.toSet()));
     if (weights.isEmpty()) {
       return null;
     }

@@ -806,14 +806,9 @@ public class TestScaleDownSearch {
   }
 
   @Test
-  public void testPeerInErrorIsADrainBlocker() {
-    ClusterState state = new ClusterState("TEST_PEER_ERROR");
-    org.apache.helix.model.LiveInstance live = new org.apache.helix.model.LiveInstance("n1");
-    live.setSessionId("s1");
-    state.putLiveInstance(live);
-    org.apache.helix.model.LiveInstance live0 = new org.apache.helix.model.LiveInstance("n0");
-    live0.setSessionId("s0");
-    state.putLiveInstance(live0);
+  public void testPeerInErrorIsADrainBlocker() throws Exception {
+    // db is a FULL_AUTO resource: the evacuation must move its replicas.
+    ClusterState state = TestClusters.tiny("TEST_PEER_ERROR");
     Map<String, Map<String, Map<String, String>>> layout = new java.util.TreeMap<>();
     TestClusters.place(layout, "db", "db_0", "n0", "SLAVE");
     TestClusters.place(layout, "db", "db_0", "n1", "ERROR");
@@ -846,7 +841,24 @@ public class TestScaleDownSearch {
     Assert.assertEquals(result.search.get("maxRemovable"), 1, result.search.toString());
     Assert.assertEquals(number(result.start.get("missingTopState")), 0L, result.start.toString());
     Assert.assertEquals(number(result.start.get("underReplicated")), 0L, result.start.toString());
+    // Nothing removed, nothing moved: the start's assignment includes the SEMI_AUTO resource's replicas.
+    Assert.assertEquals(number(result.start.get("moves.replicas")), 0L, result.start.toString());
     Assert.assertTrue(number(result.end.get("evacuation.operatorPlacedReplicas")) > 0, result.end.toString());
+  }
+
+  @Test
+  public void testLeftOnListsOnlyReplicasTheEvacuationMoves() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_LEFT_ON");
+    Map<String, Map<String, Map<String, String>>> layout = new java.util.TreeMap<>();
+    TestClusters.place(layout, "db", "db_0", "n0", "MASTER");
+    TestClusters.place(layout, "db", "db_0", "n1", "SLAVE");
+    TestClusters.place(layout, "semi", "semi_0", "n0", "ERROR");
+    state.replaceCurrentStates(layout);
+    // semi is SEMI_AUTO: its replica in ERROR stays with the instance and does not block the drain.
+    List<Map<String, String>> left = ScaleDownSearch.leftOn(state, Collections.singletonList("n0"));
+    Assert.assertEquals(left.size(), 1, left.toString());
+    Assert.assertEquals(left.get(0).get("resource"), "db");
+    Assert.assertFalse(ScaleDownSearch.isDrainBlocker(left.get(0)), left.toString());
   }
 
   @Test
@@ -1011,6 +1023,67 @@ public class TestScaleDownSearch {
       answers.add(data.map(variant.get("search")).get("maxRemovable"));
     }
     Assert.assertTrue(answers.containsAll(Arrays.asList(3, 1, -1)), answers.toString());
+  }
+
+  @Test
+  public void testRemovalOrderInterleavesTagGroups() throws Exception {
+    // Tag group A: 3 instances at 40% CU, its resource 2 replicas, so A can lose one (60%). Group B:
+    // 6 instances at 52%, room for two removals (78%; a third needs 104%). A's instances are the least
+    // loaded, so an order that ignores tags takes two of A's and stops at 1; by headroom it takes A, B, B: 3.
+    Map<String, Object> cluster = new LinkedHashMap<>();
+    cluster.put("name", "TEST_TAG_GROUPS");
+    cluster.put("capacityKeys", Collections.singletonList("CU"));
+    cluster.put("instanceCapacity", TestClusters.map("CU", 100));
+    cluster.put("defaultPartitionWeight", TestClusters.map("CU", 3));
+    Map<String, Object> spec = new LinkedHashMap<>();
+    spec.put("cluster", cluster);
+    spec.put("instances", Arrays.asList(
+        TestClusters.map("count", 3, "prefix", "a", "zones", 3, "tags", Collections.singletonList("A")),
+        TestClusters.map("count", 6, "prefix", "b", "zones", 3, "tags", Collections.singletonList("B"))));
+    spec.put("resources", Arrays.asList(
+        TestClusters.map("count", 1, "prefix", "ra", "partitions", 20, "replicas", 2, "weights",
+            TestClusters.map("CU", 3), "tag", "A"),
+        TestClusters.map("count", 1, "prefix", "rb", "partitions", 52, "replicas", 2, "weights",
+            TestClusters.map("CU", 3), "tag", "B")));
+    spec.put("seed", 5);
+    ClusterState state = SpecSource.build(spec);
+
+    Map<String, String> groups = RemovalOrder.tagGroups(state);
+    Assert.assertEquals(groups.get("a_0"), "A");
+    Assert.assertEquals(groups.get("b_0"), "B");
+    StatsCollector collector = new StatsCollector(state, "CU");
+    Map<String, NodeStats> nodes = collector.nodes(state.getServedLayout());
+    List<String> order = RemovalOrder.order(RemovalOrder.Strategy.MZ_BALANCED, nodes.keySet(), nodes, "CU",
+        new Random(1), Collections.emptyList(), groups);
+    Assert.assertEquals(order.subList(0, 3).stream().map(groups::get).collect(java.util.stream.Collectors.toList()),
+        Arrays.asList("A", "B", "B"), order.toString());
+
+    Scenario scenario = scenario(String.join("\n",
+        "name: scale-tags",
+        "search:",
+        "  removeNodes: {strategy: mz-balanced, method: linear}",
+        "variants:",
+        "  balanced: {}"));
+    Runner.VariantResult result = run(state, scenario, Files.createTempDirectory("helix-sim-tags")).get("balanced");
+    Assert.assertEquals(result.search.get("maxRemovable"), 3, result.search.toString());
+  }
+
+  @Test
+  public void testSearchConditionsAreChecked() throws Exception {
+    Scenario scenario = scenario(String.join("\n",
+        "name: typo",
+        "search:",
+        "  removeNodes: {strategy: mz-balanced}",
+        "  feasibleIf: \"rebalanceFailures == 0 and not (overCapacityInstance.added > 0)\"",
+        "variants:",
+        "  balanced: {}"));
+    try {
+      run(SpecSource.build(spec("TEST_SEARCH_TYPO")), scenario, Files.createTempDirectory("helix-sim-typo"));
+      Assert.fail("a misspelled stat in feasibleIf was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("search.feasibleIf reads overCapacityInstance.added"),
+          expected.getMessage());
+    }
   }
 
   @Test

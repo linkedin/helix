@@ -209,7 +209,9 @@ Node selectors: a name or list, `all`, `hottest-top:N`, `hottest-all:N`, `random
 `re:<regex>`, `previously-disabled`, `previously-killed`, the removal orders `mz-balanced:N`,
 `mz-tightest:N`, `mz-single:N`, `least-loaded:N`, `most-loaded:N` (serving instances only), or
 `{pick, count, key, zone, names, pattern}`: `zone` and `pattern` narrow the instances, then `pick` (default
-`all`) chooses among them; `count` and `key` need a `pick`, and `names` takes no other field.
+`all`) chooses among them. `count` takes that many: the pick's first, or the first by name when only `zone`
+or `pattern` is given. `key` needs a ranking `pick`, and `names` takes no other field. The removal orders
+follow instance group tags when resources use them.
 
 A scale-down search replaces `events` and `exit` (except `timeout`) with a `search` block:
 
@@ -239,25 +241,30 @@ never revive evacuating, `UNKNOWN` or swapping-in instances.
 
 Strategies: `mz-balanced` (zones kept even), `mz-tightest` (worst case for zones), `mz-flatten` (largest
 zones first: best case for surviving a zone loss when instances can be chosen), `mz-single`,
-`least-loaded`, `most-loaded`, `random`, `name`. Probe stats
-(judged on WAGED's assignment): `unplacedReplicas`, `overCapacityInstances`, `zoneConflicts`,
-`belowMinActive`, `noLiveReplica` (on what the controller serves), `replicasOnNonServing`,
-`zones.serving`, `search.k`, each with `.added` (problems relative to removing nothing, counted per
-instance and per partition), plus `evacuationStuck`, `evacuation.drainBlockers`,
-`evacuation.operatorPlacedReplicas`, `inflight.maxUtil.all.K` (utilization of an instance holding its
+`least-loaded`, `most-loaded`, `random`, `name`; all but `random` and `name` interleave instance
+group tags by headroom when resources use tags. Probe stats (judged on WAGED's assignment):
+`unplacedReplicas`, `overCapacityInstances`, `zoneConflicts`, `belowMinActive`, `noLiveReplica` (on what
+the controller serves), each also with `.added` (problems relative to removing nothing, counted per
+instance and per partition), as are `underReplicated.added` and `missingTopState.added`; plus
+`replicasOnNonServing`, `zones.serving`, `search.k`, `search.feasible`, `evacuationStuck`,
+`evacuation.drainBlockers`, `evacuation.operatorPlacedReplicas`, `inflight.maxUtil.all.K` (utilization
+of an instance holding its
 old and new replicas while they move, over every evacuation batch, against full capacity) and the stats
 below. Outage checks also record `outage.maxUtil.top.K` (the worst zone with `every`),
 `outage.missingTopState`, `outage.maintenance` and `passes.overwrite`.
 
 Stats usable in conditions (per capacity key K): `skew.top.K`, `skew.all.K` (max/mean of utilization
 over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.all.K`,
-`util.required.K`, `exposure.K`, `cv.top.K`, `floor.top.<focus>`, `skew.topCount`,
-`skew.replicaCount`, `moves.replicas`, `moves.topState`, `moves.kept`, `moves.roleSwap`,
+`util.required.K`, `capacity.K`, `load.top.K`, `load.all.K`, `required.all.K`, `exposure.K`,
+`cv.top.K`, `cv.all.K`, `floor.top.<focus>`, `peak.top.<focus>`, `skew.topCount`, `skew.replicaCount`,
+`nodes.serving`, `nodes.total`, `moves.replicas`, `moves.topState`, `moves.kept`, `moves.roleSwap`,
 `moves.toNonHolder`, `moves.cumulative`, `drift.baseline`, `yardstick.targetKey`,
-`yardstick.misrated`, `missingTopState`, `underReplicated`, `violations.capacity`,
-`passes.global`, `passes.partial`, `rebalanceFailures`, `maintenance`, `round`, `simTime.hours`.
-A comparison with a missing stat is false; an `until` or `failIf` that reads a stat no round reported
-(usually a typo) turns a PASS into an ERROR naming it. Rebalance failures include resources the
+`yardstick.misrated`, `yardstick.misratedShare`, `missingTopState`, `underReplicated`,
+`violations.capacity`, `passes.global`, `passes.partial`, `rebalanceFailures`, `maintenance`, `round`,
+`time.roundMs`, `simTime.hours`; in a search also the probe stats above. A comparison with a missing
+stat is false. A condition naming a stat not in these lists (usually a typo) is an error before
+anything runs; a listed stat the cluster does not report (`drift.baseline` without WAGED resources)
+keeps the verdict and adds a warning. Rebalance failures include resources the
 controller computed no assignment for and resources instance tag isolation skipped.
 
 ## Presets

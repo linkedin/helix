@@ -98,9 +98,80 @@ public class TestClusterFolder {
       // expected
     }
     Assert.assertEquals(ClusterFolder.contentHash(ClusterFolder.read(dir)), hash);
-    try (java.util.stream.Stream<Path> siblings = Files.list(dir.getParent())) {
+    assertNoWorkingFolders(dir);
+  }
+
+  @Test
+  public void testFailedSwapMovesTheOldFilesBack() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-failed-swap");
+    ClusterState state = TestClusters.tiny("TEST_SWAP");
+    ClusterFolder.write(state, dir);
+    String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));
+    java.util.List<Path[]> moves = new java.util.ArrayList<>();
+    ClusterFolder.Mover real = ClusterFolder._mover;
+    ClusterFolder._mover = (from, to) -> {
+      moves.add(new Path[] {from, to});
+      if (to.getParent().equals(dir) && from.getParent().getFileName().toString().startsWith(".helix-sim-writing-")) {
+        throw new java.io.IOException("injected failure moving " + from.getFileName() + " in");
+      }
+      real.move(from, to);
+    };
+    try {
+      ClusterFolder.write(state, dir);
+      Assert.fail("Expected a failure");
+    } catch (java.io.IOException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("injected"), expected.getMessage());
+    } finally {
+      ClusterFolder._mover = real;
+    }
+    // The manifest leaves first, so a folder stopped half way is not read as a cluster folder, and every
+    // rename stays inside the folder (its own file system).
+    Assert.assertEquals(moves.get(0)[0].getFileName().toString(), ClusterFolder.MANIFEST);
+    for (Path[] move : moves) {
+      Assert.assertTrue(move[0].startsWith(dir) && move[1].startsWith(dir), move[0] + " -> " + move[1]);
+    }
+    Assert.assertEquals(ClusterFolder.contentHash(ClusterFolder.read(dir)), hash);
+    assertNoWorkingFolders(dir);
+  }
+
+  @Test
+  public void testFailedRestoreKeepsTheOldFiles() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-failed-restore");
+    ClusterState state = TestClusters.tiny("TEST_RESTORE");
+    ClusterFolder.write(state, dir);
+    String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));
+    ClusterFolder.Mover real = ClusterFolder._mover;
+    ClusterFolder._mover = (from, to) -> {
+      if (to.getParent().equals(dir)) {
+        throw new java.io.IOException("injected failure moving " + from.getFileName() + " to " + dir);
+      }
+      real.move(from, to);
+    };
+    try {
+      ClusterFolder.write(state, dir);
+      Assert.fail("Expected a failure");
+    } catch (java.io.IOException expected) {
+      Assert.assertTrue(expected.getMessage().contains(".helix-sim-old-"), expected.getMessage());
+    } finally {
+      ClusterFolder._mover = real;
+    }
+    Path kept;
+    try (java.util.stream.Stream<Path> entries = Files.list(dir)) {
+      kept = entries.filter(p -> p.getFileName().toString().startsWith(".helix-sim-old-")).findFirst().orElse(null);
+    }
+    Assert.assertNotNull(kept, "the earlier files are kept");
+    Assert.assertEquals(ClusterFolder.contentHash(ClusterFolder.read(kept)), hash);
+    // Without its manifest the folder is not a cluster folder, so nothing overwrites the kept files by mistake.
+    Assert.assertFalse(ClusterFolder.isClusterFolder(dir));
+  }
+
+  private static void assertNoWorkingFolders(Path dir) throws java.io.IOException {
+    try (java.util.stream.Stream<Path> entries = Files.list(dir);
+        java.util.stream.Stream<Path> siblings = Files.list(dir.getParent())) {
+      Assert.assertTrue(entries.noneMatch(p -> p.getFileName().toString().startsWith(".helix-sim-")),
+          "working folders are removed");
       Assert.assertTrue(siblings.noneMatch(p -> p.getFileName().toString().startsWith("." + dir.getFileName())),
-          "staging folders are removed");
+          "nothing is written next to the folder");
     }
   }
 

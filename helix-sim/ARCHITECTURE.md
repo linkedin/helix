@@ -201,7 +201,8 @@ sequenceDiagram
   start with no current states), starts the production controller in a child JVM (`ControllerMain`), and
   starts in-process participants whose state model completes every transition after a configurable
   latency. They register it for every state model and factory name the resources use, including
-  resources added during the run. Round 1 notes when the start differs from the copy.
+  resources added during the run. Round 1 notes when the start differs from the copy, and counts a
+  rebalance that failed during the start (the controller does not retry it by itself).
 - Constraint weights reach the controller the production way: a generated
   `soft-constraint-weight.properties` at the front of its classpath. A weight change restarts it.
 - Each round writes the changed configuration, starts or stops participants to match liveness, then
@@ -248,11 +249,13 @@ sequenceDiagram
   - `until` (with `stableFor`, `minRounds`): PASS when the condition holds long enough, counted from
     `minRounds` (default: the last event's round) on.
   - `stableFor` alone: PASS when nothing moved for that many rounds.
-  - Neither: exactly `maxRounds` rounds.
+  - Neither: exactly `maxRounds` rounds. A scenario that cannot pass within `maxRounds` is rejected up
+    front.
   - FAIL on `failIf`, a rebalance failure (WAGED's, a resource the controller could not compute, or one
     instance tag isolation skipped; unless turned off), a round that did not settle, `maxRounds`,
-    `timeout` (wall clock) or `maxSimTime` (virtual time). ERROR means the tool or its input failed,
-    including an `until` or `failIf` that reads a stat no round reported.
+    `timeout` (wall clock) or `maxSimTime` (virtual time). ERROR means the tool or its input failed.
+  - Conditions are checked against the stat names (`StatNames`) before anything runs: an unknown name
+    is an error; a known stat the cluster does not report only adds a warning.
 - **Conditions** are parsed by a small grammar (`and`, `or`, `not`, parentheses, comparisons on stat
   names), not evaluated as code.
 
@@ -274,8 +277,8 @@ The main families (per capacity key `K`):
 - **Evenness:** `skew.top.K`, `skew.all.K` (max/mean utilization), `maxUtil.*`, `util.*`, `cv.top.K`,
   `skew.topCount`, `skew.replicaCount`.
 - **Bounds:** `floor.top.<focus>`, a pigeonhole lower bound on top-state skew: no layout of the same
-  replicas on the same instances can be more even. Reported when the serving instances have equal
-  capacity on the focus key.
+  replicas on the same instances can be more even. It counts the top states on serving instances, and
+  is reported when they have equal capacity on the focus key.
 - **Movement:** `moves.replicas`, `moves.topState`, `moves.kept`, `moves.roleSwap`, `moves.toNonHolder`,
   `moves.cumulative`, `drift.baseline`.
 - **Yardstick:** `exposure.K`, `yardstick.targetKey`, `yardstick.misrated`: which key sets WAGED's
@@ -460,8 +463,6 @@ reason instead of running.
 - **Local mode** compresses time, which changes timer and throttle behaviour, and transitions do no real
   work. Its participants start empty: WAGED starts from the copied assignment, other rebalancers place
   again (round 1 notes any difference).
-- **Removal orders** look at fault zones, not instance tags; each removal's feasibility check still
-  catches one a tag group cannot absorb.
 
 ## Performance and sizing
 

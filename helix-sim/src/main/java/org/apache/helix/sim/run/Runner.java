@@ -91,6 +91,7 @@ public class Runner {
   }
 
   public List<VariantResult> run(ClusterState base, int parallelism) throws Exception {
+    checkConditionNames(base);
     if (_scenario.search == null) {
       // A run stops at maxRounds: events or a minimum after it would silently never happen.
       int last = _scenario.lastEventRound();
@@ -99,6 +100,14 @@ public class Runner {
         throw new IllegalArgumentException("exit.maxRounds " + _scenario.exit.maxRounds + " ends the run before "
             + (last > _scenario.exit.maxRounds ? "the event at round " + last : "minRounds " + minRounds)
             + "; raise maxRounds");
+      }
+      // The streak towards a pass counts from minRounds (by default the last event's round).
+      int from = Math.max(1, minRounds != null ? minRounds : last);
+      int needed = from + _scenario.exit.stableRounds() - 1;
+      if (_scenario.exit.conditional() && needed > _scenario.exit.maxRounds) {
+        throw new IllegalArgumentException("exit.maxRounds " + _scenario.exit.maxRounds + " ends the run before it "
+            + "can pass: stableFor " + _scenario.exit.stableRounds() + " counts from round " + from + ", so it needs "
+            + "maxRounds " + needed + " or more");
       }
     }
     List<VariantResult> results = new ArrayList<>();
@@ -235,10 +244,36 @@ public class Runner {
     return result;
   }
 
+  /** Rejects a condition that reads a stat no round or scale-down probe reports: it would never hold. */
+  private void checkConditionNames(ClusterState base) {
+    List<String> keys = base.getClusterConfig() == null || base.getClusterConfig().getInstanceCapacityKeys() == null
+        ? java.util.Collections.emptyList() : base.getClusterConfig().getInstanceCapacityKeys();
+    Map<String, Condition> conditions = new java.util.LinkedHashMap<>();
+    conditions.put("exit.until", _scenario.exit.until);
+    conditions.put("exit.failIf", _scenario.exit.failIf);
+    if (_scenario.search != null) {
+      conditions.put("search.feasibleIf", _scenario.search.feasibleIf);
+      conditions.put("search.outageFeasibleIf", _scenario.search.outageFeasibleIf);
+      _scenario.variants.values().forEach(
+          v -> conditions.put("variants." + v.name + ".outageFeasibleIf", v.outageFeasibleIf));
+    }
+    List<String> names = _scenario.search == null ? StatNames.ROUND : StatNames.all();
+    conditions.forEach((where, condition) -> {
+      java.util.Set<String> unknown = condition == null ? java.util.Collections.emptySet()
+          : StatNames.unknown(condition, names, keys);
+      if (!unknown.isEmpty()) {
+        throw new IllegalArgumentException(where + " reads " + String.join(", ", unknown) + ", which no "
+            + (_scenario.search == null ? "round" : "round or probe") + " reports"
+            + (keys.isEmpty() ? " (the cluster has no capacity keys)" : " (capacity keys: " + keys + ")")
+            + "; the stat names are listed in helix-sim/skill/SKILL.md");
+      }
+    });
+  }
+
   /**
-   * A comparison with a stat no round reported is false, so a misspelled name in failIf would let
-   * every run pass. Turns a PASS into an ERROR when until or failIf reads such a stat, and adds a
-   * warning to any other verdict.
+   * A comparison with a stat no round reported is false. Names are checked before the run, so this is a
+   * stat the cluster does not have (for example drift.baseline without WAGED resources): the verdict
+   * stands, with a warning.
    */
   private Verdict checkStatNames(String variant, Verdict verdict, java.util.Set<String> reported) {
     java.util.Set<String> unknown = new java.util.TreeSet<>();
@@ -251,10 +286,9 @@ public class Runner {
       return verdict;
     }
     String message = "no round reported " + String.join(", ", unknown) + ", which until or failIf reads; "
-        + "a comparison with a missing stat is false (check the name)";
+        + "a comparison with a missing stat is false";
     _console.println("[" + variant + "] warning: " + message);
-    return verdict.status == Verdict.Status.PASS ? Verdict.error(verdict.round, message)
-        : Verdict.of(verdict.status, verdict.round, verdict.reason + "; " + message);
+    return Verdict.of(verdict.status, verdict.round, verdict.reason + "; " + message);
   }
 
   /** Replaces {@code ${focusKey}} in override values with the focus key of the run. */

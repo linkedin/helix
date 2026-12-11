@@ -387,7 +387,13 @@ public final class SimCli {
     summary.put("scenario", scenarioSummary(scenario));
     summary.put("focusKey", focusKey);
     summary.put("capacityKeys", keys);
-    summary.put("start", runner.startStats(state));
+    try {
+      summary.put("start", runner.startStats(state));
+    } catch (RuntimeException e) {
+      // The scenario's cluster config fails the same way in every variant, which reports it as an ERROR;
+      // the run's files and report are still written.
+      _out.println("Cluster at start not computed: " + e.getMessage());
+    }
     List<Map<String, Object>> variants = new ArrayList<>();
     int exit = 0;
     for (Runner.VariantResult result : results) {

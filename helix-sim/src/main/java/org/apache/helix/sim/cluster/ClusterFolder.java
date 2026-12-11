@@ -47,6 +47,9 @@ public final class ClusterFolder {
   public static final String ASSIGNMENT_METADATA = "ASSIGNMENT_METADATA";
   public static final String BASELINE = "BASELINE.json";
   public static final String BEST_POSSIBLE = "BEST_POSSIBLE.json";
+  /** Prefixes of the folders a write works in, inside the cluster folder; it removes them when done. */
+  private static final String STAGING = ".helix-sim-writing-";
+  private static final String OLD = ".helix-sim-old-";
   private static final TypeReference<Map<String, Map<String, Map<String, String>>>> LAYOUT =
       new TypeReference<Map<String, Map<String, Map<String, String>>>>() {
       };
@@ -72,29 +75,38 @@ public final class ClusterFolder {
   }
 
   /**
-   * Writes the cluster folder. Everything is written to a staging folder next to it first and then
+   * Writes the cluster folder. Everything is written to a staging folder inside it first and then
    * swapped in, so a failure part way leaves the existing folder as it was.
    */
   public static void write(ClusterState state, Path dir) throws IOException {
     boolean replace = false;
-    if (Files.exists(dir)) {
+    boolean created = !Files.exists(dir);
+    if (!created) {
       try (Stream<Path> entries = Files.list(dir)) {
-        replace = entries.findAny().isPresent();
+        replace = entries.anyMatch(p -> !p.getFileName().toString().startsWith(STAGING));
       }
       if (replace && !isOwnClusterFolder(dir)) {
         throw new IOException(dir + " is not empty and is not a cluster folder written by helix-sim; "
             + "refusing to overwrite");
       }
     }
-    Path parent = dir.toAbsolutePath().getParent();
-    Files.createDirectories(parent);
-    Path staging = Files.createTempDirectory(parent, "." + dir.getFileName() + ".writing-");
+    Files.createDirectories(dir);
+    // Inside the folder, so every rename stays on the folder's file system (it may be a mount point).
+    Path staging = Files.createTempDirectory(dir, STAGING);
+    boolean written = false;
     try {
       writeInto(state, staging);
-      Files.createDirectories(dir);
       swap(staging, dir);
+      written = true;
     } finally {
       deleteRecursively(staging);
+      if (!written && created) {
+        try (Stream<Path> entries = Files.list(dir)) {
+          if (!entries.findAny().isPresent()) {
+            Files.delete(dir);
+          }
+        }
+      }
     }
   }
 
@@ -119,36 +131,59 @@ public final class ClusterFolder {
   }
 
   /**
-   * Moves the folder's own entries aside, moves the staged ones in (the manifest last) and deletes the
-   * old ones. Renames within one file system; if one fails, the old entries are moved back.
+   * Moves the folder's own entries aside (the manifest first, so a folder left half-swapped is not read
+   * as a cluster folder), moves the staged ones in (the manifest last) and deletes the old ones. If a
+   * move fails, the old entries are moved back; if that fails too, they are kept and the error names
+   * where.
    */
   private static void swap(Path staged, Path dir) throws IOException {
-    Path old = Files.createTempDirectory(staged.getParent(), "." + dir.getFileName() + ".old-");
+    Path old = Files.createTempDirectory(dir, OLD);
     List<Path> movedAside = new ArrayList<>();
     List<Path> movedIn = new ArrayList<>();
+    boolean keepOld = false;
     try {
-      for (Path entry : ownEntries(dir)) {
-        Files.move(entry, old.resolve(entry.getFileName()));
+      List<Path> current = ownEntries(dir);
+      current.sort(Comparator.comparing((Path p) -> !p.getFileName().toString().equals(MANIFEST)));
+      for (Path entry : current) {
+        _mover.move(entry, old.resolve(entry.getFileName()));
         movedAside.add(entry.getFileName());
       }
       List<Path> incoming = ownEntries(staged);
       incoming.sort(Comparator.comparing((Path p) -> p.getFileName().toString().equals(MANIFEST)));
       for (Path entry : incoming) {
-        Files.move(entry, dir.resolve(entry.getFileName()));
+        _mover.move(entry, dir.resolve(entry.getFileName()));
         movedIn.add(entry.getFileName());
       }
     } catch (IOException | RuntimeException e) {
-      for (Path name : movedIn) {
-        deleteRecursively(dir.resolve(name));
-      }
-      for (Path name : movedAside) {
-        Files.move(old.resolve(name), dir.resolve(name));
+      try {
+        for (Path name : movedIn) {
+          deleteRecursively(dir.resolve(name));
+        }
+        // In reverse, so the manifest comes back last.
+        for (int i = movedAside.size() - 1; i >= 0; i--) {
+          _mover.move(old.resolve(movedAside.get(i)), dir.resolve(movedAside.get(i)));
+        }
+      } catch (IOException | RuntimeException restore) {
+        keepOld = true;
+        IOException failure = new IOException("Rewriting " + dir + " failed and its earlier files could not all "
+            + "be moved back; they are in " + old, e);
+        failure.addSuppressed(restore);
+        throw failure;
       }
       throw e;
     } finally {
-      deleteRecursively(old);
+      if (!keepOld) {
+        deleteRecursively(old);
+      }
     }
   }
+
+  /** Renames a path within the folder's file system; tests make it fail. */
+  interface Mover {
+    void move(Path from, Path to) throws IOException;
+  }
+
+  static Mover _mover = (from, to) -> Files.move(from, to);
 
   public static ClusterState read(Path dir) throws IOException {
     if (!isClusterFolder(dir)) {
@@ -162,7 +197,9 @@ public final class ClusterFolder {
     state.setManifest(manifest);
     List<Path> files;
     try (Stream<Path> walk = Files.walk(dir)) {
+      // Only the folder's own entries: not a write's working folders, nor anything else kept beside them.
       files = walk.filter(Files::isRegularFile).filter(p -> p.toString().endsWith(".json"))
+          .filter(p -> OWN_ENTRIES.contains(dir.relativize(p).getName(0).toString()))
           .sorted().collect(Collectors.toList());
     }
     for (Path file : files) {

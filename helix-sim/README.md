@@ -126,8 +126,9 @@ allows, as the controller does.
 Local mode registers a simulated state model for every state model and `STATE_MODEL_FACTORY_NAME` the
 resources use, including resources added during the run. Its participants start with no current states,
 so WAGED starts from the copied assignment (the served layout when the source has none); other
-rebalancers place again, and round 1 notes when the start differs from the copy. A local run cleans up
-its temporary ZooKeeper data on Ctrl-C too.
+rebalancers place again, and round 1 notes when the start differs from the copy. A rebalance that fails
+during the start counts as a round 1 failure, as the dry run would compute it there (the controller does
+not retry it by itself). A local run cleans up its temporary ZooKeeper data on Ctrl-C too.
 
 ## Scenarios
 
@@ -138,10 +139,14 @@ the stat names usable in `until` and `failIf`. Exit criteria:
   `minRounds` (default: the last event's round) on; FAIL if `maxRounds` comes first.
 - `stableFor` without `until`: PASS when nothing moved for that many rounds, counted the same way.
 - Neither: exactly `maxRounds` rounds; PASS when they complete.
+- A scenario that cannot pass within `maxRounds` (`stableFor` counted from its last event or
+  `minRounds`) is an error before anything runs.
 - Always: FAIL on `failIf`, a rebalance failure (unless `failOnRebalanceFailure: false`), a round that
   did not settle, `timeout` (wall clock) or `maxSimTime` (virtual time).
-- A comparison with a stat that is missing is false. When `until` or `failIf` reads a stat no round
-  reported (a misspelled name), a PASS becomes an ERROR that names it.
+- A comparison with a stat that is missing is false. A condition (`until`, `failIf`, `feasibleIf`,
+  `outageFeasibleIf`) naming a stat the tool never reports, such as a misspelled name, is an error
+  before anything runs. One the cluster does not have, such as `drift.baseline` without WAGED
+  resources, keeps the verdict and adds a warning.
 
 ## Scale-down search
 
@@ -214,8 +219,11 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
 - **Search.** Binary search assumes that if removing k fails, removing more fails too. Its first guess
   is the most instances the remaining capacity allows, over all instances and for each instance group
   tag's resources on that tag's instances, then one more to confirm, so a capacity-bound cluster takes
-  about three probes. `linear` checks every step. The removal orders look at fault zones, not tags.
-- **Removal orders.**
+  about three probes. `linear` checks every step.
+- **Removal orders.** When resources keep to instance group tags, each tag group is ordered on its own
+  and the next instance comes from the group that stays least utilized without it (most utilized for
+  `mz-tightest` and `most-loaded`), so one tight group does not cap the answer while others have room.
+  `random` and `name` ignore tags.
   - `mz-balanced` (default): the next instance comes from the zone that stays least utilized without
     it, smallest instance first, so zones stay even. This is the best case.
   - `mz-tightest`: the opposite. Removals pile up in the zone that is most utilized without the
@@ -296,8 +304,10 @@ Capacity-weighted stats cover WAGED resources and use the same WAGED code that r
 capacities; replica and leader counts cover every resource. Skew is max/mean of utilization (load ÷
 capacity) over serving instances (enabled, live, assignable), including empty ones. Health stats count
 the states a resource's `ACTIVE_STATES_FOR_MIN_ACTIVE_REPLICA_CHECK` lists (by default every state but
-the initial state, ERROR and DROPPED); a partition with no instance left to serve it is under-replicated.
-The top-state floor is reported only when the serving instances have equal capacity on the focus key.
+the initial state, ERROR and DROPPED). A partition is under-replicated with fewer of those than its
+replicas, or than the instances that could hold it (live or not) when there are fewer. The top-state
+floor counts the top states on serving instances, and is reported only when they have equal capacity
+on the focus key.
 
 The report's setup section lists the copy's notes and, per variant, the rounds in maintenance mode and
 the round notes. Its "Cluster at start" is the cluster before any variant's changes (overrides,

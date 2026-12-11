@@ -208,4 +208,52 @@ public class TestStatsCollector {
     state.putInstanceConfig(big);
     Assert.assertNull(statsOf(state, layout()).get("floor.top.CU"));
   }
+
+  @Test
+  public void testFloorCountsOnlyServingInstances() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_FLOOR_SERVING");
+    ResourceConfig config = new ResourceConfig(state.get(ClusterState.resourceConfigPath("db")));
+    Map<String, Map<String, Integer>> weights = new TreeMap<>();
+    for (String partition : new String[] {ResourceConfig.DEFAULT_PARTITION_KEY, "db_0", "db_1", "db_2"}) {
+      weights.put(partition, java.util.Collections.singletonMap("CU", 10));
+    }
+    config.setPartitionCapacityMap(weights);
+    state.put(ClusterState.resourceConfigPath("db"), config.getRecord());
+    InstanceConfig evacuating = state.getInstanceConfig("n0");
+    evacuating.setInstanceOperation(org.apache.helix.constants.InstanceConstants.InstanceOperation.EVACUATE);
+    state.putInstanceConfig(evacuating);
+    state.remove(ClusterState.liveInstancePath("n3"));
+    Map<String, Map<String, Map<String, String>>> layout = new TreeMap<>();
+    TestClusters.place(layout, "db", "db_0", "n0", "MASTER");
+    TestClusters.place(layout, "db", "db_0", "n1", "SLAVE");
+    TestClusters.place(layout, "db", "db_1", "n1", "MASTER");
+    TestClusters.place(layout, "db", "db_1", "n2", "SLAVE");
+    TestClusters.place(layout, "db", "db_2", "n2", "MASTER");
+    TestClusters.place(layout, "db", "db_2", "n1", "SLAVE");
+    Map<String, Object> stats = statsOf(state, layout);
+    // n1 and n2 serve one top state each, evenly; n0 is evacuating and still holds db_0's.
+    Assert.assertEquals(stats.get("skew.top.CU"), 1.0, stats.toString());
+    Assert.assertEquals(stats.get("floor.top.CU"), 1.0, stats.toString());
+  }
+
+  @Test
+  public void testUnderReplicatedCountsReplicasLostWithInstances() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_LOST_REPLICAS");
+    for (String dead : new String[] {"n0", "n1", "n3"}) {
+      state.remove(ClusterState.liveInstancePath(dead));
+    }
+    // n2 alone serves: db_1 and db_2 keep one of their two replicas, db_0 none; semi_0 (one replica) is whole.
+    Assert.assertEquals(statsOf(state, layout()).get("underReplicated"), 3);
+  }
+
+  @Test
+  public void testNoReplicasWantedIsNotUnderReplicated() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_ZERO_REPLICAS");
+    IdealState semi = state.getIdealStates().get("semi");
+    semi.setReplicas("0");
+    state.put(ClusterState.idealStatePath("semi"), semi.getRecord());
+    Map<String, Map<String, Map<String, String>>> layout = layout();
+    layout.remove("semi");
+    Assert.assertEquals(statsOf(state, layout).get("underReplicated"), 0);
+  }
 }

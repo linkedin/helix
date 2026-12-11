@@ -276,7 +276,7 @@ public final class StatsCollector {
         stats.put("peak.top." + _focusKey, peak.instance);
       }
     }
-    putHealth(stats, layout, nodes, serving.size());
+    putHealth(stats, layout, nodes);
     if (previous != null) {
       putMoves(stats, previous, layout);
     }
@@ -408,7 +408,7 @@ public final class StatsCollector {
   }
 
   private void putHealth(Map<String, Object> stats, Map<String, Map<String, Map<String, String>>> layout,
-      Map<String, NodeStats> nodes, int servingCount) {
+      Map<String, NodeStats> nodes) {
     int overCapacity = 0;
     for (NodeStats node : nodes.values()) {
       for (String key : _keys) {
@@ -420,9 +420,16 @@ public final class StatsCollector {
       }
     }
     stats.put("violations.capacity", overCapacity);
-    Map<String, java.util.Set<String>> problems = healthProblems(layout, nodes, servingCount);
+    Map<String, java.util.Set<String>> problems = healthProblems(layout, nodes);
     stats.put("missingTopState", problems.get("missingTopState").size());
     stats.put("underReplicated", problems.get("underReplicated").size());
+  }
+
+  /** @return instances in the cluster, live or not, carrying the resource's instance group tag if it has one */
+  private int hostingInstances(IdealState idealState, Map<String, Integer> byTag) {
+    String tag = idealState.getInstanceGroupTag();
+    return byTag.computeIfAbsent(tag == null ? "" : tag, t -> (int) _state.getInstanceConfigs().values().stream()
+        .filter(config -> tag == null || config.containsTag(tag)).count());
   }
 
   /**
@@ -431,15 +438,10 @@ public final class StatsCollector {
    */
   public Map<String, java.util.Set<String>> healthProblems(Map<String, Map<String, Map<String, String>>> layout,
       Map<String, NodeStats> nodes) {
-    int serving = (int) nodes.values().stream().filter(n -> n.serving).count();
-    return healthProblems(layout, nodes, serving);
-  }
-
-  private Map<String, java.util.Set<String>> healthProblems(Map<String, Map<String, Map<String, String>>> layout,
-      Map<String, NodeStats> nodes, int servingCount) {
     java.util.Set<String> missingTop = new java.util.TreeSet<>();
     java.util.Set<String> underReplicated = new java.util.TreeSet<>();
     int liveCount = _state.getLiveInstances().size();
+    Map<String, Integer> byTag = new HashMap<>();
     for (Map.Entry<String, IdealState> entry : _idealStates.entrySet()) {
       if (!entry.getValue().isEnabled()) {
         // The controller keeps a disabled resource's replicas in the initial state on purpose.
@@ -449,9 +451,9 @@ public final class StatsCollector {
       StateModelDefinition model = _models.get(entry.getValue().getStateModelDefRef());
       String top = topState(resource);
       Set<String> inactive = inactiveStates(resource, model);
-      // As many active replicas as configured, or one per serving instance when there are fewer, and
-      // at least one: a partition with no instance left to serve it is under-replicated.
-      int wanted = Math.max(1, Math.min(entry.getValue().getReplicaCount(liveCount), servingCount));
+      // As many active replicas as configured, but no more than the instances that could hold the
+      // resource, live or not: replicas lost with dead or disabled instances still count as missing.
+      int wanted = Math.min(entry.getValue().getReplicaCount(liveCount), hostingInstances(entry.getValue(), byTag));
       Map<String, Map<String, String>> partitions =
           layout == null ? Collections.emptyMap() : layout.getOrDefault(resource, Collections.emptyMap());
       for (String partition : entry.getValue().getPartitionSet()) {
@@ -568,8 +570,8 @@ public final class StatsCollector {
     return total == 0 ? 0 : differ / (double) total;
   }
 
-  /** @return weights of the hosting top-state replicas on {@code key}, for the floor */
-  List<Long> topWeights(Map<String, Map<String, Map<String, String>>> layout, String key) {
+  /** @return weights of the top-state replicas the instances host on {@code key}, for the floor */
+  List<Long> topWeights(Map<String, Map<String, Map<String, String>>> layout, String key, Set<String> instances) {
     List<Long> result = new ArrayList<>();
     if (layout == null) {
       return result;
@@ -580,7 +582,7 @@ public final class StatsCollector {
       }
       String top = topState(resource);
       partitions.forEach((partition, replicas) -> replicas.forEach((instance, state) -> {
-        if (state.equals(top)) {
+        if (state.equals(top) && instances.contains(instance)) {
           result.add((long) weight(resource, partition).getOrDefault(key, 0));
         }
       }));

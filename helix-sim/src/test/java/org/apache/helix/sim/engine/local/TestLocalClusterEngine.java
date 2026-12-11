@@ -143,6 +143,24 @@ public class TestLocalClusterEngine {
   }
 
   @Test
+  public void testAStartFailureCountsInRoundOne() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_START_FAILS", 6, 1, 6, false));
+    // Far too little capacity: WAGED fails at the start, and nothing in round 1 makes the controller retry.
+    org.apache.helix.model.ClusterConfig config = state.getClusterConfig();
+    Map<String, Integer> tiny = new java.util.HashMap<>(config.getDefaultInstanceCapacityMap());
+    tiny.replaceAll((key, value) -> 1);
+    config.setDefaultInstanceCapacityMap(tiny);
+    state.setClusterConfig(config);
+    try (LocalClusterEngine engine = new LocalClusterEngine()) {
+      engine.start(state, settings());
+      RoundResult round = engine.runRound(1);
+      Assert.assertFalse(round.failures.isEmpty(), round.notes.toString());
+      Assert.assertTrue(round.failureCategories.contains("CAPACITY_DEFICIT"), round.failures.toString());
+      Assert.assertTrue(engine.runRound(2).failures.isEmpty(), "counted once");
+    }
+  }
+
+  @Test
   public void testAgreesWithDryRunOnPlacement() throws Exception {
     ClusterState source = SpecSource.build(TestClusters.spec("TEST_AGREE", 6, 2, 8, false));
     Map<String, Map<String, Map<String, String>>> local;

@@ -28,15 +28,21 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
+import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.stats.NodeStats;
 
 /**
  * The order in which instances are taken out of a cluster. Loads are all-replica utilization on the
- * focus key, so "least loaded" means the instance whose replicas are cheapest to move. The orders
- * look at fault zones, not instance tags: on a cluster of tag groups they can take every instance from
- * one group, which the feasibility checks of each removal then catch.
+ * focus key, so "least loaded" means the instance whose replicas are cheapest to move. On a cluster
+ * whose resources keep to instance group tags, each tag group is ordered on its own and the groups
+ * are interleaved by their headroom (see {@link #tagGroups}), so one tight group does not end a
+ * removal while the others still have room.
  */
 public final class RemovalOrder {
   /** How to pick the next instance to remove. */
@@ -105,6 +111,103 @@ public final class RemovalOrder {
   public static List<String> order(Strategy strategy, Collection<String> candidates, Map<String, NodeStats> nodes,
       String key, Random random) {
     return order(strategy, candidates, nodes, key, random, Collections.emptyList());
+  }
+
+  /**
+   * @param staying instances that stay: never removed, but their capacity and load count toward their
+   *        zone and group (for example instances brought back up after a maintenance)
+   * @param groups instance to its tag group ({@link #tagGroups}); with two or more groups among the
+   *        candidates, each group is ordered by the strategy on its own, and every step takes the next
+   *        instance of the group that stays least utilized without it (most utilized for mz-tightest
+   *        and most-loaded); random and name orders ignore groups
+   * @return every candidate, in removal order
+   */
+  public static List<String> order(Strategy strategy, Collection<String> candidates, Map<String, NodeStats> nodes,
+      String key, Random random, Collection<String> staying, Map<String, String> groups) {
+    Map<String, List<String>> byGroup = new TreeMap<>();
+    candidates.forEach(i -> byGroup.computeIfAbsent(groups.getOrDefault(i, ""), g -> new ArrayList<>()).add(i));
+    if (byGroup.size() < 2 || strategy == Strategy.NAME || strategy == Strategy.RANDOM) {
+      return order(strategy, candidates, nodes, key, random, staying);
+    }
+    boolean tightest = strategy == Strategy.MZ_TIGHTEST || strategy == Strategy.MOST_LOADED;
+    Map<String, LinkedList<String>> remaining = new TreeMap<>();
+    Map<String, Map<String, Long>> groupCapacity = new TreeMap<>();
+    Map<String, Map<String, Long>> groupLoad = new TreeMap<>();
+    byGroup.forEach((group, members) -> {
+      List<String> stayingHere = new ArrayList<>();
+      staying.forEach(i -> {
+        if (groups.getOrDefault(i, "").equals(group)) {
+          stayingHere.add(i);
+        }
+      });
+      remaining.put(group, new LinkedList<>(order(strategy, members, nodes, key, random, stayingHere)));
+      Map<String, Long> cap = new TreeMap<>();
+      Map<String, Long> load = new TreeMap<>();
+      List<String> counted = new ArrayList<>(members);
+      counted.addAll(stayingHere);
+      for (String instance : counted) {
+        NodeStats node = nodes.get(instance);
+        if (node != null) {
+          node.capacity.forEach((k, v) -> cap.merge(k, (long) v, Long::sum));
+          node.allLoad.forEach((k, v) -> load.merge(k, v, Long::sum));
+        }
+      }
+      groupCapacity.put(group, cap);
+      groupLoad.put(group, load);
+    });
+    List<String> result = new ArrayList<>();
+    while (result.size() < candidates.size()) {
+      String best = null;
+      double bestUtil = 0;
+      for (Map.Entry<String, LinkedList<String>> group : remaining.entrySet()) {
+        if (group.getValue().isEmpty()) {
+          continue;
+        }
+        // A group's replicas stay in the group, so its load stays while its capacity shrinks.
+        double util = utilizationWithout(groupCapacity.get(group.getKey()), groupLoad.get(group.getKey()),
+            nodes.get(group.getValue().getFirst()));
+        int cmp = best == null ? -1 : tightest ? Double.compare(bestUtil, util) : Double.compare(util, bestUtil);
+        if (cmp == 0) {
+          cmp = tightest ? Integer.compare(group.getValue().size(), remaining.get(best).size())
+              : Integer.compare(remaining.get(best).size(), group.getValue().size());
+        }
+        if (cmp < 0) {
+          best = group.getKey();
+          bestUtil = util;
+        }
+      }
+      String instance = remaining.get(best).removeFirst();
+      NodeStats node = nodes.get(instance);
+      if (node != null) {
+        String group = best;
+        node.capacity.forEach((k, v) -> groupCapacity.get(group).merge(k, (long) -v, Long::sum));
+      }
+      result.add(instance);
+    }
+    return result;
+  }
+
+  /**
+   * @return instance to tag group when resources keep to instance group tags: an instance's group is
+   *         the set of those tags it carries ("" for none); empty when no resource has a tag
+   */
+  public static Map<String, String> tagGroups(ClusterState state) {
+    Set<String> used = new TreeSet<>();
+    for (IdealState idealState : state.getIdealStates().values()) {
+      if (idealState.getInstanceGroupTag() != null) {
+        used.add(idealState.getInstanceGroupTag());
+      }
+    }
+    Map<String, String> groups = new TreeMap<>();
+    if (used.isEmpty()) {
+      return groups;
+    }
+    for (Map.Entry<String, InstanceConfig> entry : state.getInstanceConfigs().entrySet()) {
+      Set<String> tags = new TreeSet<>(entry.getValue().getTags());
+      tags.retainAll(used);
+      groups.put(entry.getKey(), String.join("+", tags));
+    }
+    return groups;
   }
 
   /**
