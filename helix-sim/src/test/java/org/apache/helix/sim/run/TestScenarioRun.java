@@ -30,8 +30,11 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import org.apache.helix.sim.TestClusters;
+import org.apache.helix.sim.cli.SimCli;
+import org.apache.helix.sim.cluster.ClusterFolder;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.engine.dryrun.DryRunEngine;
+import org.apache.helix.sim.report.RunData;
 import org.apache.helix.sim.scenario.ClusterConfigOverrides;
 import org.apache.helix.sim.scenario.EventSpec;
 import org.apache.helix.sim.scenario.Events;
@@ -86,6 +89,128 @@ public class TestScenarioRun {
     Assert.assertTrue(log.contains("kill node_"), log);
     Assert.assertTrue(Files.exists(out.resolve(RunOutput.ROUNDS)));
     Assert.assertTrue(Files.exists(out.resolve(RunOutput.nodesFile("prod", 0))));
+  }
+
+  @Test
+  public void testCliEndToEnd() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI", 9, 2, 12, true)), clusterDir);
+    Path scenarioFile = work.resolve("scenario.yaml");
+    Files.write(scenarioFile, SCENARIO.getBytes(StandardCharsets.UTF_8));
+    Path runDir = work.resolve("run");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", scenarioFile.toString(), "-o", runDir.toString()});
+    String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+    Assert.assertEquals(code, 0, text);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")), text);
+    String html = new String(Files.readAllBytes(runDir.resolve("report.html")), StandardCharsets.UTF_8);
+    Assert.assertTrue(html.contains("<svg"), "HTML report should contain charts");
+    Assert.assertFalse(html.contains("<script"), "HTML report must not run scripts");
+    Assert.assertFalse(html.matches("(?s).*(src|href)=\"https?://.*"), "HTML report must not load anything");
+    String md = new String(Files.readAllBytes(runDir.resolve("report.md")), StandardCharsets.UTF_8);
+    Assert.assertTrue(md.contains("## Verdict"));
+    Assert.assertTrue(md.contains("## Rounds: prod"));
+    RunData data = new RunData(runDir);
+    Assert.assertEquals(data.variants().size(), 2);
+    Assert.assertEquals(data.focusKey(), "CU");
+
+    // Re-render from raw data.
+    Files.delete(runDir.resolve("report.md"));
+    Assert.assertEquals(new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(
+        new String[]{"report", runDir.toString(), "--format", "md"}), 0);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")));
+  }
+
+  @Test
+  public void testCliWritesTheRunWhenTheScenarioConfigFails() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli-bad-config");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI_BAD_CONFIG", 6, 1, 6, false)), clusterDir);
+    Path scenarioFile = work.resolve("scenario.yaml");
+    Files.write(scenarioFile, String.join("\n", "name: bad-config",
+        "clusterConfig: {defaultInstanceCapacity: {CU: -5}}", "variants: {prod: {}}",
+        "exit: {maxRounds: 2}").getBytes(StandardCharsets.UTF_8));
+    Path runDir = work.resolve("run");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", scenarioFile.toString(), "-o", runDir.toString()});
+    String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+    Assert.assertEquals(code, 2, text);
+    Assert.assertTrue(Files.exists(runDir.resolve("run.json")), text);
+    Assert.assertTrue(Files.exists(runDir.resolve("report.md")), text);
+  }
+
+  @Test
+  public void testCliRejectsTyposBeforeRunning() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli-typos");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI_TYPOS", 6, 1, 6, false)), clusterDir);
+    String[][] cases = {
+        {"Unknown option --failIf for run", "run", clusterDir.toString(), "--scenario", "preset:replay", "--failIf", "x"},
+        {"--mode must be dry-run or local", "run", clusterDir.toString(), "--scenario", "preset:replay", "--mode", "lcoal"},
+        {"Unknown report format 'pdf'", "run", clusterDir.toString(), "--scenario", "preset:replay", "--format", "pdf"},
+        {"Unknown option --spec for setup --from rest", "setup", "--from", "rest", "--spec", "x.yaml"},
+        {"Unknown report format 'pdf'", "report", work.toString(), "--format", "pdf"}};
+    for (String[] c : cases) {
+      Path runDir = work.resolve("run");
+      String[] args = new String[c.length - 1 + 2];
+      System.arraycopy(c, 1, args, 0, c.length - 1);
+      args[c.length - 1] = "-o";
+      args[c.length] = runDir.toString();
+      if (!c[1].equals("run")) {
+        args = java.util.Arrays.copyOfRange(c, 1, c.length);
+      }
+      ByteArrayOutputStream err = new ByteArrayOutputStream();
+      int code = new SimCli(new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"),
+          new PrintStream(err, true, "UTF-8")).execute(args);
+      String text = new String(err.toByteArray(), StandardCharsets.UTF_8);
+      Assert.assertEquals(code, 2, String.join(" ", args) + ": " + text);
+      Assert.assertTrue(text.contains(c[0]), text);
+      Assert.assertFalse(Files.exists(runDir), "nothing ran for " + String.join(" ", args));
+    }
+  }
+
+  @Test
+  public void testFailingConditionGivesExitCodeOne() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-fail");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_FAIL", 6, 1, 8, false)), clusterDir);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", "preset:replay", "--until", "skew.top.CU < 0.5",
+        "--max-rounds", "2", "-o", work.resolve("run").toString(), "--no-report"});
+    Assert.assertEquals(code, 1, new String(out.toByteArray(), StandardCharsets.UTF_8));
+  }
+
+  @Test
+  public void testPresetsLoad() throws Exception {
+    for (String preset : ScenarioLoader.PRESETS) {
+      Scenario scenario = ScenarioLoader.load("preset:" + preset);
+      Assert.assertFalse(scenario.variants.isEmpty(), preset);
+    }
+  }
+
+  @Test
+  public void testWagedOnlyPresetsNeedWagedResources() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-no-waged");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.rebalancerSpec("TEST_NO_WAGED", 6, false,
+        TestClusters.map("name", "semi", "partitions", 6, "replicas", 3, "rebalancer", "semi-auto"))), clusterDir);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    ByteArrayOutputStream err = new ByteArrayOutputStream();
+    int code = new SimCli(new PrintStream(out, true, "UTF-8"), new PrintStream(err, true, "UTF-8"))
+        .execute(new String[]{"run", clusterDir.toString(), "--scenario", "preset:rca", "-o",
+            work.resolve("rca").toString(), "--no-report"});
+    Assert.assertEquals(code, 2);
+    Assert.assertTrue(new String(err.toByteArray(), StandardCharsets.UTF_8)
+        .contains("Scenario 'rca' needs WAGED resources"));
+    code = new SimCli(new PrintStream(out, true, "UTF-8"), System.err).execute(new String[]{
+        "run", clusterDir.toString(), "--scenario", "preset:replay", "-o", work.resolve("replay").toString()});
+    Assert.assertEquals(code, 0, new String(out.toByteArray(), StandardCharsets.UTF_8));
+    String md = new String(Files.readAllBytes(work.resolve("replay").resolve("report.md")), StandardCharsets.UTF_8);
+    Assert.assertTrue(md.contains("no capacity keys: stats are replica and leader counts"), md);
   }
 
   @Test
