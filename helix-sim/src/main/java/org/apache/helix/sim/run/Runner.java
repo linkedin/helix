@@ -165,7 +165,10 @@ public class Runner {
         }
       }
       if (_scenario.search != null) {
-        throw new IllegalArgumentException("Scale-down searches are not supported yet");
+        new ScaleDownSearch(_scenario, _output, _console, _focusKey).run(state, variant, settings, result, start);
+        result.elapsedMillis = System.currentTimeMillis() - start;
+        _console.println("[" + variant.name + "] " + result.verdict + " (" + Durations.format(result.elapsedMillis) + ")");
+        return result;
       }
       engine = _engines.get();
       engine.start(state, settings);
