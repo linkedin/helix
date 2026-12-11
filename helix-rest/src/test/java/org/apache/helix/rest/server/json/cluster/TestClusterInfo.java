@@ -34,12 +34,13 @@ public class TestClusterInfo {
         .instances(ImmutableList.of("instance0"))
         .maintenance(true)
         .paused(true)
+        .autoPause(true, "mass_loss")
         .liveInstances(ImmutableList.of("instance0"))
         .build();
     ObjectMapper mapper = new ObjectMapper();
     String result = mapper.writeValueAsString(clusterInfo);
 
     Assert.assertEquals(mapper.readTree(result),
-                        mapper.readTree("{\"id\":\"cluster0\",\"controller\":\"controller\",\"paused\":true,\"maintenance\":true,\"resources\":[\"idealState0\"],\"instances\":[\"instance0\"],\"liveInstances\":[\"instance0\"]}"));
+                        mapper.readTree("{\"id\":\"cluster0\",\"controller\":\"controller\",\"paused\":true,\"autoTriggered\":true,\"autoPauseReason\":\"mass_loss\",\"maintenance\":true,\"resources\":[\"idealState0\"],\"instances\":[\"instance0\"],\"liveInstances\":[\"instance0\"]}"));
   }
 }

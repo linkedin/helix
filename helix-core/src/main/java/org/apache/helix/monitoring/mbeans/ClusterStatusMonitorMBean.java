@@ -83,6 +83,32 @@ public interface ClusterStatusMonitorMBean extends SensorNameProvider {
   long getPaused();
 
   /**
+   * @return The number of auto pause detection runs skipped because controller data was not
+   * trustworthy (disconnected, no live instances, a recent session change, or unreadable history).
+   */
+  long getAutoPauseSkippedUnhealthyCounter();
+
+  /**
+   * @return 1 if the cluster is paused by auto pause rather than by an operator, otherwise 0
+   */
+  long getAutoPaused();
+
+  /**
+   * @return The number of times an auto pause rule in LOG_ONLY mode would have paused the cluster
+   */
+  long getAutoPauseWouldFireCounter();
+
+  /**
+   * @return The number of times an auto pause rule in ENFORCE mode paused the cluster
+   */
+  long getAutoPauseTriggeredCounter();
+
+  /**
+   * @return The number of failed writes of the auto pause signal or its state
+   */
+  long getAutoPauseWriteFailureCounter();
+
+  /**
    * @return The number of failures during rebalance pipeline.
    */
   long getRebalanceFailureCounter();

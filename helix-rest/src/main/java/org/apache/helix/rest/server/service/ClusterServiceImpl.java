@@ -35,6 +35,7 @@ import org.apache.helix.cloud.constants.VirtualTopologyGroupConstants;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
+import org.apache.helix.model.PauseSignal;
 import org.apache.helix.rest.server.json.cluster.ClusterInfo;
 import org.apache.helix.rest.server.json.cluster.ClusterTopology;
 
@@ -120,9 +121,13 @@ public class ClusterServiceImpl implements ClusterService {
       builder.controller("No Lead Controller");
     }
 
+    boolean paused = _dataAccessor.getBaseDataAccessor().exists(keyBuilder.pause().getPath(),
+        AccessOption.PERSISTENT);
+    PauseSignal pause = paused ? _dataAccessor.getProperty(keyBuilder.pause()) : null;
     return builder
-        .paused(_dataAccessor.getBaseDataAccessor().exists(keyBuilder.pause().getPath(),
-            AccessOption.PERSISTENT))
+        .paused(paused)
+        .autoPause(pause != null && pause.isAutoTriggered(),
+            pause == null ? null : pause.getAutoPauseReason())
         .maintenance(_dataAccessor.getBaseDataAccessor().exists(keyBuilder.maintenance().getPath(),
             AccessOption.PERSISTENT))
         .idealStates(_dataAccessor.getChildNames(keyBuilder.idealStates()))

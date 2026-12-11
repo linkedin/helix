@@ -84,7 +84,12 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   private boolean _enabled = true;
   private boolean _inMaintenance = false;
   private boolean _paused = false;
-
+  private final AtomicLong _autoPauseSkippedUnhealthy = new AtomicLong();
+  private final AtomicLong _autoPauseWouldFire = new AtomicLong();
+  private final AtomicLong _autoPauseTriggered = new AtomicLong();
+  private final AtomicLong _autoPauseWriteFailure = new AtomicLong();
+  private volatile boolean _autoPaused;
+  private final Map<String, AutoPauseTriggerMonitor> _autoPauseTriggerMonitors = new HashMap<>();
   private Set<String> _liveInstances = Collections.emptySet();
   private Set<String> _instances = Collections.emptySet();
   private Set<String> _disabledInstances = Collections.emptySet();
@@ -1186,6 +1191,7 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
       unregisterAllEventMonitors();
       unregisterAllTopologyChangeEventMonitors();
       unregisterAllCapacityKeyUsageMonitors();
+      unregisterAllAutoPauseTriggerMonitors();
       unregisterAllWorkflowsMonitor();
       unregisterAllJobs();
 
@@ -1646,6 +1652,108 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
 
   public void setPaused(boolean paused) {
     _paused = paused;
+  }
+
+  @Override
+  public long getAutoPauseSkippedUnhealthyCounter() {
+    return _autoPauseSkippedUnhealthy.get();
+  }
+
+  public void incrementAutoPauseSkippedUnhealthy() {
+    _autoPauseSkippedUnhealthy.incrementAndGet();
+    invalidateAutoPauseMetrics();
+  }
+
+  private synchronized void invalidateAutoPauseMetrics() {
+    for (AutoPauseTriggerMonitor monitor : _autoPauseTriggerMonitors.values()) {
+      monitor.update(-1.0, -1.0);
+    }
+  }
+
+  @Override
+  public long getAutoPaused() {
+    return _autoPaused ? 1 : 0;
+  }
+
+  /** Sets whether the current pause was triggered automatically rather than by an operator. */
+  public void setAutoPaused(boolean autoPaused) {
+    _autoPaused = autoPaused;
+  }
+
+  @Override
+  public long getAutoPauseWouldFireCounter() {
+    return _autoPauseWouldFire.get();
+  }
+
+  public void incrementAutoPauseWouldFire() {
+    _autoPauseWouldFire.incrementAndGet();
+  }
+
+  @Override
+  public long getAutoPauseTriggeredCounter() {
+    return _autoPauseTriggered.get();
+  }
+
+  public void incrementAutoPauseTriggered() {
+    _autoPauseTriggered.incrementAndGet();
+  }
+
+  @Override
+  public long getAutoPauseWriteFailureCounter() {
+    return _autoPauseWriteFailure.get();
+  }
+
+  public void incrementAutoPauseWriteFailure() {
+    _autoPauseWriteFailure.incrementAndGet();
+  }
+
+  /**
+   * Publishes per rule and trigger {value ratio, window progress}; -1 means unavailable. Monitors
+   * for rules and triggers that are no longer reported are unregistered.
+   */
+  public synchronized void updateAutoPauseMetrics(Map<String, Map<String, double[]>> metrics) {
+    Set<String> active = new HashSet<>();
+    for (Map.Entry<String, Map<String, double[]>> rule : metrics.entrySet()) {
+      for (Map.Entry<String, double[]> trigger : rule.getValue().entrySet()) {
+        String key = rule.getKey().length() + ":" + rule.getKey() + trigger.getKey();
+        active.add(key);
+        AutoPauseTriggerMonitor monitor = _autoPauseTriggerMonitors.get(key);
+        if (monitor == null) {
+          try {
+            monitor = new AutoPauseTriggerMonitor(this, rule.getKey(), trigger.getKey()).register();
+            _autoPauseTriggerMonitors.put(key, monitor);
+          } catch (JMException | RuntimeException e) {
+            LOG.error("Failed to register auto-pause metrics for rule {} trigger {}",
+                rule.getKey(), trigger.getKey(), e);
+            continue;
+          }
+        }
+        monitor.update(trigger.getValue()[0], trigger.getValue()[1]);
+      }
+    }
+    Iterator<Map.Entry<String, AutoPauseTriggerMonitor>> it =
+        _autoPauseTriggerMonitors.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, AutoPauseTriggerMonitor> entry = it.next();
+      if (!active.contains(entry.getKey())) {
+        entry.getValue().unregister();
+        it.remove();
+      }
+    }
+  }
+
+  /** Unregisters all auto-pause rule and trigger monitors; cheap when none are registered. */
+  public synchronized void clearAutoPauseMetrics() {
+    if (!_autoPauseTriggerMonitors.isEmpty()) {
+      unregisterAllAutoPauseTriggerMonitors();
+    }
+  }
+
+  private synchronized void unregisterAllAutoPauseTriggerMonitors() {
+    for (AutoPauseTriggerMonitor monitor : _autoPauseTriggerMonitors.values()) {
+      monitor.unregister();
+    }
+    _autoPauseTriggerMonitors.clear();
   }
 
   public void setEnabled(boolean enabled) {
