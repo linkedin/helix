@@ -25,7 +25,7 @@ import java.util.Map;
 
 /**
  * Inputs for one detector evaluation. All time based facts come from durable cluster data
- * (participant offline history, message creation times), so a new controller computes the same
+ * (participant offline history, message read timestamps), so a new controller computes the same
  * values after a restart.
  */
 public class AutoPauseSnapshot {
@@ -106,7 +106,7 @@ public class AutoPauseSnapshot {
     return _downInstanceSinceMs;
   }
 
-  /** Live instance to the creation time of its oldest pending state transition message. */
+  /** Live instance to the READ_TIMESTAMP of its oldest pending state transition message. */
   public Map<String, Long> getOldestPendingTransitionMs() {
     return _oldestPendingTransitionMs;
   }

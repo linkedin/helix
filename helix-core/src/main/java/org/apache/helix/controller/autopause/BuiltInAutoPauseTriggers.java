@@ -65,6 +65,18 @@ public final class BuiltInAutoPauseTriggers {
     return total <= 0 ? 0.0 : observed * 100.0 / total;
   }
 
+  /** Smallest count whose percent of total satisfies {@link #exceeds}, using the same math. */
+  static int minCountForPercent(int total, double percent) {
+    int n = (int) Math.ceil(percent * total / 100.0);
+    while (n > 1 && percent(n - 1, total) >= percent) {
+      n--;
+    }
+    while (n <= total && percent(n, total) < percent) {
+      n++;
+    }
+    return Math.max(1, n);
+  }
+
   static String describe(int observed, int total) {
     return String.format(Locale.ROOT, "%.2f%% (%d/%d)", percent(observed, total), observed, total);
   }
@@ -94,7 +106,7 @@ public final class BuiltInAutoPauseTriggers {
     }
     int count = Math.max(1, config.getCount());
     if (config.getPercent() >= 0) {
-      count = Math.max(count, (int) Math.ceil(config.getPercent() * total / 100.0));
+      count = Math.max(count, minCountForPercent(total, config.getPercent()));
     }
     if (times.size() < count) {
       return 0.0;
@@ -237,8 +249,8 @@ public final class BuiltInAutoPauseTriggers {
     public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
       long min = -1L;
       long duration = effectiveDurationMs(c);
-      for (long createTime : s.getOldestPendingTransitionMs().values()) {
-        long age = s.getNowMs() - createTime;
+      for (long readTime : s.getOldestPendingTransitionMs().values()) {
+        long age = s.getNowMs() - readTime;
         if (age < duration) {
           min = minRemaining(duration - age, min);
         }
@@ -250,8 +262,8 @@ public final class BuiltInAutoPauseTriggers {
     public Result evaluate(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
       int stuck = 0;
       long duration = effectiveDurationMs(c);
-      for (long createTime : s.getOldestPendingTransitionMs().values()) {
-        if (s.getNowMs() - createTime >= duration) {
+      for (long readTime : s.getOldestPendingTransitionMs().values()) {
+        if (s.getNowMs() - readTime >= duration) {
           stuck++;
         }
       }
@@ -294,7 +306,7 @@ public final class BuiltInAutoPauseTriggers {
         for (List<Long> starts : s.getSessionStartTimesMs().values()) {
           int inWindow = 0;
           for (long start : starts) {
-            if (s.getNowMs() - start <= c.getWindowMs()) {
+            if (start > 0 && start <= s.getNowMs() && s.getNowMs() - start <= c.getWindowMs()) {
               inWindow++;
             }
           }

@@ -556,4 +556,68 @@ public class TestAutoPauseDetector {
     Assert.assertNull(bad.getEnforcedFiring());
     Assert.assertEquals(bad.getBreachSince().get("ERROR_PARTITIONS"), Long.valueOf(NOW));
   }
+
+  @Test
+  public void testFractionalPercentCohortMatchesExceeds() {
+    AutoPauseTriggerConfig c = AutoPauseConfig.from(
+        cfgWithPercent("2.2")).getTriggers().get("DOWN_INSTANCES");
+    // 33 of 1500 is 2.2%, so exceeds() fires at 33 and the cohort size must agree
+    Assert.assertTrue(BuiltInAutoPauseTriggers.exceeds(33, 1500, c));
+    Assert.assertEquals(BuiltInAutoPauseTriggers.minCountForPercent(1500, 2.2), 33);
+    Assert.assertEquals(BuiltInAutoPauseTriggers.minCountForPercent(100, 10), 10);
+  }
+
+  private static ClusterConfig cfgWithPercent(String percent) {
+    ClusterConfig cc = new ClusterConfig("c");
+    cc.setAutoPauseMode("ENFORCE");
+    cc.setAutoPauseTrigger("DOWN_INSTANCES",
+        map("mode", "ENFORCE", "percent", percent, "durationMs", "120000"));
+    return cc;
+  }
+
+  @Test
+  public void testFutureSessionStartsAreNotChurn() {
+    AutoPauseTriggerConfig churn = AutoPauseTriggerConfig.parse("SESSION_CHURN",
+        map("mode", "ENFORCE", "percent", "1", "windowMs", "60000", "minLosses", "2"));
+    Map<String, List<Long>> starts = new HashMap<>();
+    starts.put("i1", java.util.Arrays.asList(NOW + 5000, NOW + 6000));
+    AutoPauseSnapshot s = new AutoPauseSnapshot(NOW, 100, 100, new HashMap<>(), new HashMap<>(),
+        1000, 0, 0, starts, true);
+    Assert.assertFalse(new BuiltInAutoPauseTriggers.SessionChurn().evaluate(s, churn).isBreached());
+  }
+
+  @Test
+  public void testChangedTriggerTypeDoesNotInheritWindow() {
+    ClusterConfig cc = new ClusterConfig("c");
+    cc.setAutoPauseMode("ENFORCE");
+    cc.setAutoPauseTrigger("T", map("type", "ERROR_PARTITIONS", "mode", "ENFORCE",
+        "percent", "3", "durationMs", "300000"));
+    cc.setAutoPauseRule("r", map("mode", "ENFORCE", "triggers", "T"));
+    AutoPauseSnapshot errors = snapshot(NOW, 0, 0, 0, 0, 50);
+    AutoPauseDetector.Decision first = _detector.evaluate(AutoPauseConfig.from(cc), errors,
+        new HashMap<>(), 0);
+    Assert.assertEquals(first.getBreachSince().keySet().iterator().next(), "T|ERROR_PARTITIONS");
+
+    cc.setAutoPauseTrigger("T", map("type", "MISSING_TOP_STATE", "mode", "ENFORCE",
+        "percent", "3", "durationMs", "300000"));
+    AutoPauseSnapshot later = new AutoPauseSnapshot(NOW + 400_000, 100, 100, new HashMap<>(),
+        new HashMap<>(), 1000, 0, 50);
+    Map<String, Long> old = new HashMap<>(first.getBreachSince());
+    AutoPauseDetector.Decision d = _detector.evaluate(AutoPauseConfig.from(cc), later, old,
+        NOW + 399_000);
+    Assert.assertNull(d.getEnforcedFiring());
+  }
+
+  @Test
+  public void testSimultaneousFiringsAreReportedInRuleNameOrder() {
+    ClusterConfig cc = config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS");
+    cc.setAutoPauseRule("a", map("mode", "ENFORCE", "triggers", "ERROR_PARTITIONS"));
+    cc.setAutoPauseRule("z", map("mode", "ENFORCE", "triggers", "ERROR_PARTITIONS"));
+    Map<String, Long> persisted =
+        new HashMap<>(Collections.singletonMap("ERROR_PARTITIONS", NOW - 400_000));
+    AutoPauseDetector.Decision d = _detector.evaluate(AutoPauseConfig.from(cc),
+        snapshot(NOW, 0, 0, 0, 0, 50), persisted, NOW - 1000);
+    Assert.assertEquals(d.getFirings().get(0).getRule(), "a");
+    Assert.assertEquals(d.getEnforcedFiring().getRule(), "a");
+  }
 }

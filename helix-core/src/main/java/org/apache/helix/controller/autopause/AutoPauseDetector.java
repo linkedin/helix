@@ -213,11 +213,13 @@ public class AutoPauseDetector {
         breached.put(name, false);
         continue;
       }
-      Long since = gapExceeded ? null : prevBreachSince.get(name);
+      // A changed type must not inherit the window of the old type
+      String key = name.equals(tc.getType()) ? name : name + "|" + tc.getType();
+      Long since = gapExceeded ? null : prevBreachSince.get(key);
       if (since == null || since <= 0 || since > now) {
         since = now;
       }
-      breachSince.put(name, since);
+      breachSince.put(key, since);
       long remaining = tc.getDurationMs() - (now - since);
       double progress = tc.getDurationMs() <= 0 ? 1.0
           : Math.max(0.0, Math.min(1.0, (double) (now - since) / tc.getDurationMs()));
@@ -231,7 +233,8 @@ public class AutoPauseDetector {
     }
 
     Map<String, Long> latched = new TreeMap<>();
-    for (AutoPauseRuleConfig rule : config.getRules().values()) {
+    // Sorted so that the enforced firing, and the reason it records, is the same on every run
+    for (AutoPauseRuleConfig rule : new TreeMap<>(config.getRules()).values()) {
       if (rule.getMode() == AutoPauseMode.OFF || rule.getTriggers().isEmpty()) {
         continue;
       }
