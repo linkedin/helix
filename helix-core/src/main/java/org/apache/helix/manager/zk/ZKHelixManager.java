@@ -118,7 +118,7 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
   private static final int FLAPPING_TIME_WINDOW = 300000; // Default to 300 sec
   public static final int DEFAULT_MAX_DISCONNECT_THRESHOLD = 600; // Default to be a large number
   private static final int DEFAULT_WAIT_CONNECTED_TIMEOUT = 10 * 1000;  // wait until connected for up to 10 seconds.
-  private static final long DEFAULT_UNWATCHED_CHILD_AUDIT_INTERVAL_MS = 5 * 60 * 1000L;
+  private static final long UNWATCHED_CHILD_AUDIT_INTERVAL_MS = 5 * 60 * 1000L;
 
   protected final String _zkAddress;
   private final String _clusterName;
@@ -229,10 +229,8 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
   private class UnwatchedChildAuditTask extends HelixTimerTask {
     @Override
     public synchronized void start() {
-      long period = Long.getLong(SystemPropertyKeys.CONTROLLER_UNWATCHED_CHILD_AUDIT_INTERVAL_MS,
-          DEFAULT_UNWATCHED_CHILD_AUDIT_INTERVAL_MS);
-      if (_timer == null && period > 0) {
-        LOG.info("Start UnwatchedChildAuditTask, period: {} ms", period);
+      if (_timer == null) {
+        LOG.info("Start UnwatchedChildAuditTask, period: {} ms", UNWATCHED_CHILD_AUDIT_INTERVAL_MS);
         Timer timer = new Timer("UnwatchedChildAuditTimerTask", true);
         timer.schedule(new TimerTask() {
           @Override
@@ -249,7 +247,7 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
               LOG.warn("Failed to audit unwatched children of cluster: {}", _clusterName, t);
             }
           }
-        }, period, period);
+        }, UNWATCHED_CHILD_AUDIT_INTERVAL_MS, UNWATCHED_CHILD_AUDIT_INTERVAL_MS);
         _timer = timer;
       }
     }

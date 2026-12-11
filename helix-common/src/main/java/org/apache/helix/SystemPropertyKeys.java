@@ -72,11 +72,6 @@ public class SystemPropertyKeys {
   // Controller
   public static final String CONTROLLER_MESSAGE_PURGE_DELAY = "helix.controller.stages.MessageGenerationPhase.messagePurgeDelay";
 
-  // Period of the leader controller's audit for watched children that have no data listener.
-  // 0 or less disables the audit.
-  public static final String CONTROLLER_UNWATCHED_CHILD_AUDIT_INTERVAL_MS =
-      "helix.controller.unwatchedChildAudit.intervalMs";
-
   // Message
   public static final String MESSAGE_EXPECTED_COMPLETION_PERIOD = "helix.controller.message.ExpectMessageCompletionPeriod";
 
