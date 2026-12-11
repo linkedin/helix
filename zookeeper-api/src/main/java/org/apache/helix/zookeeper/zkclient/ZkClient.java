@@ -484,6 +484,15 @@ public class ZkClient implements Watcher {
     }
   }
 
+  /**
+   * Returns true if the listener is subscribed to data changes on the path. Only reads the local
+   * listener registry, so it neither talks to ZooKeeper nor sets a watch.
+   */
+  public boolean hasDataListener(String path, IZkDataListener dataListener) {
+    Set<IZkDataListenerEntry> listeners = _dataListener.get(path);
+    return listeners != null && listeners.contains(new IZkDataListenerEntry(dataListener));
+  }
+
   public void subscribeStateChanges(final IZkStateListener listener) {
     synchronized (_stateListener) {
       _stateListener.add(listener);

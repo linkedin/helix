@@ -49,6 +49,13 @@ public class HelixCallbackMonitor extends DynamicMBeanProvider {
   private SimpleDynamicMetric<Long> _unbatchedCounter;
   private SimpleDynamicMetric<Long> _totalLatencyCounter;
 
+  /**
+   * Children under this change type's watched paths that had no data listener in two audits in a
+   * row. Updates to those znodes never reach the listener, so any value above 0 needs attention.
+   * Only the leader controller runs the audit; everywhere else it stays 0.
+   */
+  private SimpleDynamicMetric<Long> _unwatchedChildGauge;
+
   private HistogramDynamicMetric _latencyGauge;
 
   public HelixCallbackMonitor(InstanceType type, String clusterName, String instanceName,
@@ -68,6 +75,7 @@ public class HelixCallbackMonitor extends DynamicMBeanProvider {
     _totalLatencyCounter = new SimpleDynamicMetric("LatencyCounter", 0l);
     _unbatchedCounter = new SimpleDynamicMetric("UnbatchedCounter", 0l);
     _counter = new SimpleDynamicMetric("Counter", 0l);
+    _unwatchedChildGauge = new SimpleDynamicMetric<>("UnwatchedChildGauge", 0L);
   }
 
   @Override
@@ -89,6 +97,10 @@ public class HelixCallbackMonitor extends DynamicMBeanProvider {
     _unbatchedCounter.updateValue(_unbatchedCounter.getValue() + 1);
   }
 
+  public void updateUnwatchedChildGauge(long count) {
+    _unwatchedChildGauge.updateValue(count);
+  }
+
   @Override
   public HelixCallbackMonitor register() throws JMException {
     List<DynamicMetric<?, ?>> attributeList = new ArrayList<>();
@@ -96,6 +108,7 @@ public class HelixCallbackMonitor extends DynamicMBeanProvider {
     attributeList.add(_unbatchedCounter);
     attributeList.add(_totalLatencyCounter);
     attributeList.add(_latencyGauge);
+    attributeList.add(_unwatchedChildGauge);
     doRegister(attributeList, MBEAN_DESCRIPTION, MonitorDomainNames.HelixCallback.name(),
         MONITOR_TYPE, _type.name(), MONITOR_KEY,
         _clusterName + (_instanceName == null ? "" : "." + _instanceName), MONITOR_CHANGE_TYPE,
