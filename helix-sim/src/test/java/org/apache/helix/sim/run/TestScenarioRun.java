@@ -1,0 +1,325 @@
+package org.apache.helix.sim.run;
+
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+import org.apache.helix.sim.TestClusters;
+import org.apache.helix.sim.cluster.ClusterState;
+import org.apache.helix.sim.engine.dryrun.DryRunEngine;
+import org.apache.helix.sim.scenario.ClusterConfigOverrides;
+import org.apache.helix.sim.scenario.EventSpec;
+import org.apache.helix.sim.scenario.Events;
+import org.apache.helix.sim.scenario.RemovalOrder;
+import org.apache.helix.sim.scenario.Scenario;
+import org.apache.helix.sim.scenario.ScenarioLoader;
+import org.apache.helix.sim.source.SpecSource;
+import org.testng.Assert;
+import org.testng.annotations.Test;
+import org.yaml.snakeyaml.Yaml;
+
+public class TestScenarioRun {
+  private static final String SCENARIO = String.join("\n",
+      "name: kill-and-recover",
+      "focusKey: CU",
+      "variants:",
+      "  prod: {}",
+      "  ts-x4:",
+      "    constraintWeights: {TopState: 12}",
+      "events:",
+      "  - at: 1",
+      "    kill: hottest-top:2",
+      "  - at: 2",
+      "    advanceClock: 2h",
+      "  - at: 3",
+      "    revive: previously-killed",
+      "exit:",
+      "  until: \"missingTopState == 0 and underReplicated == 0\"",
+      "  stableFor: 1",
+      "  maxRounds: 8",
+      "  timeout: 5m",
+      "report:",
+      "  perNode: [start, end]");
+
+  @Test
+  public void testRunnerWithEventsAndVariants() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_RUN", 12, 2, 24, true));
+    Map<String, Object> map = new Yaml().load(SCENARIO);
+    Scenario scenario = ScenarioLoader.fromMap(map);
+    Path out = Files.createTempDirectory("helix-sim-run");
+    ByteArrayOutputStream console = new ByteArrayOutputStream();
+    Runner runner = new Runner(scenario, new RunOutput(out), new PrintStream(console, true, "UTF-8"),
+        DryRunEngine::new, "CU");
+    List<Runner.VariantResult> results = runner.run(state, 2);
+    Assert.assertEquals(results.size(), 2);
+    for (Runner.VariantResult result : results) {
+      // Revived at round 3, so the earliest pass is round 3 (minRounds defaults to the last event).
+      Assert.assertEquals(result.verdict.status, Verdict.Status.PASS, result.verdict.toString());
+      Assert.assertTrue(result.verdict.round >= 3, result.verdict.toString());
+    }
+    String log = new String(console.toByteArray(), StandardCharsets.UTF_8);
+    Assert.assertTrue(log.contains("kill node_"), log);
+    Assert.assertTrue(Files.exists(out.resolve(RunOutput.ROUNDS)));
+    Assert.assertTrue(Files.exists(out.resolve(RunOutput.nodesFile("prod", 0))));
+  }
+
+  @Test
+  public void testTopStateSettingsFromClusterConfig() throws Exception {
+    // TOP_STATE_EVENNESS 4 multiplies the TopState base weight (3) by 4: the same algorithm as a base
+    // weight of 12, so both variants must give the same run, and one that differs from the default.
+    String text = String.join("\n",
+        "name: top-state-settings",
+        "focusKey: CU",
+        "settings: {firstRound: restart}",
+        "variants:",
+        "  prod: {}",
+        "  weight-12:",
+        "    constraintWeights: {TopState: 12}",
+        "  evenness-4:",
+        "    clusterConfig: {rebalancePreference: {TOP_STATE_EVENNESS: 4}}",
+        "exit:",
+        "  stableFor: 1",
+        "  maxRounds: 6");
+    Map<String, Object> spec = TestClusters.spec("TEST_TSE", 12, 2, 24, false);
+    spec.put("initialPlacement", "random");
+    ClusterState state = SpecSource.build(spec);
+    Runner runner = new Runner(ScenarioLoader.fromMap(new Yaml().load(text)),
+        new RunOutput(Files.createTempDirectory("helix-sim-tse")),
+        new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), DryRunEngine::new, "CU");
+    Map<String, Map<String, Object>> end = new LinkedHashMap<>();
+    for (Runner.VariantResult result : runner.run(state, 1)) {
+      Assert.assertEquals(result.verdict.status, Verdict.Status.PASS, result.name + " " + result.verdict);
+      Map<String, Object> stats = new TreeMap<>(result.end);
+      stats.keySet().removeIf(key -> key.startsWith("time."));
+      end.put(result.name, stats);
+    }
+    Assert.assertEquals(end.get("evenness-4"), end.get("weight-12"));
+    Assert.assertFalse(end.get("evenness-4").equals(end.get("prod")), "TOP_STATE_EVENNESS had no effect");
+
+    ClusterConfigOverrides.apply(state, TestClusters.map("topStateScoringKeys", TestClusters.list("CU"),
+        "topStateScoringAlpha", 10));
+    Assert.assertEquals(state.getClusterConfig().getTopStateScoringKeys(), TestClusters.list("CU"));
+    Assert.assertEquals(state.getClusterConfig().getTopStateScoringAlpha(), 10.0);
+    ClusterConfigOverrides.apply(state, TestClusters.map("topStateScoringKeys", null,
+        "topStateScoringAlpha", null));
+    Assert.assertNull(state.getClusterConfig().getTopStateScoringKeys());
+    Assert.assertEquals(state.getClusterConfig().getTopStateScoringAlpha(), -1.0);
+  }
+
+  @Test
+  public void testSelectorMapsAndAddedPartitions() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_EVENTS", 8, false,
+        TestClusters.map("name", "semi", "partitions", 4, "replicas", 3, "rebalancer", "semi-auto"),
+        TestClusters.map("name", "custom", "partitions", 4, "replicas", 2, "stateModel", "OnlineOffline",
+            "rebalancer", "customized")));
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new org.apache.helix.sim.engine.EngineSettings());
+      Events.Context ctx = new Events.Context(engine, 1, null);
+      // A map with only a zone or a pattern picks those instances, not all of them.
+      List<String> zone = Events.select(TestClusters.map("zone", "z01"), ctx, i -> true);
+      Assert.assertFalse(zone.isEmpty());
+      Assert.assertTrue(zone.size() < 8, zone.toString());
+      for (String instance : zone) {
+        Assert.assertEquals(engine.state().getInstanceConfig(instance).getDomainAsMap().get("zone"), "z01");
+      }
+      Assert.assertEquals(Events.select(TestClusters.map("pattern", "node_[01]"), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
+      try {
+        Events.select(TestClusters.map("count", 2), ctx, i -> true);
+        Assert.fail("a count without a pick selected instances");
+      } catch (IllegalArgumentException expected) {
+        Assert.assertTrue(expected.getMessage().contains("needs a pick"), expected.getMessage());
+      }
+      // With a zone or a pattern, count takes that many of the matching instances, in name order.
+      Assert.assertEquals(Events.select(TestClusters.map("pick", "zone", "zone", "z01", "count", 1), ctx, i -> true),
+          java.util.Collections.singletonList(zone.stream().sorted(RemovalOrder.ZONE_ORDER).findFirst().get()));
+      Assert.assertEquals(Events.select(TestClusters.map("pattern", "node_[0-3]", "count", 2), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
+      // zone and pattern narrow the instances a pick chooses from.
+      List<String> hottestInZone = Events.select(TestClusters.map("pick", "hottest-top", "count", 2, "zone", "z01"),
+          ctx, i -> true);
+      Assert.assertEquals(hottestInZone.size(), 2, hottestInZone.toString());
+      Assert.assertTrue(zone.containsAll(hottestInZone), hottestInZone + " not in " + zone);
+      Assert.assertEquals(Events.select(TestClusters.map("pick", "all", "pattern", "node_[01]"), ctx, i -> true),
+          java.util.Arrays.asList("node_0", "node_1"));
+      for (Map<String, Object> bad : java.util.Arrays.asList(TestClusters.map("pick", "zone"),
+          TestClusters.map("pick", "re"), TestClusters.map("pick", "all", "zones", "z01"))) {
+        try {
+          Events.select(bad, ctx, i -> true);
+          Assert.fail("accepted " + bad);
+        } catch (IllegalArgumentException expected) {
+          // expected
+        }
+      }
+
+      // New partitions of operator-placed resources get preference lists and state maps.
+      for (String resource : new String[]{"semi", "custom"}) {
+        EventSpec grow = new EventSpec();
+        grow.kind = "partitions";
+        grow.args = TestClusters.map("resource", resource, "count", 6);
+        Events.apply(grow, ctx);
+      }
+      engine.runRound(1);
+      Map<String, Map<String, Map<String, String>>> served = engine.state().getServedLayout();
+      Assert.assertEquals(served.get("semi").size(), 6, served.get("semi").toString());
+      Assert.assertEquals(served.get("custom").size(), 6, served.get("custom").toString());
+      Assert.assertEquals(served.get("semi").get("semi_5").values().stream().filter("MASTER"::equals).count(), 1L);
+      Assert.assertEquals(served.get("semi").get("semi_5").size(), 3);
+      Assert.assertEquals(served.get("custom").get("custom_5").size(), 2);
+    }
+  }
+
+  @Test
+  public void testEventsAfterMaxRoundsAreRejected() throws Exception {
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n",
+        "name: late-event",
+        "variants: {prod: {}}",
+        "events: [{at: 9, advanceClock: 1h}]",
+        "exit: {maxRounds: 8}")));
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-late")),
+        new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), DryRunEngine::new, "CU");
+    try {
+      runner.run(SpecSource.build(TestClusters.spec("TEST_LATE", 6, 1, 6, false)), 1);
+      Assert.fail("an event after maxRounds was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains("the event at round 9"), expected.getMessage());
+    }
+  }
+
+  @Test
+  public void testConditionStatNames() throws Exception {
+    // A misspelled stat is rejected before anything runs.
+    try {
+      runOne(String.join("\n", "name: typo", "variants: {prod: {}}",
+          "exit: {failIf: \"violations.capcity > 0\", maxRounds: 2}"), DryRunEngine::new);
+      Assert.fail("a misspelled stat was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("exit.failIf reads violations.capcity"),
+          expected.getMessage());
+    }
+    Runner.VariantResult right = runOne(String.join("\n", "name: right", "variants: {prod: {}}",
+        "exit: {failIf: \"violations.capacity > 0\", maxRounds: 2}"), DryRunEngine::new);
+    Assert.assertEquals(right.verdict.status, Verdict.Status.PASS);
+    // A known stat the cluster does not report (drift.baseline needs WAGED resources) keeps the verdict.
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n", "name: optional-stat",
+        "variants: {prod: {}}", "exit: {until: \"missingTopState == 0\", failIf: \"drift.baseline > 0.5\", "
+            + "maxRounds: 2}")));
+    ByteArrayOutputStream console = new ByteArrayOutputStream();
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-optional-stat")),
+        new PrintStream(console, true, "UTF-8"), DryRunEngine::new, "CU");
+    ClusterState semiAuto = SpecSource.build(TestClusters.rebalancerSpec("TEST_NO_WAGED", 4, false,
+        TestClusters.map("name", "semi", "partitions", 4, "replicas", 2, "rebalancer", "semi-auto")));
+    Runner.VariantResult result = runner.run(semiAuto, 1).get(0);
+    Assert.assertEquals(result.verdict.status, Verdict.Status.PASS, result.verdict.toString());
+    Assert.assertTrue(console.toString("UTF-8").contains("warning: no round reported drift.baseline"),
+        console.toString("UTF-8"));
+  }
+
+  @Test
+  public void testScenariosThatCannotPassAreRejected() throws Exception {
+    // stableFor 2 counts from the last event's round (8), so a pass needs round 9.
+    for (String exit : new String[] {"{until: \"missingTopState == 0\", stableFor: 2, maxRounds: 8}",
+        "{stableFor: 2, maxRounds: 8}"}) {
+      Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(String.join("\n",
+          "name: cannot-pass",
+          "variants: {prod: {}}",
+          "events: [{at: 8, advanceClock: 1h}]",
+          "exit: " + exit)));
+      Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-cannot-pass")),
+          new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), DryRunEngine::new, "CU");
+      try {
+        runner.run(SpecSource.build(TestClusters.spec("TEST_CANNOT_PASS", 6, 1, 6, false)), 1);
+        Assert.fail("a scenario that cannot pass was accepted: " + exit);
+      } catch (IllegalArgumentException expected) {
+        Assert.assertTrue(expected.getMessage().contains("needs maxRounds 9"), expected.getMessage());
+      }
+    }
+  }
+
+  private static Runner.VariantResult runOne(String scenarioText, java.util.function.Supplier<org.apache.helix.sim.engine.Engine> engines)
+      throws Exception {
+    Scenario scenario = ScenarioLoader.fromMap(new Yaml().load(scenarioText));
+    Runner runner = new Runner(scenario, new RunOutput(Files.createTempDirectory("helix-sim-one")),
+        new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), engines, "CU");
+    return runner.run(SpecSource.build(TestClusters.spec("TEST_ONE", 6, 1, 6, false)), 1).get(0);
+  }
+
+  @Test
+  public void testUnsettledRoundFailsBeforeExitChecks() throws Exception {
+    String text = String.join("\n", "name: unsettled", "variants: {prod: {}}",
+        "exit: {until: \"missingTopState == 0\", maxRounds: 3}");
+    Assert.assertEquals(runOne(text, DryRunEngine::new).verdict.status, Verdict.Status.PASS);
+    Runner.VariantResult result = runOne(text, () -> new DryRunEngine() {
+      @Override
+      public org.apache.helix.sim.engine.RoundResult runRound(int round) throws Exception {
+        org.apache.helix.sim.engine.RoundResult roundResult = super.runRound(round);
+        roundResult.settled = false;
+        return roundResult;
+      }
+    });
+    Assert.assertEquals(result.verdict.status, Verdict.Status.FAIL);
+    Assert.assertTrue(result.verdict.reason.contains("did not settle"), result.verdict.reason);
+  }
+
+  @Test
+  public void testRunOutputRemovesAnEarlierRunsFiles() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-reuse");
+    for (String name : new String[]{"nodes_old_7.csv", "run.json", "report.md", "rounds.jsonl", "notes.txt"}) {
+      Files.write(dir.resolve(name), "old".getBytes(StandardCharsets.UTF_8));
+    }
+    new RunOutput(dir);
+    try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+      Assert.assertEquals(files.map(p -> p.getFileName().toString()).sorted().collect(java.util.stream.Collectors.toList()),
+          java.util.Arrays.asList("notes.txt", "rounds.jsonl"));
+    }
+    Assert.assertEquals(Files.size(dir.resolve("rounds.jsonl")), 0L);
+  }
+
+  @Test
+  public void testEventsExpandFocusKeyAndSetOperationsFromAdmin() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_EVENT_FOCUS", 6, 1, 6, false));
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new org.apache.helix.sim.engine.EngineSettings());
+      Events.Context ctx = new Events.Context(engine, 1, "CU");
+      EventSpec config = new EventSpec();
+      config.kind = "clusterConfig";
+      config.args = TestClusters.map("preferredScoringKeys", java.util.Collections.singletonList("${focusKey}"));
+      Events.apply(config, ctx);
+      Assert.assertEquals(engine.state().getClusterConfig().getPreferredScoringKeys(),
+          java.util.Collections.singletonList("CU"));
+      org.apache.helix.sim.engine.StateOps.setOperation(engine.state(), "node_0",
+          org.apache.helix.constants.InstanceConstants.InstanceOperation.DISABLE,
+          org.apache.helix.constants.InstanceConstants.InstanceOperationSource.ADMIN);
+      EventSpec enable = new EventSpec();
+      enable.kind = "setOperation";
+      enable.args = TestClusters.map("operation", "ENABLE", "nodes", "node_0");
+      Events.apply(enable, ctx);
+      Assert.assertTrue(engine.state().getInstanceConfig("node_0").getInstanceEnabled());
+    }
+  }
+}
