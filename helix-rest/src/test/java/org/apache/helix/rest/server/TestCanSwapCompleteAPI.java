@@ -9,7 +9,9 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
 
+import org.apache.helix.HelixAdmin;
 import org.apache.helix.TestHelper;
+import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.integration.manager.MockParticipantManager;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ClusterTopologyConfig;
@@ -47,6 +49,7 @@ public class TestCanSwapCompleteAPI extends AbstractTestClass {
     SwapPair swapPair = createSwapPair("_fresh_out", "_fresh_in", true);
 
     try {
+      setSwapIn(swapPair.getSwapIn());
 
       // EVACUATE swap-out instance
       Entity<String> empty = Entity.entity("", MediaType.APPLICATION_JSON_TYPE);
@@ -87,6 +90,8 @@ public class TestCanSwapCompleteAPI extends AbstractTestClass {
     Entity<String> empty = Entity.entity("", MediaType.APPLICATION_JSON_TYPE);
 
     try {
+      setSwapIn(swapPair.getSwapIn());
+
       // Start only swap-out participant, leaving swap-in offline
       swapPair.startOutParticipantOnly();
 
@@ -282,9 +287,18 @@ public class TestCanSwapCompleteAPI extends AbstractTestClass {
     }
 
     public String getSwapOut() { return swapOut; }
-    @SuppressWarnings("unused") // May be used in future extensions
     public String getSwapIn() { return swapIn; }
     public MockParticipantManager getOutParticipant() { return outParticipant; }
+  }
+
+  /**
+   * Sets the swap-in instance to SWAP_IN, which a swap needs. SWAP_IN can only be set on an
+   * UNKNOWN instance.
+   */
+  private void setSwapIn(String swapIn) {
+    HelixAdmin admin = _gSetupTool.getClusterManagementTool();
+    admin.setInstanceOperation(CLUSTER_NAME, swapIn, InstanceConstants.InstanceOperation.UNKNOWN);
+    admin.setInstanceOperation(CLUSTER_NAME, swapIn, InstanceConstants.InstanceOperation.SWAP_IN);
   }
 
   /**

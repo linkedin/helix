@@ -9,9 +9,12 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
+import org.apache.helix.AccessOption;
+import org.apache.helix.PropertyPathBuilder;
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.model.OperationCheckResult;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -570,5 +573,155 @@ public class TestInstanceOperationSwapAdvanced extends TestInstanceOperationBase
             .getInstanceConfig(CLUSTER_NAME, instanceToSwapOutName).getInstanceOperation()
             .getOperation(),
         InstanceConstants.InstanceOperation.UNKNOWN);
+  }
+
+  @Test
+  public void testCompleteSwapAgainAfterSwapCompletedIsNoOp() throws Exception {
+    System.out.println(
+        "START TestInstanceOperationSwapAdvanced."
+            + "testCompleteSwapAgainAfterSwapCompletedIsNoOp() at "
+            + new Date(System.currentTimeMillis()));
+
+    enabledTopologyAwareRebalance();
+
+    String instanceToSwapOutName = _participants.get(0).getInstanceName();
+    InstanceConfig instanceToSwapOutInstanceConfig = _gSetupTool.getClusterManagementTool()
+        .getInstanceConfig(CLUSTER_NAME, instanceToSwapOutName);
+
+    String instanceToSwapInName = PARTICIPANT_PREFIX + "_" + _nextStartPort.get();
+    addParticipant(instanceToSwapInName, instanceToSwapOutInstanceConfig.getLogicalId(LOGICAL_ID),
+        instanceToSwapOutInstanceConfig.getDomainAsMap().get(ZONE),
+        InstanceConstants.InstanceOperation.SWAP_IN, -1);
+
+    Assert.assertTrue(_bestPossibleClusterVerifier.verifyByPolling());
+    Assert.assertTrue(_gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossible(CLUSTER_NAME, instanceToSwapOutName, false));
+    Assert.assertTrue(_clusterVerifier.verifyByPolling());
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.ENABLE);
+
+    // The swapped-out instance keeps the logical ID until it is dropped. Once it is offline, the
+    // readiness check passes for the pair again.
+    _participants.get(0).syncStop();
+    Assert.assertTrue(_clusterVerifier.verifyByPolling());
+
+    int swapOutConfigVersion = getInstanceConfigVersion(instanceToSwapOutName);
+    int swapInConfigVersion = getInstanceConfigVersion(instanceToSwapInName);
+
+    // A repeated call, such as a retry after a lost response, reports the swap as complete
+    // without writing either instance config.
+    Assert.assertTrue(_gSetupTool.getClusterManagementTool()
+        .canCompleteSwapWithDetails(CLUSTER_NAME, instanceToSwapOutName).isSuccessful());
+    OperationCheckResult result = _gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossibleWithDetails(CLUSTER_NAME, instanceToSwapOutName, false);
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.ENABLE,
+        "Repeating the swap completion must not demote the swapped-in instance");
+    Assert.assertTrue(result.isSuccessful(), String.valueOf(result.getBlockers()));
+    Assert.assertTrue(_gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossible(CLUSTER_NAME, instanceToSwapOutName, true));
+
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.ENABLE);
+    Assert.assertEquals(getInstanceOperation(instanceToSwapOutName),
+        InstanceConstants.InstanceOperation.UNKNOWN);
+    Assert.assertEquals(getInstanceConfigVersion(instanceToSwapInName), swapInConfigVersion);
+    Assert.assertEquals(getInstanceConfigVersion(instanceToSwapOutName), swapOutConfigVersion);
+  }
+
+  @Test
+  public void testCompleteSwapWithoutSwapInInstanceRequiresForce() throws Exception {
+    System.out.println(
+        "START TestInstanceOperationSwapAdvanced."
+            + "testCompleteSwapWithoutSwapInInstanceRequiresForce() at "
+            + new Date(System.currentTimeMillis()));
+
+    enabledTopologyAwareRebalance();
+
+    String instanceToSwapOutName = _participants.get(0).getInstanceName();
+    InstanceConfig instanceToSwapOutInstanceConfig = _gSetupTool.getClusterManagementTool()
+        .getInstanceConfig(CLUSTER_NAME, instanceToSwapOutName);
+    _participants.get(0).syncStop();
+
+    // The new instance takes the logical ID of the offline instance but is never set to SWAP_IN,
+    // so it joins as UNKNOWN.
+    String newInstanceName = PARTICIPANT_PREFIX + "_" + _nextStartPort.get();
+    addParticipant(newInstanceName, instanceToSwapOutInstanceConfig.getLogicalId(LOGICAL_ID),
+        instanceToSwapOutInstanceConfig.getDomainAsMap().get(ZONE), null, -1);
+    Assert.assertEquals(getInstanceOperation(newInstanceName),
+        InstanceConstants.InstanceOperation.UNKNOWN);
+    Assert.assertTrue(_bestPossibleClusterVerifier.verifyByPolling());
+
+    int swapOutConfigVersion = getInstanceConfigVersion(instanceToSwapOutName);
+    int newInstanceConfigVersion = getInstanceConfigVersion(newInstanceName);
+
+    OperationCheckResult result = _gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossibleWithDetails(CLUSTER_NAME, instanceToSwapOutName, false);
+    Assert.assertEquals(getInstanceOperation(newInstanceName),
+        InstanceConstants.InstanceOperation.UNKNOWN,
+        "The swap must not complete when neither instance is SWAP_IN");
+    Assert.assertFalse(result.isSuccessful());
+    Assert.assertTrue(result.getBlockers().get(0).contains("SWAP_IN"),
+        String.valueOf(result.getBlockers()));
+    Assert.assertFalse(_gSetupTool.getClusterManagementTool()
+        .canCompleteSwapWithDetails(CLUSTER_NAME, instanceToSwapOutName).isSuccessful());
+
+    Assert.assertEquals(getInstanceOperation(instanceToSwapOutName),
+        InstanceConstants.InstanceOperation.ENABLE);
+    Assert.assertEquals(getInstanceConfigVersion(instanceToSwapOutName), swapOutConfigVersion);
+    Assert.assertEquals(getInstanceConfigVersion(newInstanceName), newInstanceConfigVersion);
+  }
+
+  @Test
+  public void testForceCompleteSwapWithoutSwapInInstanceAndRepeat() throws Exception {
+    System.out.println(
+        "START TestInstanceOperationSwapAdvanced."
+            + "testForceCompleteSwapWithoutSwapInInstanceAndRepeat() at "
+            + new Date(System.currentTimeMillis()));
+
+    enabledTopologyAwareRebalance();
+
+    String instanceToSwapOutName = _participants.get(0).getInstanceName();
+    InstanceConfig instanceToSwapOutInstanceConfig = _gSetupTool.getClusterManagementTool()
+        .getInstanceConfig(CLUSTER_NAME, instanceToSwapOutName);
+
+    String instanceToSwapInName = PARTICIPANT_PREFIX + "_" + _nextStartPort.get();
+    addParticipant(instanceToSwapInName, instanceToSwapOutInstanceConfig.getLogicalId(LOGICAL_ID),
+        instanceToSwapOutInstanceConfig.getDomainAsMap().get(ZONE), null, -1);
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.UNKNOWN);
+
+    // A forced swap without a SWAP_IN instance moves the logical ID to the UNKNOWN instance. ACM
+    // swaps instances of CrushEd clusters this way.
+    Assert.assertTrue(_gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossible(CLUSTER_NAME, instanceToSwapOutName, true));
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.ENABLE);
+    Assert.assertEquals(getInstanceOperation(instanceToSwapOutName),
+        InstanceConstants.InstanceOperation.UNKNOWN);
+    Assert.assertTrue(_clusterVerifier.verifyByPolling());
+
+    int swapOutConfigVersion = getInstanceConfigVersion(instanceToSwapOutName);
+    int swapInConfigVersion = getInstanceConfigVersion(instanceToSwapInName);
+
+    // Repeating the forced call, as a caller does when it did not see the first response,
+    // changes nothing.
+    Assert.assertTrue(_gSetupTool.getClusterManagementTool()
+        .completeSwapIfPossible(CLUSTER_NAME, instanceToSwapOutName, true));
+    Assert.assertEquals(getInstanceOperation(instanceToSwapInName),
+        InstanceConstants.InstanceOperation.ENABLE,
+        "Repeating the forced swap completion must not demote the swapped-in instance");
+    Assert.assertEquals(getInstanceConfigVersion(instanceToSwapInName), swapInConfigVersion);
+    Assert.assertEquals(getInstanceConfigVersion(instanceToSwapOutName), swapOutConfigVersion);
+  }
+
+  private InstanceConstants.InstanceOperation getInstanceOperation(String instanceName) {
+    return _gSetupTool.getClusterManagementTool().getInstanceConfig(CLUSTER_NAME, instanceName)
+        .getInstanceOperation().getOperation();
+  }
+
+  private int getInstanceConfigVersion(String instanceName) {
+    return _baseAccessor.getStat(PropertyPathBuilder.instanceConfig(CLUSTER_NAME, instanceName),
+        AccessOption.PERSISTENT).getVersion();
   }
 }
