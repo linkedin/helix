@@ -95,11 +95,20 @@ public class PauseAction implements AutoPauseAction {
       if (stale[0]) {
         return Result.STALE;
       }
-      boolean exists = accessor.getProperty(accessor.keyBuilder().pause()) != null;
-      if (!exists) {
+      PauseSignal existing = accessor.getProperty(accessor.keyBuilder().pause());
+      if (existing == null) {
         LOG.error("Failed to write auto-pause signal for cluster {}", manager.getClusterName());
+        return Result.FAILED;
       }
-      return exists ? Result.ALREADY_PAUSED : Result.FAILED;
+      // A ZooKeeper connection-loss retry can find the pause this call already committed
+      if (existing.isAutoTriggered() && signal.getFromHost().equals(existing.getFromHost())
+          && signal.getRecord().getSimpleField(PauseSignal.PauseSignalProperty.TRIGGER_TIME.name())
+              .equals(existing.getRecord()
+                  .getSimpleField(PauseSignal.PauseSignalProperty.TRIGGER_TIME.name()))) {
+        LOG.error("Auto-paused cluster {}: {}", manager.getClusterName(), reason);
+        return Result.APPLIED;
+      }
+      return Result.ALREADY_PAUSED;
     } catch (Exception e) {
       LOG.error("Failed to write auto-pause signal for cluster {}", manager.getClusterName(), e);
       return Result.FAILED;

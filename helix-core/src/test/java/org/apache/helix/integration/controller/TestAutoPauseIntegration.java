@@ -202,6 +202,12 @@ public class TestAutoPauseIntegration extends ZkTestBase {
           statePath + "/missing/state", record -> new AutoPauseState().getRecord()));
       Assert.assertNull(accessor.getProperty(accessor.keyBuilder().pause()));
 
+      // A pause that is not this call's own write stays ALREADY_PAUSED
+      Assert.assertTrue(accessor.createPause(new PauseSignal()));
+      Assert.assertEquals(new PauseAction().engage(manager, "operator pause present",
+          java.util.Collections.singleton("fresh")), AutoPauseAction.Result.ALREADY_PAUSED);
+      Assert.assertTrue(accessor.removeProperty(accessor.keyBuilder().pause()));
+
       // With the leader node unchanged, the pause and the new latch are written together
       Assert.assertEquals(new PauseAction().engage(manager, "fresh decision",
           java.util.Collections.singleton("fresh")), AutoPauseAction.Result.APPLIED);
