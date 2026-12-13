@@ -19,9 +19,17 @@ package org.apache.helix.controller.stages;
  * under the License.
  */
 
+import java.util.Collections;
+import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
+import org.apache.helix.PropertyKey;
+import org.apache.helix.controller.dataproviders.BaseControllerDataProvider;
+import org.apache.helix.manager.zk.ZkBaseDataAccessor;
+import org.apache.helix.model.ClusterConfig;
+import org.apache.helix.model.LiveInstance;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.Message;
+import org.apache.helix.controller.pipeline.StageException;
 import org.apache.helix.task.TaskConstants;
 import org.testng.Assert;
 import org.testng.annotations.Test;
@@ -88,6 +96,38 @@ public class TestAutoPauseDetectionStage {
     Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 1000));
     when(manager.getSessionId()).thenReturn("session1");
     Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 2000));
+  }
+
+  private static ClusterEvent zkFailureEvent(String mode) {
+    ClusterConfig clusterConfig = new ClusterConfig("c");
+    clusterConfig.setAutoPauseMode(mode);
+    BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+    when(cache.getClusterConfig()).thenReturn(clusterConfig);
+    when(cache.getLiveInstances())
+        .thenReturn(Collections.singletonMap("i0", new LiveInstance("i0")));
+    ZkBaseDataAccessor<?> base = mock(ZkBaseDataAccessor.class);
+    when(base.get(anyString(), any(), anyInt())).thenThrow(new RuntimeException("zk down"));
+    HelixDataAccessor accessor = mock(HelixDataAccessor.class);
+    when(accessor.keyBuilder()).thenReturn(new PropertyKey.Builder("c"));
+    when(accessor.getBaseDataAccessor()).thenReturn((ZkBaseDataAccessor) base);
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.isConnected()).thenReturn(true);
+    when(manager.getSessionId()).thenReturn("session0");
+    when(manager.getHelixDataAccessor()).thenReturn(accessor);
+    ClusterEvent event = new ClusterEvent("c", ClusterEventType.OnDemandRebalance);
+    event.addAttribute(AttributeName.ControllerDataProvider.name(), cache);
+    event.addAttribute(AttributeName.helixmanager.name(), manager);
+    return event;
+  }
+
+  @Test
+  public void testLogOnlyDoesNotFailThePipelineOnZkErrors() throws Exception {
+    new AutoPauseDetectionStage().process(zkFailureEvent("LOG_ONLY"));
+  }
+
+  @Test(expectedExceptions = StageException.class)
+  public void testEnforceStillFailsClosedOnZkErrors() throws Exception {
+    new AutoPauseDetectionStage().process(zkFailureEvent("ENFORCE"));
   }
 
   @Test

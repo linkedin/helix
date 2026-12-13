@@ -144,6 +144,8 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       return;
     }
     AutoPauseConfig config = AutoPauseConfig.from(clusterConfig);
+    // LOG_ONLY is a trial of the feature, so a ZooKeeper problem here must not fail the pipeline
+    boolean observeOnly = config.getMode() == AutoPauseMode.LOG_ONLY;
     Set<String> configIssues = new HashSet<>();
     // Same order and first-wins rule as AutoPauseConfig.from, so the entry inspected here is the
     // one that was kept
@@ -223,6 +225,11 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       recordSkippedUnhealthy(event);
       RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
           AutoPauseDetector.POLL_INTERVAL_MS, false);
+      if (observeOnly) {
+        LogUtil.logWarn(LOG, _eventId, "Skipping auto-pause evaluation: unable to read "
+            + "controller leadership: " + e);
+        return;
+      }
       throw new StageException("Unable to read controller leadership for cluster "
           + event.getClusterName(), e);
     }
@@ -250,6 +257,11 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       recordSkippedUnhealthy(event);
       RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
           AutoPauseDetector.POLL_INTERVAL_MS, false);
+      if (observeOnly) {
+        LogUtil.logWarn(LOG, _eventId, "Skipping auto-pause evaluation: unable to read state: "
+            + e);
+        return;
+      }
       throw new StageException("Unable to read auto-pause state for cluster "
           + event.getClusterName(), e);
     }
@@ -280,11 +292,11 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
         RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
             AutoPauseDetector.POLL_INTERVAL_MS, false);
         // Only a heartbeat was lost: nothing a later controller relies on changed, so carry on
-        if (!decision.isHeartbeatOnly() || _resetLatchRecovery) {
+        if ((!decision.isHeartbeatOnly() || _resetLatchRecovery) && !observeOnly) {
           throw new StageException("Unable to write auto-pause state for cluster "
               + event.getClusterName());
         }
-        LogUtil.logWarn(LOG, _eventId, "Failed to write auto-pause heartbeat; continuing");
+        LogUtil.logWarn(LOG, _eventId, "Failed to write auto-pause state; continuing");
       }
     }
     _resetLatchRecovery = false;
