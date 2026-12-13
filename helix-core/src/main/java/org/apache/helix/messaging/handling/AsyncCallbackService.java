@@ -47,6 +47,16 @@ public class AsyncCallbackService implements MultiTypeMessageHandlerFactory {
     _callbackMap.put(correlationId, callback);
   }
 
+  /**
+   * Check whether a callback is registered for the given correlation id. Callbacks are only kept
+   * in memory, so a reply whose correlation id is not registered here can never be handled.
+   * @param correlationId the correlation id of a reply message
+   * @return true if a callback is registered for the correlation id
+   */
+  boolean hasCallback(String correlationId) {
+    return correlationId != null && _callbackMap.containsKey(correlationId);
+  }
+
   void verifyMessage(Message message) {
     if (!message.getMsgType().toString().equalsIgnoreCase(MessageType.TASK_REPLY.name())) {
       String errorMsg =

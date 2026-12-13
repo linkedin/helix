@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -53,6 +54,7 @@ import org.apache.helix.PropertyKey;
 import org.apache.helix.TestHelper;
 import org.apache.helix.examples.OnlineOfflineStateModelFactory;
 import org.apache.helix.manager.zk.ZKHelixManager;
+import org.apache.helix.messaging.AsyncCallback;
 import org.apache.helix.mock.MockClusterMessagingService;
 import org.apache.helix.mock.MockManager;
 import org.apache.helix.mock.statemodel.MockMasterSlaveStateModel;
@@ -60,6 +62,9 @@ import org.apache.helix.model.CurrentState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.Message;
 import org.apache.helix.model.Message.MessageState;
+import org.apache.helix.model.Message.MessageType;
+import org.apache.helix.monitoring.mbeans.ParticipantMessageMonitor.ProcessedMessageState;
+import org.apache.helix.monitoring.mbeans.ParticipantStatusMonitor;
 import org.apache.helix.participant.HelixStateMachineEngine;
 import org.apache.helix.participant.StateMachineEngine;
 import org.apache.helix.participant.statemachine.StateModel;
@@ -740,6 +745,143 @@ public class TestHelixTaskExecutor {
     Assert.assertEquals(factory._handlersCreated, nMsgs1);
 
     System.out.println("END TestCMTaskExecutor.testCreateHandlerException()");
+  }
+
+  @DataProvider(name = "replyMessageChangeTypes")
+  public static Object[][] replyMessageChangeTypes() {
+    // Replies to a participant go to its MESSAGES folder, replies to a controller go to
+    // CONTROLLER/MESSAGES.
+    return new Object[][] {
+        { HelixConstants.ChangeType.MESSAGE },
+        { HelixConstants.ChangeType.MESSAGES_CONTROLLER }
+    };
+  }
+
+  @Test(dataProvider = "replyMessageChangeTypes")
+  public void testDiscardReplyMessageWithoutCallback(HelixConstants.ChangeType changeType) {
+    System.out.println("START " + TestHelper.getTestMethodName());
+    ParticipantStatusMonitor monitor = mock(ParticipantStatusMonitor.class);
+    HelixTaskExecutor executor = new HelixTaskExecutor(monitor);
+    executor.registerMessageHandlerFactory(MessageType.TASK_REPLY.name(),
+        new AsyncCallbackService());
+    HelixManager manager = new MockClusterManager();
+    HelixDataAccessor accessor = manager.getHelixDataAccessor();
+
+    // No callback is registered for the correlation id, as after a restart of the sender.
+    Message reply = createReplyMessage(manager, changeType, UUID.randomUUID().toString());
+    PropertyKey replyKey = reply.getKey(accessor.keyBuilder(), manager.getInstanceName());
+    accessor.setProperty(replyKey, reply);
+
+    NotificationContext changeContext = new NotificationContext(manager);
+    changeContext.setChangeType(changeType);
+    executor.onMessage(manager.getInstanceName(), Collections.emptyList(), changeContext);
+
+    Assert.assertNull(accessor.getProperty(replyKey),
+        "A reply without a registered callback should be removed, not kept as UNPROCESSABLE.");
+    verify(monitor).reportProcessedMessage(argThat(msg -> msg.getId().equals(reply.getId())),
+        eq(ProcessedMessageState.DISCARDED));
+    executor.shutdown();
+    System.out.println("END " + TestHelper.getTestMethodName());
+  }
+
+  @Test(dataProvider = "replyMessageChangeTypes")
+  public void testRemoveUnprocessableReplyMessageWithoutCallback(
+      HelixConstants.ChangeType changeType) {
+    System.out.println("START " + TestHelper.getTestMethodName());
+    ParticipantStatusMonitor monitor = mock(ParticipantStatusMonitor.class);
+    HelixTaskExecutor executor = new HelixTaskExecutor(monitor);
+    executor.registerMessageHandlerFactory(MessageType.TASK_REPLY.name(),
+        new AsyncCallbackService());
+    HelixManager manager = new MockClusterManager();
+    HelixDataAccessor accessor = manager.getHelixDataAccessor();
+
+    // A reply that an earlier version marked UNPROCESSABLE and kept.
+    Message reply = createReplyMessage(manager, changeType, UUID.randomUUID().toString());
+    reply.setMsgState(MessageState.UNPROCESSABLE);
+    PropertyKey replyKey = reply.getKey(accessor.keyBuilder(), manager.getInstanceName());
+    accessor.setProperty(replyKey, reply);
+
+    // Other UNPROCESSABLE messages are still kept.
+    Message otherMsg = new Message("TestingMessageHandler", UUID.randomUUID().toString());
+    otherMsg.setTgtSessionId("*");
+    otherMsg.setTgtName(reply.getTgtName());
+    otherMsg.setSrcName("127.101.1.23_2234");
+    otherMsg.setCorrelationId(UUID.randomUUID().toString());
+    otherMsg.setMsgState(MessageState.UNPROCESSABLE);
+    PropertyKey otherMsgKey = otherMsg.getKey(accessor.keyBuilder(), manager.getInstanceName());
+    accessor.setProperty(otherMsgKey, otherMsg);
+
+    NotificationContext changeContext = new NotificationContext(manager);
+    changeContext.setChangeType(changeType);
+    executor.onMessage(manager.getInstanceName(), Collections.emptyList(), changeContext);
+
+    Assert.assertNull(accessor.getProperty(replyKey),
+        "An UNPROCESSABLE reply without a registered callback should be removed.");
+    verify(monitor).reportProcessedMessage(argThat(msg -> msg.getId().equals(reply.getId())),
+        eq(ProcessedMessageState.DISCARDED));
+    Message keptMsg = accessor.getProperty(otherMsgKey);
+    Assert.assertNotNull(keptMsg);
+    Assert.assertEquals(keptMsg.getMsgState(), MessageState.UNPROCESSABLE);
+    executor.shutdown();
+    System.out.println("END " + TestHelper.getTestMethodName());
+  }
+
+  @Test(dataProvider = "replyMessageChangeTypes")
+  public void testProcessReplyMessageWithCallback(HelixConstants.ChangeType changeType)
+      throws Exception {
+    System.out.println("START " + TestHelper.getTestMethodName());
+    ParticipantStatusMonitor monitor = mock(ParticipantStatusMonitor.class);
+    HelixTaskExecutor executor = new HelixTaskExecutor(monitor);
+    AsyncCallbackService callbackService = new AsyncCallbackService();
+    executor.registerMessageHandlerFactory(MessageType.TASK_REPLY.name(), callbackService);
+    HelixManager manager = new MockClusterManager();
+    HelixDataAccessor accessor = manager.getHelixDataAccessor();
+
+    String correlationId = UUID.randomUUID().toString();
+    SingleReplyCallback callback = new SingleReplyCallback();
+    callbackService.registerAsyncCallback(correlationId, callback);
+    Message reply = createReplyMessage(manager, changeType, correlationId);
+    PropertyKey replyKey = reply.getKey(accessor.keyBuilder(), manager.getInstanceName());
+    accessor.setProperty(replyKey, reply);
+
+    NotificationContext changeContext = new NotificationContext(manager);
+    changeContext.setChangeType(changeType);
+    executor.onMessage(manager.getInstanceName(), Collections.emptyList(), changeContext);
+
+    Assert.assertTrue(TestHelper.verify(
+        () -> callback.isDone() && accessor.getProperty(replyKey) == null,
+        TestHelper.WAIT_DURATION), "The reply should be handled by its callback and removed.");
+    Assert.assertEquals(callback.getMessageReplied().get(0).getId(), reply.getId());
+    verify(monitor, never()).reportProcessedMessage(any(), eq(ProcessedMessageState.DISCARDED));
+    executor.shutdown();
+    System.out.println("END " + TestHelper.getTestMethodName());
+  }
+
+  private static Message createReplyMessage(HelixManager manager,
+      HelixConstants.ChangeType changeType, String correlationId) {
+    Message request = new Message("TestingMessageHandler", UUID.randomUUID().toString());
+    request.setSrcName(manager.getInstanceName());
+    request.setSrcInstanceType(
+        changeType == HelixConstants.ChangeType.MESSAGES_CONTROLLER ? InstanceType.CONTROLLER
+            : InstanceType.PARTICIPANT);
+    request.setCorrelationId(correlationId);
+    return Message.createReplyMessage(request, "127.101.1.23_2234", new HashMap<>());
+  }
+
+  // The request is not sent through a messaging service here, so one reply completes it.
+  private static class SingleReplyCallback extends AsyncCallback {
+    @Override
+    public boolean isDone() {
+      return !getMessageReplied().isEmpty();
+    }
+
+    @Override
+    public void onTimeOut() {
+    }
+
+    @Override
+    public void onReplyMessage(Message message) {
+    }
   }
 
   @Test()
