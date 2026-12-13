@@ -79,6 +79,19 @@ public class TestAutoPauseDetectionStage {
   }
 
   @Test
+  public void testBrokenSkipStreakDoesNotShortenLaterSettle() {
+    AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
+    ClusterEvent event = new ClusterEvent("autoPauseStreak", ClusterEventType.OnDemandRebalance);
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.getSessionId()).thenReturn("session0");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000));
+    // ZK is lost and the streak ends; the controller returns 6 minutes later on a new session
+    stage.resetSkipStreak();
+    when(manager.getSessionId()).thenReturn("session1");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 361_000));
+  }
+
+  @Test
   public void testOnlyReadNonTaskTransitionsAreEligible() {
     Message message = new Message(Message.MessageType.STATE_TRANSITION, "message");
     message.setCreateTimeStamp(1L);

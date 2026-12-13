@@ -131,6 +131,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       }
       _resetLatchRecovery = true;
       _lastHealthyEvaluationMs = -1L;
+      resetSkipStreak();
       _loggedRules.clear();
       _loggedConfigIssues.clear();
       return;
@@ -181,6 +182,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     if (manager == null || !manager.isConnected() || cache.getLiveInstances().isEmpty()) {
       _resetLatchRecovery = true;
       _sessionStartsReadAtMs = -1L;
+      resetSkipStreak();
       LogUtil.logWarn(LOG, _eventId, "Skipping auto-pause evaluation: cluster data unhealthy");
       recordSkippedUnhealthy(event);
       RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
@@ -210,6 +212,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       }
     } catch (Exception e) {
       _resetLatchRecovery = true;
+      resetSkipStreak();
       recordSkippedUnhealthy(event);
       RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
           AutoPauseDetector.POLL_INTERVAL_MS, false);
@@ -284,6 +287,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     if (enforced != null) {
       if (!manager.getSessionIdIfLead().filter(evaluationSession::equals).isPresent()) {
         _resetLatchRecovery = true;
+        resetSkipStreak();
         throw new StageException("Controller leadership changed during auto-pause evaluation");
       }
       LogUtil.logError(LOG, _eventId, "Auto-pause firing for cluster " + event.getClusterName()
@@ -308,6 +312,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
         // This stage stops running while paused, so the gauges would otherwise stay frozen
         monitor.invalidateAutoPauseMetrics();
       }
+      resetSkipStreak();
       RebalanceUtil.enableManagementMode(event.getClusterName(), true);
       throw new PipelineSwitchException("Cluster " + event.getClusterName() + " auto-paused: "
           + enforced.getDescription());
@@ -352,6 +357,11 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     if (monitor != null) {
       monitor.incrementAutoPauseSkippedUnhealthy();
     }
+  }
+
+  // The skip bound counts one unbroken run of skips, so any path that ends the run clears it
+  void resetSkipStreak() {
+    _skipStartedAtMs = -1L;
   }
 
   /**
