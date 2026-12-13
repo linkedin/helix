@@ -41,4 +41,15 @@ public interface AutoPauseAction {
    *         stale, or the write failed
    */
   Result engage(HelixManager manager, String reason, Collection<String> firedRules);
+
+  /**
+   * Like {@link #engage(HelixManager, String, Collection)}, for a decision made on the controller
+   * ZooKeeper session {@code evaluationSession}. An implementation that writes should do so only
+   * while that session is still the leader's, so a controller that was deposed in the meantime
+   * cannot act. The default ignores the session.
+   */
+  default Result engage(HelixManager manager, String reason, Collection<String> firedRules,
+      String evaluationSession) {
+    return engage(manager, reason, firedRules);
+  }
 }

@@ -312,7 +312,8 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       LogUtil.logError(LOG, _eventId, "Auto-pause firing for cluster " + event.getClusterName()
           + ": " + enforced.getDescription());
       AutoPauseAction.Result actionResult =
-          _action.engage(manager, enforced.getDescription(), decision.getRulesToLatch());
+          _action.engage(manager, enforced.getDescription(), decision.getRulesToLatch(),
+              evaluationSession);
       if (actionResult == AutoPauseAction.Result.FAILED
           || actionResult == AutoPauseAction.Result.STALE) {
         if (monitor != null && actionResult == AutoPauseAction.Result.FAILED) {

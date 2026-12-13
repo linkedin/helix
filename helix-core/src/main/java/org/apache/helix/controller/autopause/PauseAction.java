@@ -44,6 +44,12 @@ public class PauseAction implements AutoPauseAction {
 
   @Override
   public Result engage(HelixManager manager, String reason, Collection<String> firedRules) {
+    return engage(manager, reason, firedRules, null);
+  }
+
+  @Override
+  public Result engage(HelixManager manager, String reason, Collection<String> firedRules,
+      String evaluationSession) {
     HelixDataAccessor accessor = manager.getHelixDataAccessor();
     PauseSignal signal = new PauseSignal();
     signal.setClusterPause(false);
@@ -72,6 +78,15 @@ public class PauseAction implements AutoPauseAction {
             manager.getClusterName());
         return Result.FAILED;
       }
+      // The LEADER node is ephemeral, so it is ours only if our session owns it. The transaction
+      // below is then sent only on that session: if it expired, a new leader's node could pass
+      // the version check, but the write fails instead of being retried on another session.
+      if (evaluationSession != null
+          && leaderStat.getEphemeralOwner() != Long.parseLong(evaluationSession, 16)) {
+        LOG.error("Not pausing cluster {}: the controller leader node is not owned by session {}",
+            manager.getClusterName(), evaluationSession);
+        return Result.FAILED;
+      }
       boolean[] stale = {false};
       if (base.createAndUpdate(pausePath, signal.getRecord(), statePath, previous -> {
         stale[0] = false;
@@ -88,7 +103,7 @@ public class PauseAction implements AutoPauseAction {
         state.setLatchedRules(latched);
         state.setBreachSince(new HashMap<>());
         return state.getRecord();
-      }, leaderPath, leaderStat.getVersion())) {
+      }, leaderPath, leaderStat.getVersion(), evaluationSession)) {
         LOG.error("Auto-paused cluster {}: {}", manager.getClusterName(), reason);
         return Result.APPLIED;
       }

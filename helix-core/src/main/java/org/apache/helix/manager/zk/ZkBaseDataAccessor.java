@@ -527,6 +527,17 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
    */
   public boolean createAndUpdate(String createPath, T createData, String updatePath,
       DataUpdater<T> updater, String guardPath, int guardVersion) {
+    return createAndUpdate(createPath, createData, updatePath, updater, guardPath, guardVersion,
+        null);
+  }
+
+  /**
+   * Like {@link #createAndUpdate(String, Object, String, DataUpdater, String, int)}, and the
+   * transaction is sent only on the ZooKeeper session {@code expectedSessionId} (hex). If that
+   * session is gone, nothing is changed and false is returned. A null id applies no check.
+   */
+  public boolean createAndUpdate(String createPath, T createData, String updatePath,
+      DataUpdater<T> updater, String guardPath, int guardVersion, String expectedSessionId) {
     for (int attempt = 0; attempt < 5; attempt++) {
       try {
         Stat stat = new Stat();
@@ -554,7 +565,11 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
           ops.add(Op.setData(updatePath, _zkClient.serialize(updated, updatePath),
               stat.getVersion()));
         }
-        _zkClient.multi(ops);
+        if (expectedSessionId == null) {
+          _zkClient.multi(ops);
+        } else {
+          _zkClient.multi(ops, expectedSessionId);
+        }
         return true;
       } catch (ZkBadVersionException e) {
         // Either the guard or the update node changed. A changed guard is final; otherwise retry

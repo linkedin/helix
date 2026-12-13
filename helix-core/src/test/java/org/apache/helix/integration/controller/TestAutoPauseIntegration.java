@@ -242,9 +242,19 @@ public class TestAutoPauseIntegration extends ZkTestBase {
           java.util.Collections.singleton("fresh")), AutoPauseAction.Result.ALREADY_PAUSED);
       Assert.assertTrue(accessor.removeProperty(accessor.keyBuilder().pause()));
 
+      // A decision made on a session that does not own the LEADER node must not write
+      String ownSession = Long.toHexString(_gZkClient.getSessionId());
+      Assert.assertEquals(new PauseAction().engage(manager, "deposed leader",
+          java.util.Collections.singleton("fresh"), "1234"), AutoPauseAction.Result.FAILED);
+      Assert.assertNull(accessor.getProperty(accessor.keyBuilder().pause()));
+      // The transaction itself is also bound to the session, not retried on another one
+      Assert.assertFalse(base.createAndUpdate(pausePath, new PauseSignal().getRecord(), statePath,
+          record -> new AutoPauseState().getRecord(), leaderPath, leaderVersion, "1234"));
+      Assert.assertNull(accessor.getProperty(accessor.keyBuilder().pause()));
+
       // With the leader node unchanged, the pause and the new latch are written together
       Assert.assertEquals(new PauseAction().engage(manager, "fresh decision",
-          java.util.Collections.singleton("fresh")), AutoPauseAction.Result.APPLIED);
+          java.util.Collections.singleton("fresh"), ownSession), AutoPauseAction.Result.APPLIED);
       Assert.assertTrue(((PauseSignal) accessor.getProperty(accessor.keyBuilder().pause()))
           .isAutoTriggered());
       Map<String, Long> latched = ((AutoPauseState) accessor.getProperty(

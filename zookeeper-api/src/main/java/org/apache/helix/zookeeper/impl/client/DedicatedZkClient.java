@@ -548,6 +548,11 @@ public class DedicatedZkClient implements RealmAwareZkClient {
   }
 
   @Override
+  public List<OpResult> multi(Iterable<Op> ops, String expectedSessionId) {
+    return _rawZkClient.multi(ops, expectedSessionId);
+  }
+
+  @Override
   public boolean waitUntilConnected(long time, TimeUnit timeUnit) {
     return _rawZkClient.waitUntilConnected(time, timeUnit);
   }
