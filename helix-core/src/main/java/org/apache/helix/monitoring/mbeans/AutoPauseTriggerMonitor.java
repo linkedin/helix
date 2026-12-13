@@ -56,10 +56,16 @@ public class AutoPauseTriggerMonitor extends DynamicMBeanProvider {
     return "AutoPause." + _cluster.getClusterName() + "." + _rule + "." + _trigger;
   }
 
+  // Quote only when needed, so normal names stay unquoted in JMX keys and metric labels
+  private static String beanValue(String value) {
+    return ClusterStatusMonitor.JMX_SPECIAL_CHARS.matcher(value).find()
+        ? ObjectName.quote(value) : value;
+  }
+
   @Override
   public AutoPauseTriggerMonitor register() throws JMException {
-    String name = _cluster.clusterBeanName() + ",autoPauseRule=" + ObjectName.quote(_rule)
-        + ",autoPauseTrigger=" + ObjectName.quote(_trigger);
+    String name = _cluster.clusterBeanName() + ",autoPauseRule=" + beanValue(_rule)
+        + ",autoPauseTrigger=" + beanValue(_trigger);
     doRegister(Arrays.asList(_valueRatio, _windowProgress), _cluster.getObjectName(name));
     return this;
   }

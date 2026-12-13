@@ -1206,6 +1206,11 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
       _totalPastDueMsgSize.set(0L);
       _totalMsgQueueSize.set(0L);
       _rebalanceFailureCount.set(0L);
+      _autoPauseSkippedUnhealthy.set(0L);
+      _autoPauseWouldFire.set(0L);
+      _autoPauseTriggered.set(0L);
+      _autoPauseWriteFailure.set(0L);
+      _autoPaused = false;
       _continuousResourceRebalanceFailureCount.set(0L);
       _continuousTaskRebalanceFailureCount.set(0L);
       // Zero the WAGED per-category and per-HardConstraint counters along with the rollup
@@ -1664,7 +1669,7 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
     invalidateAutoPauseMetrics();
   }
 
-  private synchronized void invalidateAutoPauseMetrics() {
+  public synchronized void invalidateAutoPauseMetrics() {
     for (AutoPauseTriggerMonitor monitor : _autoPauseTriggerMonitors.values()) {
       monitor.update(-1.0, -1.0);
     }

@@ -25,9 +25,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixDataAccessor;
@@ -135,9 +137,12 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     }
     AutoPauseConfig config = AutoPauseConfig.from(clusterConfig);
     Set<String> configIssues = new HashSet<>();
+    // Same order and first-wins rule as AutoPauseConfig.from, so the entry inspected here is the
+    // one that was kept
     Map<String, Map<String, String>> rawTriggers = new HashMap<>();
-    clusterConfig.getAutoPauseDefinitions(false)
-        .forEach((name, raw) -> rawTriggers.put(name.toUpperCase(), raw));
+    new TreeMap<>(clusterConfig.getAutoPauseDefinitions(false))
+        .forEach((name, raw) -> rawTriggers.putIfAbsent(name.toUpperCase(Locale.ROOT), raw));
+    configIssues.addAll(config.getProblems());
     clusterConfig.getAutoPauseDefinitions(true).forEach((name, raw) -> {
       if (raw.containsKey("mode") && !"OFF".equalsIgnoreCase(raw.get("mode"))
           && config.getRules().get(name).getMode() == AutoPauseMode.OFF) {
@@ -299,6 +304,10 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       }
       if (monitor != null && actionResult == AutoPauseAction.Result.APPLIED) {
         monitor.incrementAutoPauseTriggered();
+      }
+      if (monitor != null) {
+        // This stage stops running while paused, so the gauges would otherwise stay frozen
+        monitor.invalidateAutoPauseMetrics();
       }
       RebalanceUtil.enableManagementMode(event.getClusterName(), true);
       throw new PipelineSwitchException("Cluster " + event.getClusterName() + " auto-paused: "

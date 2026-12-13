@@ -192,4 +192,15 @@ public class TestAutoPauseConfig {
     Assert.assertTrue(signal.isAutoTriggered());
     Assert.assertEquals(signal.getAutoPauseReason(), "rule r");
   }
+
+  @Test
+  public void testNullDefinitionValueIsIgnored() {
+    ClusterConfig cc = new ClusterConfig("c");
+    cc.setAutoPauseTrigger("t1", map("mode", "ENFORCE"));
+    cc.getRecord().setMapField("AUTO_PAUSE_TRIGGER.gone", null);
+    Map<String, Map<String, String>> defs = cc.getAutoPauseDefinitions(false);
+    Assert.assertEquals(defs.keySet(), java.util.Collections.singleton("t1"));
+    Assert.assertTrue(AutoPauseConfig.from(cc).getTriggers().containsKey("T1")
+        || AutoPauseConfig.from(cc).getTriggers().containsKey("t1"));
+  }
 }
