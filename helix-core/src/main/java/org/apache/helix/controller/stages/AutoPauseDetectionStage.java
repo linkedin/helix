@@ -216,8 +216,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       throw new StageException("Unable to read controller leadership for cluster "
           + event.getClusterName(), e);
     }
-    if (_lastHealthyEvaluationMs >= 0
-        && now - _lastHealthyEvaluationMs > 2 * AutoPauseDetector.POLL_INTERVAL_MS) {
+    if (isEvaluationGapExceeded(_lastHealthyEvaluationMs, now)) {
       _resetLatchRecovery = true;
     }
 
@@ -525,6 +524,13 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
         && Message.MessageState.READ.equals(message.getMsgState())
         && !TaskConstants.STATE_MODEL_NAME.equals(message.getStateModelDef())
         && message.getReadTimeStamp() > 0;
+  }
+
+  // Pipeline runs can take far longer than the poll interval on a large cluster, so the bound is
+  // the detector's own evaluation gap rather than a few poll intervals
+  static boolean isEvaluationGapExceeded(long lastHealthyEvaluationMs, long now) {
+    return lastHealthyEvaluationMs >= 0
+        && now - lastHealthyEvaluationMs > AutoPauseDetector.MAX_EVALUATION_GAP_MS;
   }
 
   private AutoPauseState readState(HelixManager manager) {

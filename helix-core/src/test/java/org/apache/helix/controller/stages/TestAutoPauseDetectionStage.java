@@ -40,6 +40,14 @@ public class TestAutoPauseDetectionStage {
   }
 
   @Test
+  public void testSlowPipelineRunDoesNotResetLatchRecovery() {
+    Assert.assertFalse(AutoPauseDetectionStage.isEvaluationGapExceeded(-1L, 1_000_000L));
+    // A 25s pipeline run on a large cluster is not a gap
+    Assert.assertFalse(AutoPauseDetectionStage.isEvaluationGapExceeded(1_000_000L, 1_025_000L));
+    Assert.assertTrue(AutoPauseDetectionStage.isEvaluationGapExceeded(1_000_000L, 1_200_000L));
+  }
+
+  @Test
   public void testSessionTrackedWhileOffAvoidsSettleWhenEnabled() {
     AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
     ClusterEvent event = new ClusterEvent("autoPauseEnable", ClusterEventType.OnDemandRebalance);
