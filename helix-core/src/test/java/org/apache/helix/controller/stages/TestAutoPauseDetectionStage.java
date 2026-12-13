@@ -49,7 +49,7 @@ public class TestAutoPauseDetectionStage {
   }
 
   @Test
-  public void testUnassignedPartitionsOutsideFullAutoAreNotCounted() {
+  public void testPartitionCountingByRebalanceMode() {
     IdealState custom = new IdealState("custom");
     custom.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
     custom.setPartitionState("p0", "host1", "MASTER");
@@ -70,18 +70,25 @@ public class TestAutoPauseDetectionStage {
     full.setRebalanceMode(IdealState.RebalanceMode.FULL_AUTO);
     full.setPreferenceList("p0", new java.util.ArrayList<>());
     Assert.assertTrue(AutoPauseDetectionStage.isCountedPartition(full, "p0"));
+
+    IdealState userDefined = new IdealState("userDefined");
+    userDefined.setRebalanceMode(IdealState.RebalanceMode.USER_DEFINED);
+    userDefined.setPreferenceList("p0", Collections.emptyList());
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedPartition(userDefined, "p0"));
   }
 
   @Test
-  public void testTaggedFullAutoResourceNeedsMatchingLiveInstance() {
+  public void testTaggedFullAutoResourceNeedsMatchingAssignableInstance() {
     IdealState tagged = new IdealState("tagged");
     tagged.setRebalanceMode(IdealState.RebalanceMode.FULL_AUTO);
     tagged.setInstanceGroupTag("groupX");
     BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
-    when(cache.getEnabledLiveInstancesWithTag("groupX")).thenReturn(java.util.Collections.emptySet());
+    when(cache.getAssignableInstancesWithTag("groupX")).thenReturn(Collections.emptySet());
     Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(tagged, cache));
-    when(cache.getEnabledLiveInstancesWithTag("groupX"))
-        .thenReturn(java.util.Collections.singleton("host1"));
+    // A configured instance still counts when it is offline.
+    when(cache.getAssignableInstancesWithTag("groupX"))
+        .thenReturn(Collections.singleton("host1"));
+    when(cache.getEnabledLiveInstancesWithTag("groupX")).thenReturn(Collections.emptySet());
     Assert.assertTrue(AutoPauseDetectionStage.isCountedResource(tagged, cache));
   }
 

@@ -593,6 +593,28 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
     return false;
   }
 
+  /**
+   * Creates or version-updates a node in a transaction guarded by another node and bound to a
+   * ZooKeeper session. A negative version creates the node; otherwise it updates that version.
+   */
+  public boolean setWithSession(String path, T data, int version, String guardPath,
+      int guardVersion, String expectedSessionId) {
+    if (expectedSessionId == null || expectedSessionId.isEmpty()) {
+      return false;
+    }
+    try {
+      byte[] bytes = _zkClient.serialize(data, path);
+      Op write = version < 0
+          ? Op.create(path, bytes, ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT)
+          : Op.setData(path, bytes, version);
+      _zkClient.multi(Arrays.asList(Op.check(guardPath, guardVersion), write), expectedSessionId);
+      return true;
+    } catch (Exception e) {
+      LOG.warn("Failed to write {} on the expected session", path, e);
+      return false;
+    }
+  }
+
   private AccessResult doMultiSet(Map<String, DataUpdater<T>> updaterByPath) {
     AccessResult result = new AccessResult();
     boolean retry;

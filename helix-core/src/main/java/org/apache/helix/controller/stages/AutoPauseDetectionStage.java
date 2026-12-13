@@ -51,6 +51,7 @@ import org.apache.helix.controller.dataproviders.BaseControllerDataProvider;
 import org.apache.helix.controller.pipeline.AbstractBaseStage;
 import org.apache.helix.controller.pipeline.PipelineSwitchException;
 import org.apache.helix.controller.pipeline.StageException;
+import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.model.AutoPauseState;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
@@ -63,6 +64,7 @@ import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.monitoring.mbeans.ClusterStatusMonitor;
 import org.apache.helix.task.TaskConstants;
 import org.apache.helix.util.RebalanceUtil;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -202,10 +204,10 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       return;
     }
     String evaluationSession;
+    Stat leaderStat = new Stat();
     try {
-      Stat stat = new Stat();
       if (manager.getHelixDataAccessor().getBaseDataAccessor()
-          .get(manager.getHelixDataAccessor().keyBuilder().controllerLeader().getPath(), stat,
+          .get(manager.getHelixDataAccessor().keyBuilder().controllerLeader().getPath(), leaderStat,
               AccessOption.PERSISTENT) == null) {
         throw new IllegalStateException("Controller leader record is missing");
       }
@@ -214,10 +216,13 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       if (!evaluationSession.equals(_lastSessionId)) {
         throw new IllegalStateException("Controller session changed during evaluation");
       }
-      if (_leaderEpoch != stat.getCzxid()) {
+      if (!evaluationSession.equals(Long.toHexString(leaderStat.getEphemeralOwner()))) {
+        throw new IllegalStateException("Controller leader node changed during evaluation");
+      }
+      if (_leaderEpoch != leaderStat.getCzxid()) {
         _resetLatchRecovery = true;
         _sessionStartsReadAtMs = -1L;
-        _leaderEpoch = stat.getCzxid();
+        _leaderEpoch = leaderStat.getCzxid();
       }
     } catch (Exception e) {
       _resetLatchRecovery = true;
@@ -285,7 +290,8 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
     if ((decision.isStateChanged() || _resetLatchRecovery && !prevLatched.isEmpty())
         && (needState || prev != null || !decision.getLatched().isEmpty())) {
-      if (!writeState(manager, prev, decision.getBreachSince(), decision.getLatched(), now)) {
+      if (!writeState(manager, prev, decision.getBreachSince(), decision.getLatched(), now,
+          evaluationSession, leaderStat)) {
         if (monitor != null) {
           monitor.incrementAutoPauseWriteFailure();
         }
@@ -549,7 +555,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
   /**
    * Resources without an ideal state are being dropped, disabled ones are not expected to have a
-   * top state, and FULL_AUTO resources whose instance group tag matches no enabled live instance
+   * top state, and FULL_AUTO resources whose instance group tag matches no assignable instance
    * can never be placed. Counting them would keep MISSING_TOP_STATE breached permanently.
    */
   static boolean isCountedResource(IdealState idealState, BaseControllerDataProvider cache) {
@@ -559,19 +565,18 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     String tag = idealState.getInstanceGroupTag();
     if (idealState.getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO && tag != null
         && !tag.isEmpty()) {
-      Set<String> candidates = cache.getEnabledLiveInstancesWithTag(tag);
-      return candidates != null && !candidates.isEmpty();
+      return !cache.getAssignableInstancesWithTag(tag).isEmpty();
     }
     return true;
   }
 
   /**
-   * Outside FULL_AUTO the ideal state is the operator's assignment, so a partition without one is
-   * not expected to have a top state yet. FULL_AUTO lists may legitimately be empty (WAGED,
-   * delayed rebalance), so those partitions are always counted.
+   * In CUSTOMIZED and SEMI_AUTO the ideal state contains the operator's assignment. FULL_AUTO
+   * and USER_DEFINED rebalancers can compute assignments without persisting them in the ideal state.
    */
   static boolean isCountedPartition(IdealState idealState, String partitionName) {
-    if (idealState.getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO) {
+    if (idealState.getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO
+        || idealState.getRebalanceMode() == IdealState.RebalanceMode.USER_DEFINED) {
       return true;
     }
     List<String> preferenceList = idealState.getPreferenceList(partitionName);
@@ -601,10 +606,21 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
   public boolean writeState(HelixManager manager, AutoPauseState previous,
       Map<String, Long> breachSince,
-      Map<String, Long> latched, long now) {
+      Map<String, Long> latched, long now, String evaluationSession, Stat leaderStat) {
     try {
       HelixDataAccessor accessor = manager.getHelixDataAccessor();
       PropertyKey key = accessor.keyBuilder().autoPauseState();
+      if (!(accessor.getBaseDataAccessor() instanceof ZkBaseDataAccessor)) {
+        return false;
+      }
+      @SuppressWarnings("unchecked")
+      ZkBaseDataAccessor<ZNRecord> base =
+          (ZkBaseDataAccessor<ZNRecord>) accessor.getBaseDataAccessor();
+      String leaderPath = accessor.keyBuilder().controllerLeader().getPath();
+      if (leaderStat == null || evaluationSession == null
+          || !evaluationSession.equals(Long.toHexString(leaderStat.getEphemeralOwner()))) {
+        return false;
+      }
       AutoPauseState state = new AutoPauseState();
       state.setBreachSince(breachSince);
       state.setLatchedRules(latched);
@@ -620,12 +636,8 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
           version = stat.getVersion();
         }
       }
-      if (version < 0) {
-        return accessor.getBaseDataAccessor()
-            .create(key.getPath(), state.getRecord(), AccessOption.PERSISTENT);
-      }
-      return accessor.getBaseDataAccessor()
-          .set(key.getPath(), state.getRecord(), version, AccessOption.PERSISTENT);
+      return base.setWithSession(key.getPath(), state.getRecord(), version, leaderPath,
+          leaderStat.getVersion(), evaluationSession);
     } catch (Exception e) {
       LOG.warn("Failed to persist auto-pause state", e);
       return false;

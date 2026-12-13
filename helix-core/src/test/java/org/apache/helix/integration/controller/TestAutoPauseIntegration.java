@@ -293,10 +293,35 @@ public class TestAutoPauseIntegration extends ZkTestBase {
       _gZkClient.createPersistent(statePath, null);
       HelixManager manager = mock(HelixManager.class);
       when(manager.getHelixDataAccessor()).thenReturn(accessor);
-      Assert.assertTrue(new org.apache.helix.controller.stages.AutoPauseDetectionStage()
-          .writeState(manager, null, new HashMap<>(), new HashMap<>(), 1000L));
+      LiveInstance leader = new LiveInstance("controller");
+      Assert.assertTrue(accessor.createControllerLeader(leader));
+      String session = Long.toHexString(_gZkClient.getSessionId());
+      String leaderPath = accessor.keyBuilder().controllerLeader().getPath();
+      org.apache.zookeeper.data.Stat leaderStat = _gZkClient.getStat(leaderPath);
+      org.apache.helix.controller.stages.AutoPauseDetectionStage stage =
+          new org.apache.helix.controller.stages.AutoPauseDetectionStage();
+      Assert.assertFalse(stage.writeState(manager, null, new HashMap<>(), new HashMap<>(), 1000L,
+          "1234", leaderStat));
+      Assert.assertNull(accessor.getProperty(accessor.keyBuilder().autoPauseState()));
+      Assert.assertTrue(stage.writeState(manager, null, new HashMap<>(), new HashMap<>(), 1000L,
+          session, leaderStat));
+      AutoPauseState saved = accessor.getProperty(accessor.keyBuilder().autoPauseState());
+      Assert.assertEquals(saved.getLastEvaluatedMs(), 1000L);
+
+      Assert.assertFalse(base.setWithSession(statePath, fresh.getRecord(),
+          saved.getRecord().getVersion(), leaderPath, _gZkClient.getStat(leaderPath).getVersion(),
+          "1234"));
       Assert.assertEquals(((AutoPauseState) accessor.getProperty(
           accessor.keyBuilder().autoPauseState())).getLastEvaluatedMs(), 1000L);
+      Assert.assertTrue(accessor.removeProperty(accessor.keyBuilder().autoPauseState()));
+      Assert.assertTrue(stage.writeState(manager, null, new HashMap<>(), new HashMap<>(), 1500L,
+          session, leaderStat));
+      saved = accessor.getProperty(accessor.keyBuilder().autoPauseState());
+      Assert.assertTrue(accessor.removeProperty(accessor.keyBuilder().controllerLeader()));
+      Assert.assertFalse(stage.writeState(manager, saved, new HashMap<>(), new HashMap<>(), 2000L,
+          session, leaderStat));
+      Assert.assertEquals(((AutoPauseState) accessor.getProperty(
+          accessor.keyBuilder().autoPauseState())).getLastEvaluatedMs(), 1500L);
     } finally {
       deleteCluster(cluster);
     }
