@@ -126,7 +126,7 @@ public final class BuiltInAutoPauseTriggers {
     }
     List<Long> valid = new ArrayList<>();
     for (long time : times) {
-      if (time > 0 && time <= now) {
+      if (time > 0) {
         valid.add(time);
       }
     }

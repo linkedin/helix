@@ -735,4 +735,40 @@ public class TestAutoPauseDetector {
     Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 0, 0, 0, 0, 0), new HashMap<>(), 0,
         latched).getLatched().isEmpty());
   }
+
+  @Test
+  public void testFutureDatedReadTimestampsStillSchedulePolling() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "STUCK_TRANSITIONS"));
+    // 25 of 500 messages stamped by a participant clock slightly ahead of the controller
+    Assert.assertTrue(_detector.evaluate(cfg, bigCluster(NOW, 0, 0, 25, NOW + 300),
+        new HashMap<>(), 0).getNextEvalDelayMs() > 0);
+  }
+
+  @Test
+  public void testLogOnlyShadowDoesNotLengthenAnyLatchButDoesForAll() {
+    AutoPauseSnapshot healthy = snapshot(NOW, 0, 0, 0, 0, 0);
+    Map<String, Long> latched = new HashMap<>(Collections.singletonMap("r", NOW - 130_000));
+    // ANY: only the 120s DOWN_INSTANCES matters, so the latch is released
+    Assert.assertTrue(_detector.evaluate(
+        AutoPauseConfig.from(mixedConfig("ANY", "ENFORCE", "LOG_ONLY")), healthy,
+        new HashMap<>(), 0, latched).getLatched().isEmpty());
+    // ALL needs the LOG_ONLY STUCK_TRANSITIONS too, so it is still held
+    Assert.assertTrue(_detector.evaluate(
+        AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "LOG_ONLY")), healthy,
+        new HashMap<>(), 0, latched).getLatched().containsKey("r"));
+  }
+
+  @Test
+  public void testEvaluationTimeInTheFutureRestartsWindows() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "ERROR_PARTITIONS"));
+    Map<String, Long> persisted =
+        new HashMap<>(Collections.singletonMap("ERROR_PARTITIONS", NOW - 310_000));
+    AutoPauseSnapshot errors = snapshot(NOW, 0, 0, 0, 0, 50);
+    Assert.assertNotNull(_detector.evaluate(cfg, errors, persisted, NOW - 20_000)
+        .getEnforcedFiring());
+    Assert.assertNull(_detector.evaluate(cfg, errors, new HashMap<>(persisted), NOW + 300_000)
+        .getEnforcedFiring());
+  }
 }

@@ -168,7 +168,8 @@ public class AutoPauseDetector {
     }
 
     // Without a recent evaluation we cannot know the condition held, so windows restart
-    boolean gapExceeded = prevEvaluatedMs <= 0 || now - prevEvaluatedMs > MAX_EVALUATION_GAP_MS;
+    boolean gapExceeded = prevEvaluatedMs <= 0 || prevEvaluatedMs > now
+        || now - prevEvaluatedMs > MAX_EVALUATION_GAP_MS;
 
     Map<String, Boolean> breached = new HashMap<>();
     Map<String, Boolean> clear = new HashMap<>();
@@ -246,7 +247,6 @@ public class AutoPauseDetector {
       boolean enforcingAny = false;
       boolean hasUnusable = false;
       boolean allClear = true;
-      boolean anyClear = false;
       boolean known = true;
       boolean hasLogOnly = false;
       boolean anyClearIncludingLogOnly = false;
@@ -277,7 +277,6 @@ public class AutoPauseDetector {
         enforcingAny |= b;
         if (clear.containsKey(name)) {
           allClear &= clear.get(name);
-          anyClear |= clear.get(name);
         } else {
           known = false;
         }
@@ -301,7 +300,7 @@ public class AutoPauseDetector {
         } else if (falseSince <= 0 || falseSince > now) {
           falseSince = now;
         }
-        long remaining = clearAfterMs(config, rule) - (falseSince == 0 ? 0 : now - falseSince);
+        long remaining = clearAfterMs(config, rule, unusable) - (falseSince == 0 ? 0 : now - falseSince);
         if (falseSince == 0 || remaining > 0) {
           latched.put(rule.getName(), falseSince);
           minRemainingMs = Math.min(minRemainingMs,
@@ -343,16 +342,21 @@ public class AutoPauseDetector {
   }
 
   /** How long a rule's condition must stay false before its latch is released. */
-  private static long clearAfterMs(AutoPauseConfig config, AutoPauseRuleConfig rule) {
+  private static long clearAfterMs(AutoPauseConfig config, AutoPauseRuleConfig rule,
+      Set<String> unusable) {
+    boolean isAll = rule.getOperator() == AutoPauseRuleConfig.Operator.ALL;
     long clearAfter = POLL_INTERVAL_MS;
     for (String name : rule.getTriggers()) {
       AutoPauseTriggerConfig tc = config.getTriggers().get(name);
-      if (tc == null || tc.getMode() == AutoPauseMode.OFF) {
+      // Triggers that can never breach do not matter. An ANY rule also ignores LOG_ONLY shadows,
+      // while an ALL rule needs them to breach.
+      if (unusable.contains(name) || (!isAll && tc.getMode() == AutoPauseMode.LOG_ONLY)) {
         continue;
       }
       clearAfter = Math.max(clearAfter, Math.max(tc.getDurationMs(), tc.getWindowMs()));
       if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(tc.getType())) {
-        clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.StuckTransitions.effectiveDurationMs(tc));
+        clearAfter = Math.max(clearAfter,
+            BuiltInAutoPauseTriggers.StuckTransitions.effectiveDurationMs(tc));
       }
     }
     return clearAfter;
