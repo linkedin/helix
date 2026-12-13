@@ -77,10 +77,13 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
   // Detection is skipped for this long after the controller's ZooKeeper session changes, because
   // the cache may not have caught up and a partial view must not look like a mass loss.
-  static final long SESSION_SETTLE_MS = 60_000L;
+  static final long DEFAULT_SESSION_SETTLE_MS = 60_000L;
   // Session changes are common during ZooKeeper trouble, the case this feature targets. After
   // skipping this long without a settled run, detection proceeds so that skipping stays bounded.
-  static final long MAX_SESSION_SKIP_MS = 5 * 60_000L;
+  static final long DEFAULT_MAX_SESSION_SKIP_MS = 5 * 60_000L;
+  // Test-only overrides, so tests do not have to wait out the production settle periods
+  static final String SESSION_SETTLE_MS_PROPERTY = "helix.autopause.sessionSettleMs";
+  static final String MAX_SESSION_SKIP_MS_PROPERTY = "helix.autopause.maxSessionSkipMs";
   // Session history costs one ZooKeeper read per instance, so it is reused for this long
   static final long SESSION_HISTORY_TTL_MS = 30_000L;
 
@@ -90,6 +93,10 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
   // Rules already logged in LOG_ONLY mode for the current episode
   private final Set<String> _loggedRules = new HashSet<>();
   private final Set<String> _loggedConfigIssues = new HashSet<>();
+  private long _sessionSettleMs =
+      Long.getLong(SESSION_SETTLE_MS_PROPERTY, DEFAULT_SESSION_SETTLE_MS);
+  private long _maxSessionSkipMs =
+      Long.getLong(MAX_SESSION_SKIP_MS_PROPERTY, DEFAULT_MAX_SESSION_SKIP_MS);
   private String _lastSessionId;
   private long _sessionChangedAtMs;
   private long _skipStartedAtMs = -1L;
@@ -383,19 +390,19 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
 
   /**
    * @return true if detection should be skipped because the controller's session changed within
-   * {@link #SESSION_SETTLE_MS}. The skip is bounded by {@link #MAX_SESSION_SKIP_MS}.
+   * the session settle period. The skip is bounded by the maximum skip.
    */
   boolean skipForRecentSessionChange(ClusterEvent event, HelixManager manager, long now) {
     trackSession(manager, now);
     long sinceChange = now - _sessionChangedAtMs;
-    if (sinceChange >= SESSION_SETTLE_MS) {
+    if (sinceChange >= _sessionSettleMs) {
       _skipStartedAtMs = -1L;
       return false;
     }
     if (_skipStartedAtMs < 0) {
       _skipStartedAtMs = now;
     }
-    if (now - _skipStartedAtMs >= MAX_SESSION_SKIP_MS) {
+    if (now - _skipStartedAtMs >= _maxSessionSkipMs) {
       LogUtil.logWarn(LOG, _eventId, "Evaluating auto-pause despite a recent session change: "
           + "detection has been skipped for " + (now - _skipStartedAtMs) + " ms");
       return false;
@@ -405,8 +412,8 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     _resetLatchRecovery = true;
     recordSkippedUnhealthy(event);
     // Re-evaluate at the earlier of session settlement and the maximum continuous skip.
-    long remaining = Math.min(SESSION_SETTLE_MS - sinceChange,
-        MAX_SESSION_SKIP_MS - (now - _skipStartedAtMs));
+    long remaining = Math.min(_sessionSettleMs - sinceChange,
+        _maxSessionSkipMs - (now - _skipStartedAtMs));
     RebalanceUtil.scheduleOnDemandPipeline(event.getClusterName(),
         Math.max(1000L, remaining), false);
     return true;

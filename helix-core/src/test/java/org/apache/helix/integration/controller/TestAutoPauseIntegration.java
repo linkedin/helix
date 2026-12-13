@@ -43,11 +43,32 @@ import org.apache.helix.model.LiveInstance;
 import org.apache.helix.model.PauseSignal;
 import org.apache.helix.tools.ClusterVerifiers.BestPossibleExternalViewVerifier;
 import org.testng.Assert;
+import org.testng.annotations.AfterClass;
+import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.*;
 
 public class TestAutoPauseIntegration extends ZkTestBase {
+  private static final long SETTLE_MS = 8000L;
+  private static final String SETTLE_PROPERTY = "helix.autopause.sessionSettleMs";
+  private String _previousSettle;
+
+  @BeforeClass
+  public void shortenSettle() {
+    _previousSettle = System.getProperty(SETTLE_PROPERTY);
+    System.setProperty(SETTLE_PROPERTY, String.valueOf(SETTLE_MS));
+  }
+
+  @AfterClass(alwaysRun = true)
+  public void restoreSettle() {
+    if (_previousSettle == null) {
+      System.clearProperty(SETTLE_PROPERTY);
+    } else {
+      System.setProperty(SETTLE_PROPERTY, _previousSettle);
+    }
+  }
+
   private static final int NODES = 10;
 
   private static Map<String, String> map(String... kv) {
@@ -65,7 +86,12 @@ public class TestAutoPauseIntegration extends ZkTestBase {
   }
 
   private void run(String mode, boolean expectPause) throws Exception {
-    String cluster = TestHelper.getTestClassName() + "_" + mode;
+    run(mode, expectPause, "DOWN_INSTANCES");
+  }
+
+  // The trigger's name may differ from its type, which selects the implementation
+  private void run(String mode, boolean expectPause, String triggerName) throws Exception {
+    String cluster = TestHelper.getTestClassName() + "_" + mode + "_" + triggerName;
     _gSetupTool.addCluster(cluster, true);
     _gSetupTool.addResourceToCluster(cluster, "db", 10, "MasterSlave");
     MockParticipantManager[] participants = new MockParticipantManager[NODES];
@@ -88,10 +114,13 @@ public class TestAutoPauseIntegration extends ZkTestBase {
       ConfigAccessor configAccessor = new ConfigAccessor(_gZkClient);
       ClusterConfig config = configAccessor.getClusterConfig(cluster);
       config.setAutoPauseMode(mode);
-      config.setAutoPauseTrigger("DOWN_INSTANCES",
-          map("mode", mode, "percent", "30", "durationMs", "0"));
+      Map<String, String> trigger = map("mode", mode, "percent", "30", "durationMs", "0");
+      if (!"DOWN_INSTANCES".equals(triggerName)) {
+        trigger.put("type", "DOWN_INSTANCES");
+      }
+      config.setAutoPauseTrigger(triggerName, trigger);
       config.setAutoPauseRule("mass_loss",
-          map("mode", mode, "operator", "ANY", "triggers", "DOWN_INSTANCES"));
+          map("mode", mode, "operator", "ANY", "triggers", triggerName));
       configAccessor.setClusterConfig(cluster, config);
 
       for (int i = 0; i < 4; i++) {
@@ -140,6 +169,11 @@ public class TestAutoPauseIntegration extends ZkTestBase {
   @Test
   public void testEnforcePausesOnMassLoss() throws Exception {
     run("ENFORCE", true);
+  }
+
+  @Test
+  public void testNamedTriggerResolvesImplementationByType() throws Exception {
+    run("ENFORCE", true, "my_down");
   }
 
   @Test
@@ -258,7 +292,7 @@ public class TestAutoPauseIntegration extends ZkTestBase {
     }
   }
 
-  // Detection is skipped for SESSION_SETTLE_MS after the controller's session changes, then runs
+  // Detection is skipped for the session settle period after the controller's session changes, then runs
   @Test
   public void testDetectionSkippedAfterControllerSessionChange() throws Exception {
     String cluster = TestHelper.getTestClassName() + "_sessionGuard";
@@ -291,7 +325,7 @@ public class TestAutoPauseIntegration extends ZkTestBase {
       configAccessor.setClusterConfig(cluster, config);
       // Wait out the settle period that follows the controller's first session, so that every
       // later skip is caused by the session change below
-      Thread.sleep(65000);
+      Thread.sleep(SETTLE_MS + 3000);
       long skippedBefore = counter(cluster, "AutoPauseSkippedUnhealthyCounter");
       ZkTestHelper.expireSession(controller.getZkClient());
       for (int i = 0; i < 4; i++) {
