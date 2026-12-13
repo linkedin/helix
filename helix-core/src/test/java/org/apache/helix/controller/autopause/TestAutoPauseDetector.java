@@ -431,7 +431,7 @@ public class TestAutoPauseDetector {
     AutoPauseConfig cfg =
         AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "DOWN_INSTANCES"));
     AutoPauseDetector.Decision decision = _detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 90_000, 0, 0, 0), new HashMap<>(), 0);
+        snapshot(NOW, 15, NOW - 60_000, 0, 0, 0), new HashMap<>(), 0);
     double[] metrics = decision.getMetrics().get("r").get("DOWN_INSTANCES");
     Assert.assertEquals(metrics[0], 0.0);
     Assert.assertEquals(metrics[1], 0.5);
@@ -492,21 +492,17 @@ public class TestAutoPauseDetector {
   }
 
   @Test
-  public void testAllRuleIgnoresLogOnlyTriggerForPausing() {
+  public void testAllRuleStillRequiresLogOnlyTriggerAndOnlyLogs() {
     AutoPauseConfig cfg = AutoPauseConfig.from(mixedConfig("ALL", "ENFORCE", "LOG_ONLY"));
-    // The LOG_ONLY trigger does not breach, yet the ENFORCE trigger alone pauses
-    Assert.assertNotNull(_detector.evaluate(cfg,
-        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0).getEnforcedFiring());
-    // Only the LOG_ONLY trigger breaches: nothing enforcing is true
+    // The LOG_ONLY trigger does not breach, so the ALL rule does not fire at all
     Assert.assertTrue(_detector.evaluate(cfg,
-        snapshot(NOW, 0, 0, 6, NOW - 400_000, 0), new HashMap<>(), 0).getFirings().isEmpty());
-
-    // With only LOG_ONLY triggers the rule just logs
-    AutoPauseConfig shadow = AutoPauseConfig.from(mixedConfig("ALL", "LOG_ONLY", "LOG_ONLY"));
-    AutoPauseDetector.Decision d = _detector.evaluate(shadow,
+        snapshot(NOW, 15, NOW - 190_000, 0, 0, 0), new HashMap<>(), 0).getFirings().isEmpty());
+    // Both breach: the rule fires, but the LOG_ONLY trigger lowers it to logging
+    AutoPauseDetector.Decision both = _detector.evaluate(cfg,
         snapshot(NOW, 15, NOW - 190_000, 6, NOW - 400_000, 0), new HashMap<>(), 0);
-    Assert.assertEquals(d.getFirings().size(), 1);
-    Assert.assertNull(d.getEnforcedFiring());
+    Assert.assertEquals(both.getFirings().size(), 1);
+    Assert.assertNull(both.getEnforcedFiring());
+    Assert.assertTrue(both.getRulesToLatch().isEmpty());
   }
 
   @Test
@@ -663,10 +659,9 @@ public class TestAutoPauseDetector {
       down.put("new" + i, NOW - 30_000);
     }
     AutoPauseSnapshot s = new AutoPauseSnapshot(NOW, 500, 440, down, new HashMap<>(), 1000, 0, 0);
-    // The 50th oldest is a "new" host down 30s; 120s plus the skew tolerance must pass for it
+    // The 50th oldest is a "new" host down 30s, so 90s remain
     Assert.assertEquals(
-        new BuiltInAutoPauseTriggers.DownInstances().remainingUntilMatureMs(s, c),
-        120_000L + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS - 30_000L);
+        new BuiltInAutoPauseTriggers.DownInstances().remainingUntilMatureMs(s, c), 90_000L);
   }
 
   @Test
@@ -721,9 +716,23 @@ public class TestAutoPauseDetector {
   }
 
   @Test
-  public void testSkewToleranceDoesNotDelayImmediateTriggers() {
-    Assert.assertEquals(BuiltInAutoPauseTriggers.skewedDurationMs(0), 0L);
-    Assert.assertEquals(BuiltInAutoPauseTriggers.skewedDurationMs(120_000),
-        120_000L + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS);
+  public void testDownInstancesDurationIsNotPadded() {
+    AutoPauseConfig cfg =
+        AutoPauseConfig.from(config("ENFORCE", "ENFORCE", "ANY", "DOWN_INSTANCES"));
+    Assert.assertNotNull(_detector.evaluate(cfg, snapshot(NOW, 15, NOW - 125_000, 0, 0, 0),
+        new HashMap<>(), 0).getEnforcedFiring());
+  }
+
+  @Test
+  public void testOffTriggerDoesNotLengthenLatchRelease() {
+    ClusterConfig cc = mixedConfig("ANY", "ENFORCE", "OFF");
+    AutoPauseConfig cfg = AutoPauseConfig.from(cc);
+    Map<String, Long> latched = new HashMap<>(Collections.singletonMap("r", NOW - 20_000));
+    // DOWN_INSTANCES (120s) is clear; the OFF STUCK_TRANSITIONS must not add its 5 min floor
+    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 0, 0, 0, 0, 0), new HashMap<>(), 0,
+        latched).getLatched().containsKey("r"));
+    latched.put("r", NOW - 130_000);
+    Assert.assertTrue(_detector.evaluate(cfg, snapshot(NOW, 0, 0, 0, 0, 0), new HashMap<>(), 0,
+        latched).getLatched().isEmpty());
   }
 }

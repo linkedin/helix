@@ -240,14 +240,16 @@ public class AutoPauseDetector {
       }
       boolean all = true;
       boolean any = false;
-      // The enforcing view ignores LOG_ONLY triggers: they are reported but never decide a pause
+      // For ANY rules LOG_ONLY triggers are shadows: reported but never deciding a pause. For ALL
+      // rules every trigger must breach and a LOG_ONLY trigger lowers the rule to LOG_ONLY.
       boolean hasEnforcing = false;
-      boolean enforcingAll = true;
       boolean enforcingAny = false;
       boolean hasUnusable = false;
       boolean allClear = true;
       boolean anyClear = false;
       boolean known = true;
+      boolean hasLogOnly = false;
+      boolean anyClearIncludingLogOnly = false;
       AutoPauseMode cap = AutoPauseMode.mostConservative(config.getMode(), rule.getMode());
       StringBuilder description = new StringBuilder("rule " + rule.getName() + " (")
           .append(rule.getOperator()).append("):");
@@ -262,14 +264,16 @@ public class AutoPauseDetector {
         }
         if (unusable.contains(name)) {
           hasUnusable = true;
-          enforcingAll = false;
           continue;
         }
+        if (clear.getOrDefault(name, false)) {
+          anyClearIncludingLogOnly = true;
+        }
         if (config.getTriggers().get(name).getMode() == AutoPauseMode.LOG_ONLY) {
+          hasLogOnly = true;
           continue;
         }
         hasEnforcing = true;
-        enforcingAll &= b;
         enforcingAny |= b;
         if (clear.containsKey(name)) {
           allClear &= clear.get(name);
@@ -280,16 +284,18 @@ public class AutoPauseDetector {
       }
       boolean isAll = rule.getOperator() == AutoPauseRuleConfig.Operator.ALL;
       boolean fires = isAll ? all : any;
-      boolean enforcingFires = hasEnforcing && (isAll ? enforcingAll : enforcingAny);
+      boolean enforcingFires = isAll ? all && !hasLogOnly && !hasUnusable
+          : hasEnforcing && enforcingAny;
       AutoPauseMode mode = enforcingFires ? cap
           : AutoPauseMode.mostConservative(cap, AutoPauseMode.LOG_ONLY);
       if (prevLatched.containsKey(rule.getName())) {
         // A latched rule stays quiet until its condition has been false for as long as it takes
         // to fire again; clearing earlier would let derived triggers re-fire at once
         long falseSince = prevLatched.get(rule.getName());
-        // A rule that cannot enforce is clear. ALL needs just one clear trigger, ANY needs every
-        // enforcing trigger clear, and ANY is held while a trigger's data is unavailable.
-        boolean ruleClear = !hasEnforcing || (isAll ? hasUnusable || anyClear : known && allClear);
+        // ALL is clear once any trigger is clear (or one can never breach). ANY needs every
+        // enforcing trigger clear and is held while a trigger's data is unavailable.
+        boolean ruleClear = isAll ? hasUnusable || anyClearIncludingLogOnly
+            : !hasEnforcing || (known && allClear);
         if (!ruleClear) {
           falseSince = 0L;
         } else if (falseSince <= 0 || falseSince > now) {
@@ -341,17 +347,13 @@ public class AutoPauseDetector {
     long clearAfter = POLL_INTERVAL_MS;
     for (String name : rule.getTriggers()) {
       AutoPauseTriggerConfig tc = config.getTriggers().get(name);
-      if (tc != null) {
-        clearAfter = Math.max(clearAfter, Math.max(tc.getDurationMs(), tc.getWindowMs()));
-        if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(tc.getType())) {
-          clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.STUCK_MIN_DURATION_MS
-              + BuiltInAutoPauseTriggers.CLOCK_SKEW_TOLERANCE_MS);
-        } else if (BuiltInAutoPauseTriggers.DOWN_INSTANCES.equals(tc.getType())) {
-          clearAfter = Math.max(clearAfter,
-              BuiltInAutoPauseTriggers.skewedDurationMs(tc.getDurationMs()));
-        }
+      if (tc == null || tc.getMode() == AutoPauseMode.OFF) {
+        continue;
       }
-
+      clearAfter = Math.max(clearAfter, Math.max(tc.getDurationMs(), tc.getWindowMs()));
+      if (BuiltInAutoPauseTriggers.STUCK_TRANSITIONS.equals(tc.getType())) {
+        clearAfter = Math.max(clearAfter, BuiltInAutoPauseTriggers.StuckTransitions.effectiveDurationMs(tc));
+      }
     }
     return clearAfter;
   }

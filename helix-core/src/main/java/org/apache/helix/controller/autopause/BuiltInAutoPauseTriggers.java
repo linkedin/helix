@@ -41,8 +41,8 @@ public final class BuiltInAutoPauseTriggers {
   public static final long STUCK_MIN_DURATION_MS = 5 * 60 * 1000L;
 
   /**
-   * Participants stamp some times with their own clock. A controller clock running ahead makes
-   * those look older than they are, so durations compared against them get this much extra.
+   * Pending-message READ_TIMESTAMPs are stamped by participant clocks. A controller clock running
+   * ahead makes them look older than they are, so STUCK_TRANSITIONS durations get this much extra.
    */
   public static final long CLOCK_SKEW_TOLERANCE_MS = 60_000L;
 
@@ -99,11 +99,6 @@ public final class BuiltInAutoPauseTriggers {
       }
     }
     return count;
-  }
-
-  /** A zero duration means "immediately", which clock skew cannot make premature. */
-  static long skewedDurationMs(long durationMs) {
-    return durationMs > 0 ? durationMs + CLOCK_SKEW_TOLERANCE_MS : 0L;
   }
 
   /** Instances or messages needed to meet the threshold, or -1 if the config has none. */
@@ -187,20 +182,20 @@ public final class BuiltInAutoPauseTriggers {
         }
       }
       return durationProgress(known, s.getNowMs(),
-          skewedDurationMs(c.getDurationMs()), s.getRoutableInstances(), c);
+          c.getDurationMs(), s.getRoutableInstances(), c);
     }
 
     @Override
     public long remainingUntilMatureMs(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
       return remainingForCohort(s.getDownInstanceSinceMs().values(), s.getNowMs(),
-          skewedDurationMs(c.getDurationMs()), s.getRoutableInstances(), c);
+          c.getDurationMs(), s.getRoutableInstances(), c);
     }
 
     @Override
     public Result evaluate(AutoPauseSnapshot s, AutoPauseTriggerConfig c) {
       int down = 0;
       for (long since : s.getDownInstanceSinceMs().values()) {
-        if (since > 0 && s.getNowMs() - since >= skewedDurationMs(c.getDurationMs())) {
+        if (since > 0 && s.getNowMs() - since >= c.getDurationMs()) {
           down++;
         }
       }
@@ -267,7 +262,7 @@ public final class BuiltInAutoPauseTriggers {
       return !exceeds(s.getOldestPendingTransitionMs().size(), s.getEnabledLiveInstances(), c);
     }
 
-    private static long effectiveDurationMs(AutoPauseTriggerConfig c) {
+    static long effectiveDurationMs(AutoPauseTriggerConfig c) {
       return Math.max(c.getDurationMs(), STUCK_MIN_DURATION_MS) + CLOCK_SKEW_TOLERANCE_MS;
     }
 
