@@ -66,16 +66,28 @@ public class TestAutoPauseDetectionStage {
     ClusterEvent event = new ClusterEvent("autoPauseSessionGuard", ClusterEventType.OnDemandRebalance);
     HelixManager manager = mock(HelixManager.class);
     when(manager.getSessionId()).thenReturn("session0");
-    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000));
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 1000));
     for (int i = 1; i < 6; i++) {
       when(manager.getSessionId()).thenReturn("session" + i);
       Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000 + i * 50_000));
     }
     when(manager.getSessionId()).thenReturn("session6");
-    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 301_000));
-    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 361_000));
+    // The skip run began at 51s, so it reaches the 5 minute bound at 351s
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 351_000));
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 411_000));
     when(manager.getSessionId()).thenReturn("session7");
-    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 361_001));
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 411_001));
+  }
+
+  @Test
+  public void testFreshStageDoesNotSettleButLaterSessionChangeDoes() {
+    AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
+    ClusterEvent event = new ClusterEvent("autoPauseTakeover", ClusterEventType.OnDemandRebalance);
+    HelixManager manager = mock(HelixManager.class);
+    when(manager.getSessionId()).thenReturn("session0");
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 1000));
+    when(manager.getSessionId()).thenReturn("session1");
+    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 2000));
   }
 
   @Test
@@ -84,10 +96,12 @@ public class TestAutoPauseDetectionStage {
     ClusterEvent event = new ClusterEvent("autoPauseStreak", ClusterEventType.OnDemandRebalance);
     HelixManager manager = mock(HelixManager.class);
     when(manager.getSessionId()).thenReturn("session0");
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 0));
+    when(manager.getSessionId()).thenReturn("session1");
     Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 1000));
     // ZK is lost and the streak ends; the controller returns 6 minutes later on a new session
     stage.resetSkipStreak();
-    when(manager.getSessionId()).thenReturn("session1");
+    when(manager.getSessionId()).thenReturn("session2");
     Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 361_000));
   }
 

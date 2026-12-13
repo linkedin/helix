@@ -378,8 +378,10 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
   void trackSession(HelixManager manager, long now) {
     String sessionId = manager.getSessionId();
     if (_lastSessionId == null) {
+      // A new stage, for example after a controller takeover, builds its cache from scratch on
+      // this run, so there is no stale view to wait out
       _lastSessionId = sessionId;
-      _sessionChangedAtMs = now;
+      _sessionChangedAtMs = now - _sessionSettleMs;
     } else if (!Objects.equals(sessionId, _lastSessionId)) {
       _lastSessionId = sessionId;
       _sessionChangedAtMs = now;
