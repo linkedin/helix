@@ -74,6 +74,7 @@ import org.apache.helix.controller.pipeline.Stage;
 import org.apache.helix.controller.rebalancer.StatefulRebalancer;
 import org.apache.helix.controller.rebalancer.waged.WagedRebalancer;
 import org.apache.helix.controller.stages.AttributeName;
+import org.apache.helix.controller.stages.AutoPauseDetectionStage;
 import org.apache.helix.controller.stages.BestPossibleStateCalcStage;
 import org.apache.helix.controller.stages.ClusterEvent;
 import org.apache.helix.controller.stages.ClusterEventType;
@@ -652,6 +653,7 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
       dataPreprocess.addStage(new ResourceComputationStage());
       dataPreprocess.addStage(new ResourceValidationStage());
       dataPreprocess.addStage(new CurrentStateComputationStage());
+      dataPreprocess.addStage(new AutoPauseDetectionStage());
       dataPreprocess.addStage(new CustomizedStateComputationStage());
       dataPreprocess.addStage(new TopStateHandoffReportStage());
 
@@ -1089,6 +1091,10 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
         rebalanceFail = true;
         break;
       }
+    }
+    if (_isMonitoring) {
+      _clusterStatusMonitor.setAutoPaused(dataProvider.getPauseSignal() != null
+          && dataProvider.getPauseSignal().isAutoTriggered());
     }
     if (!helixMetaDataAccessRebalanceFail) {
       _continuousRebalanceFailureCount = 0;

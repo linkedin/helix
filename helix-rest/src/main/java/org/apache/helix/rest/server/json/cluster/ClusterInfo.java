@@ -21,6 +21,7 @@ package org.apache.helix.rest.server.json.cluster;
 
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 
@@ -31,6 +32,11 @@ public class ClusterInfo {
   private final String controller;
   @JsonProperty("paused")
   private final boolean paused;
+  @JsonProperty("autoTriggered")
+  private final boolean autoTriggered;
+  @JsonProperty("autoPauseReason")
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  private final String autoPauseReason;
   @JsonProperty("maintenance")
   private final boolean maintenance;
   @JsonProperty("resources")
@@ -44,6 +50,8 @@ public class ClusterInfo {
     id = builder.id;
     controller = builder.controller;
     paused = builder.paused;
+    autoTriggered = builder.autoTriggered;
+    autoPauseReason = builder.autoPauseReason;
     maintenance = builder.maintenance;
     idealStates = builder.idealStates;
     instances = builder.instances;
@@ -54,6 +62,8 @@ public class ClusterInfo {
     private String id;
     private String controller;
     private boolean paused;
+    private boolean autoTriggered;
+    private String autoPauseReason;
     private boolean maintenance;
     private List<String> idealStates;
     private List<String> instances;
@@ -70,6 +80,12 @@ public class ClusterInfo {
 
     public Builder paused(boolean paused) {
       this.paused = paused;
+      return this;
+    }
+
+    public Builder autoPause(boolean autoTriggered, String reason) {
+      this.autoTriggered = autoTriggered;
+      this.autoPauseReason = reason;
       return this;
     }
 

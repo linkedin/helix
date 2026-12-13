@@ -60,6 +60,7 @@ import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.KeeperException.Code;
 import org.apache.zookeeper.Op;
 import org.apache.zookeeper.OpResult;
+import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.data.Stat;
 import org.apache.zookeeper.server.DataTree;
 import org.slf4j.Logger;
@@ -495,6 +496,80 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
   public boolean multiSet(Map<String, DataUpdater<T>> updaterByPath) {
     AccessResult result = doMultiSet(updaterByPath);
     return result._retCode == RetCode.OK;
+  }
+
+  /**
+   * Atomically creates {@code createPath} and creates or updates {@code updatePath} in a single
+   * ZooKeeper transaction: both changes happen or neither does. Parent nodes are not created.
+   * <p>
+   * {@code updater} receives the current data of {@code updatePath} (null if it does not exist)
+   * and returns the new data, or null to abandon the operation. The update is guarded by the
+   * version that was read, so a concurrent change causes a retry and the updater is called again
+   * with the latest data, at most 5 times in total. It must therefore be free of side effects
+   * other than recording its own decision.
+   * <p>
+   * Both nodes are created with the default open ACL, like {@link #create}.
+   *
+   * @return true if both changes were committed. False if the updater returned null,
+   *         {@code createPath} already exists, the retries were exhausted, or another error
+   *         occurred. The caller cannot tell these apart, and after an error the outcome is
+   *         unknown, so it should read the nodes back before acting on a false result.
+   */
+  public boolean createAndUpdate(String createPath, T createData, String updatePath,
+      DataUpdater<T> updater) {
+    return createAndUpdate(createPath, createData, updatePath, updater, null, -1);
+  }
+
+  /**
+   * Like {@link #createAndUpdate(String, Object, String, DataUpdater)}, and the transaction also
+   * requires {@code guardPath} to still exist with data version {@code guardVersion}. If it does
+   * not, nothing is changed and false is returned. A null {@code guardPath} means no guard.
+   */
+  public boolean createAndUpdate(String createPath, T createData, String updatePath,
+      DataUpdater<T> updater, String guardPath, int guardVersion) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+      try {
+        Stat stat = new Stat();
+        T oldData = _zkClient.readDataAndStat(updatePath, stat, true);
+        T updated = updater.update(oldData);
+        if (updated == null) {
+          return false;
+        }
+        List<Op> ops = new ArrayList<>();
+        if (guardPath != null) {
+          ops.add(Op.check(guardPath, guardVersion));
+        }
+        ops.add(Op.create(createPath, _zkClient.serialize(createData, createPath),
+            ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT));
+        if (oldData == null) {
+          ops.add(Op.create(updatePath, _zkClient.serialize(updated, updatePath),
+              ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT));
+        } else {
+          ops.add(Op.setData(updatePath, _zkClient.serialize(updated, updatePath),
+              stat.getVersion()));
+        }
+        _zkClient.multi(ops);
+        return true;
+      } catch (ZkBadVersionException e) {
+        // Either the guard or the update node changed. A changed guard is final; otherwise retry
+        // with the latest update-node value.
+        if (guardPath != null) {
+          Stat guardStat = _zkClient.getStat(guardPath);
+          if (guardStat == null || guardStat.getVersion() != guardVersion) {
+            return false;
+          }
+        }
+      } catch (ZkNodeExistsException e) {
+        // Another writer may have created either node; the caller checks the pause after failure.
+        if (_zkClient.exists(createPath)) {
+          return false;
+        }
+      } catch (Exception e) {
+        LOG.warn("Failed to atomically create {} and update {}", createPath, updatePath, e);
+        return false;
+      }
+    }
+    return false;
   }
 
   private AccessResult doMultiSet(Map<String, DataUpdater<T>> updaterByPath) {

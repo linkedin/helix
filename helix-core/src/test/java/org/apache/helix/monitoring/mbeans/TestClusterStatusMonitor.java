@@ -79,6 +79,26 @@ public class TestClusterStatusMonitor {
   private String testDB = "TestDB";
   private String testDB_0 = testDB + "_0";
 
+  @Test
+  public void testAutoPauseTriggerMetricsAreRegisteredAndRemoved() throws Exception {
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("AutoPauseMetricsTest");
+    monitor.active();
+    ObjectName name = monitor.getObjectName(monitor.clusterBeanName()
+        + ",autoPauseRule=" + ObjectName.quote("rule:one")
+        + ",autoPauseTrigger=" + ObjectName.quote("DOWN_INSTANCES"));
+    try {
+      Map<String, Map<String, double[]>> metrics = new HashMap<>();
+      metrics.put("rule:one", Collections.singletonMap("DOWN_INSTANCES", new double[] {0.5, 0.75}));
+      monitor.updateAutoPauseMetrics(metrics);
+      Assert.assertEquals(_server.getAttribute(name, "ValueRatioGauge"), 0.5);
+      Assert.assertEquals(_server.getAttribute(name, "WindowProgressGauge"), 0.75);
+      monitor.clearAutoPauseMetrics();
+      Assert.assertFalse(_server.isRegistered(name));
+    } finally {
+      monitor.reset();
+    }
+  }
+
   @Test()
   public void testReportData() throws Exception {
     String className = TestHelper.getTestClassName();
