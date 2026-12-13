@@ -75,6 +75,7 @@ import org.apache.helix.controller.rebalancer.StatefulRebalancer;
 import org.apache.helix.controller.rebalancer.waged.WagedRebalancer;
 import org.apache.helix.controller.stages.AttributeName;
 import org.apache.helix.controller.stages.AutoPauseDetectionStage;
+import org.apache.helix.controller.stages.AutoPauseDetectionStage.AutoPausePipelineSwitchException;
 import org.apache.helix.controller.stages.BestPossibleStateCalcStage;
 import org.apache.helix.controller.stages.ClusterEvent;
 import org.apache.helix.controller.stages.ClusterEventType;
@@ -1052,6 +1053,7 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     long startTime = System.currentTimeMillis();
     boolean helixMetaDataAccessRebalanceFail = false;
     boolean rebalanceFail = false;
+    boolean autoPauseSwitch = false;
     boolean resourceRun =
         dataProvider instanceof ResourceControllerDataProvider && !pipelines.isEmpty();
     if (resourceRun) {
@@ -1062,6 +1064,10 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
       try {
         pipeline.handle(event);
         pipeline.finish();
+      } catch (AutoPausePipelineSwitchException e) {
+        logger.info("Switching to management mode for cluster {}: {}", _clusterName, e.getMessage());
+        autoPauseSwitch = true;
+        break;
       } catch (Exception e) {
         logger.error(
             "Exception while executing {} pipeline for cluster {}. Will not continue to next pipeline",
@@ -1099,13 +1105,13 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     if (!helixMetaDataAccessRebalanceFail) {
       _continuousRebalanceFailureCount = 0;
     }
-    if (!rebalanceFail) {
+    if (!rebalanceFail && !autoPauseSwitch) {
       updateContinuousRebalancedFailureCount(isTaskFrameworkPipeline, true /*resetToZero*/);
     }
 
     _lastPipelineEndTimestamp = System.currentTimeMillis();
     if (resourceRun) {
-      _lastResourceRunFailed = rebalanceFail;
+      _lastResourceRunFailed = rebalanceFail || autoPauseSwitch;
       _resourceRunInProgress = false;
     }
     logger.info("END: Invoking {} controller pipeline for event {}::{} for cluster {}, took {} ms",

@@ -123,6 +123,7 @@ public class TestAutoPauseIntegration extends ZkTestBase {
           map("mode", mode, "operator", "ANY", "triggers", triggerName));
       configAccessor.setClusterConfig(cluster, config);
 
+      long failuresBefore = counter(cluster, "RebalanceFailureCounter");
       for (int i = 0; i < 4; i++) {
         participants[i].syncStop();
       }
@@ -139,6 +140,7 @@ public class TestAutoPauseIntegration extends ZkTestBase {
         AutoPauseState state = accessor.getProperty(accessor.keyBuilder().autoPauseState());
         Assert.assertNotNull(state);
         Assert.assertTrue(state.getLatchedRules().containsKey("mass_loss"));
+        Assert.assertTrue(TestHelper.verify(() -> counter(cluster, "AutoPaused") == 1, 10000));
         // Resuming during the same outage must not re-pause: the fired rule is latched
         _gSetupTool.getClusterManagementTool().enableCluster(cluster, true);
         Assert.assertTrue(TestHelper.verify(
@@ -148,6 +150,7 @@ public class TestAutoPauseIntegration extends ZkTestBase {
         participants[4].syncStop();
         Assert.assertTrue(verifier.verifyByPolling());
         Assert.assertNull(accessor.getProperty(accessor.keyBuilder().pause()));
+        Assert.assertEquals(counter(cluster, "RebalanceFailureCounter"), failuresBefore);
       } else {
         // Detection ran and the rule fired, but LOG_ONLY must not pause
         Assert.assertTrue(TestHelper.verify(

@@ -56,6 +56,7 @@ import org.apache.helix.model.AutoPauseState;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.model.LiveInstance;
 import org.apache.helix.model.Message;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.ParticipantHistory;
@@ -76,6 +77,12 @@ import org.slf4j.LoggerFactory;
  */
 public class AutoPauseDetectionStage extends AbstractBaseStage {
   private static final Logger LOG = LoggerFactory.getLogger(AutoPauseDetectionStage.class);
+
+  public static class AutoPausePipelineSwitchException extends PipelineSwitchException {
+    public AutoPausePipelineSwitchException(String message) {
+      super(message);
+    }
+  }
 
   // Detection is skipped for this long after the controller's ZooKeeper session changes, because
   // the cache may not have caught up and a partial view must not look like a mass loss.
@@ -340,7 +347,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       }
       resetSkipStreak();
       RebalanceUtil.enableManagementMode(event.getClusterName(), true);
-      throw new PipelineSwitchException("Cluster " + event.getClusterName() + " auto-paused: "
+      throw new AutoPausePipelineSwitchException("Cluster " + event.getClusterName() + " auto-paused: "
           + enforced.getDescription());
     }
 
@@ -503,17 +510,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     }
 
     Set<String> enabledLive = cache.getEnabledLiveInstances();
-    Map<String, Long> oldestPending = new HashMap<>();
-    for (Map.Entry<String, Collection<Message>> e : cache.getAllInstancesMessages().entrySet()) {
-      if (!enabledLive.contains(e.getKey())) {
-        continue;
-      }
-      for (Message m : e.getValue()) {
-        if (isReadTransition(m)) {
-          oldestPending.merge(e.getKey(), m.getReadTimeStamp(), Math::min);
-        }
-      }
-    }
+    Map<String, Long> oldestPending = oldestReadTransitions(cache);
 
     int total = 0;
     int error = 0;
@@ -590,6 +587,28 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
         && Message.MessageState.READ.equals(message.getMsgState())
         && !TaskConstants.STATE_MODEL_NAME.equals(message.getStateModelDef())
         && message.getReadTimeStamp() > 0;
+  }
+
+  static Map<String, Long> oldestReadTransitions(BaseControllerDataProvider cache) {
+    Map<String, Long> oldestPending = new HashMap<>();
+    Map<String, LiveInstance> liveInstances = cache.getLiveInstances();
+    Set<String> enabledLive = cache.getEnabledLiveInstances();
+    for (Map.Entry<String, Collection<Message>> entry : cache.getAllInstancesMessages().entrySet()) {
+      String instance = entry.getKey();
+      LiveInstance liveInstance = liveInstances.get(instance);
+      if (!enabledLive.contains(instance) || liveInstance == null
+          || liveInstance.getEphemeralOwner() == null) {
+        continue;
+      }
+      Set<Message> staleMessages = cache.getStaleMessagesByInstance(instance);
+      for (Message message : entry.getValue()) {
+        if (isReadTransition(message) && !staleMessages.contains(message)
+            && liveInstance.getEphemeralOwner().equals(message.getTgtSessionId())) {
+          oldestPending.merge(instance, message.getReadTimeStamp(), Math::min);
+        }
+      }
+    }
+    return oldestPending;
   }
 
   // Pipeline runs can take far longer than the poll interval on a large cluster, so the bound is

@@ -19,7 +19,11 @@ package org.apache.helix.controller.stages;
  * under the License.
  */
 
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
@@ -204,5 +208,36 @@ public class TestAutoPauseDetectionStage {
     Assert.assertTrue(AutoPauseDetectionStage.isReadTransition(message));
     message.setStateModelDef(TaskConstants.STATE_MODEL_NAME);
     Assert.assertFalse(AutoPauseDetectionStage.isReadTransition(message));
+  }
+
+  @Test
+  public void testOldestReadTransitionIgnoresStaleAndOldSessionMessages() {
+    Message stale = readTransition("stale", "a", 10L);
+    Message oldSession = readTransition("old", "b", 20L);
+    Message valid = readTransition("valid", "a", 40L);
+    Message newer = readTransition("newer", "a", 50L);
+    LiveInstance live = new LiveInstance("i0");
+    live.getRecord().setEphemeralOwner(10L);
+    Map<String, Collection<Message>> messages = new HashMap<>();
+    messages.put("i0", Arrays.asList(stale, oldSession, valid, newer));
+    BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+    when(cache.getLiveInstances()).thenReturn(Collections.singletonMap("i0", live));
+    when(cache.getEnabledLiveInstances()).thenReturn(Collections.singleton("i0"));
+    when(cache.getAllInstancesMessages()).thenReturn(messages);
+    when(cache.getStaleMessagesByInstance("i0")).thenReturn(Collections.singleton(stale));
+
+    Assert.assertEquals(AutoPauseDetectionStage.oldestReadTransitions(cache),
+        Collections.singletonMap("i0", 40L));
+    when(cache.getEnabledLiveInstances()).thenReturn(Collections.emptySet());
+    Assert.assertTrue(AutoPauseDetectionStage.oldestReadTransitions(cache).isEmpty());
+  }
+
+  private static Message readTransition(String id, String session, long readTime) {
+    Message message = new Message(Message.MessageType.STATE_TRANSITION, id);
+    message.setStateModelDef("MasterSlave");
+    message.setMsgState(Message.MessageState.READ);
+    message.setTgtSessionId(session);
+    message.setReadTimeStamp(readTime);
+    return message;
   }
 }
