@@ -215,6 +215,43 @@ public class TestAutoPauseIntegration extends ZkTestBase {
     }
   }
 
+  @Test
+  public void testEmptyStateZnodeIsOverwrittenNotRecreated() {
+    String cluster = TestHelper.getTestClassName() + "_emptyState";
+    _gSetupTool.addCluster(cluster, true);
+    HelixDataAccessor accessor =
+        new ZKHelixDataAccessor(cluster, new ZkBaseDataAccessor<>(_gZkClient));
+    ZkBaseDataAccessor<org.apache.helix.zookeeper.datamodel.ZNRecord> base =
+        new ZkBaseDataAccessor<>(_gZkClient);
+    String pausePath = accessor.keyBuilder().pause().getPath();
+    String statePath = accessor.keyBuilder().autoPauseState().getPath();
+    try {
+      // An existing znode whose data cannot be parsed reads as null
+      _gZkClient.createPersistent(statePath, null);
+      Assert.assertNull(accessor.getProperty(accessor.keyBuilder().autoPauseState()));
+
+      AutoPauseState fresh = new AutoPauseState();
+      fresh.setLatchedRules(new HashMap<>(java.util.Collections.singletonMap("fresh", 0L)));
+      Assert.assertTrue(base.createAndUpdate(pausePath, new PauseSignal().getRecord(), statePath,
+          record -> fresh.getRecord()));
+      Assert.assertNotNull(accessor.getProperty(accessor.keyBuilder().pause()));
+      Assert.assertTrue(((AutoPauseState) accessor.getProperty(
+          accessor.keyBuilder().autoPauseState())).getLatchedRules().containsKey("fresh"));
+
+      // The stage's state write recovers from an unreadable znode the same way
+      _gZkClient.delete(statePath);
+      _gZkClient.createPersistent(statePath, null);
+      HelixManager manager = mock(HelixManager.class);
+      when(manager.getHelixDataAccessor()).thenReturn(accessor);
+      Assert.assertTrue(new org.apache.helix.controller.stages.AutoPauseDetectionStage()
+          .writeState(manager, null, new HashMap<>(), new HashMap<>(), 1000L));
+      Assert.assertEquals(((AutoPauseState) accessor.getProperty(
+          accessor.keyBuilder().autoPauseState())).getLastEvaluatedMs(), 1000L);
+    } finally {
+      deleteCluster(cluster);
+    }
+  }
+
   // Detection is skipped for SESSION_SETTLE_MS after the controller's session changes, then runs
   @Test
   public void testDetectionSkippedAfterControllerSessionChange() throws Exception {

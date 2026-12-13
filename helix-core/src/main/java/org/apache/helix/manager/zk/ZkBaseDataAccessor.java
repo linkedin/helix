@@ -531,6 +531,12 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
       try {
         Stat stat = new Stat();
         T oldData = _zkClient.readDataAndStat(updatePath, stat, true);
+        // Data can be null for a node that exists, if its bytes are empty or cannot be parsed, so
+        // the stat decides between create and set. A stat is filled in only for an existing node.
+        boolean updateNodeExists = stat.getCzxid() != 0;
+        if (updateNodeExists && oldData == null) {
+          LOG.warn("Overwriting {}: the node exists but its data is empty or unreadable", updatePath);
+        }
         T updated = updater.update(oldData);
         if (updated == null) {
           return false;
@@ -541,7 +547,7 @@ public class ZkBaseDataAccessor<T> implements BaseDataAccessor<T> {
         }
         ops.add(Op.create(createPath, _zkClient.serialize(createData, createPath),
             ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT));
-        if (oldData == null) {
+        if (!updateNodeExists) {
           ops.add(Op.create(updatePath, _zkClient.serialize(updated, updatePath),
               ZooDefs.Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT));
         } else {

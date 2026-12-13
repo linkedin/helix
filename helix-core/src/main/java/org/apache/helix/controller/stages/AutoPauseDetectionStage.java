@@ -532,7 +532,7 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
     return accessor.getProperty(accessor.keyBuilder().autoPauseState());
   }
 
-  private boolean writeState(HelixManager manager, AutoPauseState previous,
+  public boolean writeState(HelixManager manager, AutoPauseState previous,
       Map<String, Long> breachSince,
       Map<String, Long> latched, long now) {
     try {
@@ -542,13 +542,23 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       state.setBreachSince(breachSince);
       state.setLatchedRules(latched);
       state.setLastEvaluatedMs(now);
+      int version = previous == null ? -1 : previous.getRecord().getVersion();
       if (previous == null) {
+        // No readable state does not mean no znode: empty or corrupt data reads as null
+        Stat stat = new Stat();
+        accessor.getBaseDataAccessor().get(key.getPath(), stat, AccessOption.PERSISTENT);
+        if (stat.getCzxid() != 0) {
+          LOG.warn("Overwriting auto-pause state: the znode exists but its data is empty or "
+              + "unreadable");
+          version = stat.getVersion();
+        }
+      }
+      if (version < 0) {
         return accessor.getBaseDataAccessor()
             .create(key.getPath(), state.getRecord(), AccessOption.PERSISTENT);
       }
       return accessor.getBaseDataAccessor()
-          .set(key.getPath(), state.getRecord(), previous.getRecord().getVersion(),
-              AccessOption.PERSISTENT);
+          .set(key.getPath(), state.getRecord(), version, AccessOption.PERSISTENT);
     } catch (Exception e) {
       LOG.warn("Failed to persist auto-pause state", e);
       return false;
