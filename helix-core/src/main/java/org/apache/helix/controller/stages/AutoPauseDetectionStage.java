@@ -519,12 +519,16 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       if (resources != null && current != null) {
         for (Resource resource : resources.values()) {
           StateModelDefinition def = cache.getStateModelDef(resource.getStateModelDefRef());
-          if (def == null || !isCountedResource(cache.getIdealState(resource.getResourceName()))) {
+          IdealState idealState = cache.getIdealState(resource.getResourceName());
+          if (def == null || !isCountedResource(idealState, cache)) {
             continue;
           }
           Map<Partition, Map<String, String>> states =
               current.getCurrentStateMap(resource.getResourceName());
           for (Partition partition : resource.getPartitions()) {
+            if (!isCountedPartition(idealState, partition.getPartitionName())) {
+              continue;
+            }
             total++;
             Map<String, String> replicas = states.get(partition);
             if (replicas == null || !replicas.containsValue(def.getTopState())) {
@@ -544,11 +548,36 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
   }
 
   /**
-   * Resources without an ideal state are being dropped and disabled ones are not expected to have
-   * a top state, so counting them would keep MISSING_TOP_STATE breached permanently.
+   * Resources without an ideal state are being dropped, disabled ones are not expected to have a
+   * top state, and FULL_AUTO resources whose instance group tag matches no enabled live instance
+   * can never be placed. Counting them would keep MISSING_TOP_STATE breached permanently.
    */
-  static boolean isCountedResource(IdealState idealState) {
-    return idealState != null && idealState.isEnabled();
+  static boolean isCountedResource(IdealState idealState, BaseControllerDataProvider cache) {
+    if (idealState == null || !idealState.isEnabled()) {
+      return false;
+    }
+    String tag = idealState.getInstanceGroupTag();
+    if (idealState.getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO && tag != null
+        && !tag.isEmpty()) {
+      Set<String> candidates = cache.getEnabledLiveInstancesWithTag(tag);
+      return candidates != null && !candidates.isEmpty();
+    }
+    return true;
+  }
+
+  /**
+   * Outside FULL_AUTO the ideal state is the operator's assignment, so a partition without one is
+   * not expected to have a top state yet. FULL_AUTO lists may legitimately be empty (WAGED,
+   * delayed rebalance), so those partitions are always counted.
+   */
+  static boolean isCountedPartition(IdealState idealState, String partitionName) {
+    if (idealState.getRebalanceMode() == IdealState.RebalanceMode.FULL_AUTO) {
+      return true;
+    }
+    List<String> preferenceList = idealState.getPreferenceList(partitionName);
+    Map<String, String> instanceStateMap = idealState.getInstanceStateMap(partitionName);
+    return (preferenceList != null && !preferenceList.isEmpty())
+        || (instanceStateMap != null && !instanceStateMap.isEmpty());
   }
 
   static boolean isReadTransition(Message message) {

@@ -42,9 +42,47 @@ public class TestAutoPauseDetectionStage {
     IdealState enabled = new IdealState("enabled");
     IdealState disabled = new IdealState("disabled");
     disabled.enable(false);
-    Assert.assertTrue(AutoPauseDetectionStage.isCountedResource(enabled));
-    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(disabled));
-    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(null));
+    BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedResource(enabled, cache));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(disabled, cache));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(null, cache));
+  }
+
+  @Test
+  public void testUnassignedPartitionsOutsideFullAutoAreNotCounted() {
+    IdealState custom = new IdealState("custom");
+    custom.setRebalanceMode(IdealState.RebalanceMode.CUSTOMIZED);
+    custom.setPartitionState("p0", "host1", "MASTER");
+    custom.getRecord().setMapField("p1", new java.util.HashMap<>());
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedPartition(custom, "p0"));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedPartition(custom, "p1"));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedPartition(custom, "missing"));
+
+    IdealState semi = new IdealState("semi");
+    semi.setRebalanceMode(IdealState.RebalanceMode.SEMI_AUTO);
+    semi.setPreferenceList("p0", java.util.Arrays.asList("host1", "host2"));
+    semi.setPreferenceList("p1", new java.util.ArrayList<>());
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedPartition(semi, "p0"));
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedPartition(semi, "p1"));
+
+    // FULL_AUTO lists may legitimately be empty, so they are always counted
+    IdealState full = new IdealState("full");
+    full.setRebalanceMode(IdealState.RebalanceMode.FULL_AUTO);
+    full.setPreferenceList("p0", new java.util.ArrayList<>());
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedPartition(full, "p0"));
+  }
+
+  @Test
+  public void testTaggedFullAutoResourceNeedsMatchingLiveInstance() {
+    IdealState tagged = new IdealState("tagged");
+    tagged.setRebalanceMode(IdealState.RebalanceMode.FULL_AUTO);
+    tagged.setInstanceGroupTag("groupX");
+    BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+    when(cache.getEnabledLiveInstancesWithTag("groupX")).thenReturn(java.util.Collections.emptySet());
+    Assert.assertFalse(AutoPauseDetectionStage.isCountedResource(tagged, cache));
+    when(cache.getEnabledLiveInstancesWithTag("groupX"))
+        .thenReturn(java.util.Collections.singleton("host1"));
+    Assert.assertTrue(AutoPauseDetectionStage.isCountedResource(tagged, cache));
   }
 
   @Test
