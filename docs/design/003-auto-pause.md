@@ -409,6 +409,17 @@ OFF (default) -> LOG_ONLY, tune thresholds using logs and the near-firing gauges
 rule. Before moving a cluster to ENFORCE, confirm the observability items (implementation step 4) are
 deployed and alerting.
 
+For each healthy evaluation in LOG_ONLY or ENFORCE, the stage reads the LEADER znode for its stat,
+checks leadership (another LEADER read), and reads AUTO_PAUSE_STATE. A firing rule and state writes
+can require additional reads. When a rule uses SESSION_CHURN, participant histories for routable
+configured instances are read in a batch on cache expiry (30 seconds), only when an evaluation
+needs them; this is not a periodic timer.
+
+During rollout, compare ZooKeeper read rate and latency, controller pipeline latency, and event
+volume against the OFF baseline, including large clusters and SESSION_CHURN if enabled. Analyze
+the results before introducing state caching: leader or session changes, ambiguous writes, and
+pause transactions all require cache invalidation or reconciliation to avoid stale latches.
+
 ### Resume runbook
 
 Auto pause never resumes by itself. Before `enableCluster(true)`:

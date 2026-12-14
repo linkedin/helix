@@ -82,7 +82,7 @@ public class PauseAction implements AutoPauseAction {
       // below is then sent only on that session: if it expired, a new leader's node could pass
       // the version check, but the write fails instead of being retried on another session.
       if (evaluationSession != null
-          && leaderStat.getEphemeralOwner() != Long.parseLong(evaluationSession, 16)) {
+          && !evaluationSession.equals(Long.toHexString(leaderStat.getEphemeralOwner()))) {
         LOG.error("Not pausing cluster {}: the controller leader node is not owned by session {}",
             manager.getClusterName(), evaluationSession);
         return Result.FAILED;
