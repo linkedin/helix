@@ -64,6 +64,50 @@ under the License.
         <artifactId>maven-jar-plugin</artifactId>
         <version>3.3.0</version>
       </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>appassembler-maven-plugin</artifactId>
+        <configuration>
+          <!-- No fixed heap: set JAVA_OPTS (for example -Xmx8g) for large clusters. -->
+          <extraJvmArguments>-Dlog4j2.formatMsgNoLookups=true</extraJvmArguments>
+          <platforms>
+            <platform>unix</platform>
+          </platforms>
+          <programs>
+            <program>
+              <mainClass>org.apache.helix.sim.cli.SimCli</mainClass>
+              <name>helix-sim</name>
+            </program>
+          </programs>
+        </configuration>
+      </plugin>
+      <plugin>
+        <!-- appassembler 1.1.1 writes the launcher without the execute bit, and copies src/main/config only
+             when conf/ does not exist yet, so a rebuild would keep a stale configuration. -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>1.8</version>
+        <executions>
+          <execution>
+            <id>make-launcher-executable</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <copy todir="${project.build.directory}/${project.artifactId}-pkg/conf" overwrite="true">
+                  <fileset dir="${basedir}/src/main/config"/>
+                </copy>
+                <chmod perm="755" failonerror="false">
+                  <fileset dir="${project.build.directory}/${project.artifactId}-pkg/bin" includes="*.sh"
+                      erroronmissingdir="false"/>
+                </chmod>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
     </plugins>
   </build>
 </project>
