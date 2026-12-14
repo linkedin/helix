@@ -67,6 +67,7 @@ public enum PropertyType {
   HISTORY(Type.CONTROLLER, true, true, true),
   PAUSE(Type.CONTROLLER, true, false, true),
   MAINTENANCE(Type.CONTROLLER, true, false, true),
+  AUTO_PAUSE_STATE(Type.CONTROLLER, true, false),
   MESSAGES_CONTROLLER(Type.CONTROLLER, true, false, true),
   STATUSUPDATES_CONTROLLER(Type.CONTROLLER, true, true, true),
   ERRORS_CONTROLLER(Type.CONTROLLER, true, true, true),

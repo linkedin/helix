@@ -79,6 +79,26 @@ public class TestClusterStatusMonitor {
   private String testDB = "TestDB";
   private String testDB_0 = testDB + "_0";
 
+  @Test
+  public void testAutoPauseTriggerMetricsAreRegisteredAndRemoved() throws Exception {
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("AutoPauseMetricsTest");
+    monitor.active();
+    ObjectName name = monitor.getObjectName(monitor.clusterBeanName()
+        + ",autoPauseRule=" + ObjectName.quote("rule:one")
+        + ",autoPauseTrigger=DOWN_INSTANCES");
+    try {
+      Map<String, Map<String, double[]>> metrics = new HashMap<>();
+      metrics.put("rule:one", Collections.singletonMap("DOWN_INSTANCES", new double[] {0.5, 0.75}));
+      monitor.updateAutoPauseMetrics(metrics);
+      Assert.assertEquals(_server.getAttribute(name, "ValueRatioGauge"), 0.5);
+      Assert.assertEquals(_server.getAttribute(name, "WindowProgressGauge"), 0.75);
+      monitor.clearAutoPauseMetrics();
+      Assert.assertFalse(_server.isRegistered(name));
+    } finally {
+      monitor.reset();
+    }
+  }
+
   @Test()
   public void testReportData() throws Exception {
     String className = TestHelper.getTestClassName();
@@ -1689,6 +1709,38 @@ public class TestClusterStatusMonitor {
       Object value = _server.getAttribute(objectName, attributes[i]);
       Assert.assertTrue(value instanceof Double, attributes[i] + " should be a Double");
       Assert.assertEquals((double) value, expected[i], 0.0d, attributes[i]);
+    }
+  }
+
+  @Test
+  public void testAutoPauseMonitorQuotesOnlyWhenNeededAndResetClearsCounters() throws Exception {
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("AutoPauseQuoteTest");
+    monitor.active();
+    ObjectName plain = monitor.getObjectName(monitor.clusterBeanName()
+        + ",autoPauseRule=rule,autoPauseTrigger=DOWN_INSTANCES");
+    try {
+      Map<String, Map<String, double[]>> metrics = new HashMap<>();
+      metrics.put("rule", Collections.singletonMap("DOWN_INSTANCES", new double[] {1.0, 1.0}));
+      monitor.updateAutoPauseMetrics(metrics);
+      Assert.assertTrue(_server.isRegistered(plain));
+
+      monitor.invalidateAutoPauseMetrics();
+      Assert.assertEquals(_server.getAttribute(plain, "ValueRatioGauge"), -1.0);
+      Assert.assertEquals(_server.getAttribute(plain, "WindowProgressGauge"), -1.0);
+
+      monitor.incrementAutoPauseTriggered();
+      monitor.incrementAutoPauseWouldFire();
+      monitor.incrementAutoPauseWriteFailure();
+      monitor.incrementAutoPauseSkippedUnhealthy();
+      monitor.setAutoPaused(true);
+      monitor.reset();
+      Assert.assertEquals(monitor.getAutoPauseTriggeredCounter(), 0L);
+      Assert.assertEquals(monitor.getAutoPauseWouldFireCounter(), 0L);
+      Assert.assertEquals(monitor.getAutoPauseWriteFailureCounter(), 0L);
+      Assert.assertEquals(monitor.getAutoPauseSkippedUnhealthyCounter(), 0L);
+      Assert.assertEquals(monitor.getAutoPaused(), 0L);
+    } finally {
+      monitor.reset();
     }
   }
 }

@@ -19,10 +19,15 @@
 
 package org.apache.helix.guardrail.rules;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.helix.PropertyKey;
 import org.apache.helix.constants.InstanceConstants;
@@ -35,6 +40,8 @@ import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Guard rail that blocks a {@code setInstanceOperation} request when draining the target instance out
@@ -48,6 +55,14 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
  * than a hard-coded operation list, so it covers the capacity-reducing transitions
  * ({@code ENABLE|DISABLE -> EVACUATE|UNKNOWN}) and skips operations that keep or return the instance to
  * the pool ({@code ENABLE}, {@code DISABLE}, {@code SWAP_IN}) or act on an already non-assignable one.
+ * It also skips a target that is down or {@code DISABLE}d. The what-if runs with delayed rebalance
+ * off, where only live {@code ENABLE} instances are active and hold replicas, so such a target
+ * holds none in either run and both runs place replicas on the same active instances: each
+ * partition's placeable replica count, which is all this rule compares, is the same. Draining it
+ * still changes WAGED's global baseline, which spans every assignable instance. In theory that
+ * could make the candidate's baseline fail (for example {@code CAPACITY_DEFICIT}), which the full
+ * what-if would report as a block and this skip certifies instead. That is very unlikely, because
+ * the remaining assignable instances still include every active one.
  * <p>
  * <b>Check.</b> When the operation moves the target out of the pool, the rule delegates to the shared
  * {@link WagedRebalanceFeasibilityWhatIf}: it runs the read-only WAGED what-if (via the injected
@@ -70,6 +85,8 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
  */
 public class InstanceOperationRebalanceFeasibilityGuardrailRule implements GuardrailRule {
   public static final String RULE_ID = "INSTANCE_OPERATION_CAUSES_WAGED_UNPLACEABLE";
+  private static final Logger LOG =
+      LoggerFactory.getLogger(InstanceOperationRebalanceFeasibilityGuardrailRule.class);
 
   @Override
   public String getId() {
@@ -134,6 +151,18 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       return ValidationResult.feasible();
     }
 
+    List<String> liveInstances = WagedRebalanceFeasibilityWhatIf.readLiveInstances(dataAccessor);
+    List<String> inactiveTargets =
+        removeTargetsOutsideSteadyStateActivePool(liveInstances, currentConfigs, candidateConfigs);
+    if (!inactiveTargets.isEmpty()) {
+      LOG.info("Skipped the WAGED what-if for operation {} on {} in cluster {}: down or DISABLE, "
+              + "so outside the steady-state active pool in both the baseline and the candidate.",
+          proposedOp, inactiveTargets, context.getClusterName());
+      if (candidateConfigs.isEmpty()) {
+        return ValidationResult.feasible();
+      }
+    }
+
     // From here: each candidate is currently assignable and proposed non-assignable, so the batch
     // drains their capacity from the pool and forces their replicas elsewhere. Simulate the fit.
     List<IdealState> wagedIdealStates =
@@ -143,8 +172,35 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       return ValidationResult.feasible();
     }
 
-    return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig, currentConfigs,
-        candidateConfigs, wagedIdealStates, "operation " + proposedOp,
+    return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig, liveInstances,
+        currentConfigs, candidateConfigs, wagedIdealStates, "operation " + proposedOp,
         "Free up assignable capacity, or add instances to the assignable pool", RULE_ID, true);
+  }
+
+  // The what-if disables delayed rebalance, so WAGED's active pool is exactly the live instances
+  // whose operation is ENABLE (getEnabledLiveInstances). A target outside it holds no replicas in
+  // either run, so every partition's placeable replica count is the same (see the class Javadoc).
+  // Removes such targets from both maps and returns their names. An empty live list cannot be told
+  // apart from a missing LIVEINSTANCES path, so it keeps every target and the what-if decides.
+  private static List<String> removeTargetsOutsideSteadyStateActivePool(
+      List<String> liveInstanceNames, Map<String, InstanceConfig> currentConfigs,
+      Map<String, InstanceConfig> candidateConfigs) {
+    if (liveInstanceNames.isEmpty()) {
+      return Collections.emptyList();
+    }
+    Set<String> liveInstances = new HashSet<>(liveInstanceNames);
+    List<String> removed = new ArrayList<>();
+    Iterator<Map.Entry<String, InstanceConfig>> iterator = currentConfigs.entrySet().iterator();
+    while (iterator.hasNext()) {
+      Map.Entry<String, InstanceConfig> entry = iterator.next();
+      if (!liveInstances.contains(entry.getKey())
+          || entry.getValue().getInstanceOperation().getOperation()
+          != InstanceConstants.InstanceOperation.ENABLE) {
+        removed.add(entry.getKey());
+        candidateConfigs.remove(entry.getKey());
+        iterator.remove();
+      }
+    }
+    return removed;
   }
 }

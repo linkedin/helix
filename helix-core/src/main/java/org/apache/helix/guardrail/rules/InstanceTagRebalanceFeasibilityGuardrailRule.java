@@ -151,6 +151,7 @@ public class InstanceTagRebalanceFeasibilityGuardrailRule implements GuardrailRu
     }
 
     return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig,
+        WagedRebalanceFeasibilityWhatIf.readLiveInstances(dataAccessor),
         Collections.singletonMap(instanceName, currentConfig),
         Collections.singletonMap(instanceName, candidateConfig), wagedIdealStates,
         "removal of instance tag(s) " + effectiveRemovedTags,

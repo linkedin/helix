@@ -242,6 +242,17 @@ public interface RealmAwareZkClient {
         "deleteInBatches is not supported by " + getClass().getName());
   }
 
+  /**
+   * Executes a multi() only on the ZooKeeper session with the given hex id, and fails instead of
+   * retrying on another session. See
+   * {@link org.apache.helix.zookeeper.zkclient.ZkClient#multi(Iterable, String)}.
+   * The default throws, so implementations outside Helix keep compiling.
+   */
+  default List<OpResult> multi(final Iterable<Op> ops, final String expectedSessionId) {
+    throw new UnsupportedOperationException(
+        "multi with an expected session is not supported by " + getClass().getName());
+  }
+
   boolean delete(final String path);
 
   boolean delete(final String path, final int expectedVersion);

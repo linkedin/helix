@@ -3379,6 +3379,19 @@ public class ZkClient implements Watcher {
   }
 
   /**
+   * Like {@link #multi(Iterable)}, but the transaction is sent only on the ZooKeeper session
+   * {@code expectedSessionId} (hex). If the session has changed, for example after an expiry, it
+   * is not retried on the new session and a {@link ZkSessionMismatchedException} is thrown. A null
+   * or empty id applies no session check.
+   */
+  public List<OpResult> multi(final Iterable<Op> ops, final String expectedSessionId) {
+    if (ops == null) {
+      throw new NullPointerException("ops must not be null.");
+    }
+    return retryUntilConnected(() -> getExpectedZookeeper(expectedSessionId).multi(ops));
+  }
+
+  /**
    * @return true if this ZkClient is managing the ZkConnection.
    */
   protected boolean isManagingZkConnection() {
