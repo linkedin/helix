@@ -128,7 +128,8 @@ controller computed no assignment for (`RESOURCE_NOT_COMPUTED`, for example a us
 that is missing) and resources instance tag isolation skipped (`ISOLATION_SKIPPED`). The dry run also
 leaves a maintenance mode the controller entered by itself once `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT`
 allows, and enters and leaves it for `MAX_PARTITIONS_PER_INSTANCE` (an instance that would hold more
-replicas; WAGED itself treats that limit as a hard constraint), as the controller does.
+replicas; WAGED itself treats that limit as a hard constraint), as the controller does: while an instance
+would be over the limit, nothing moves.
 
 Local mode registers a simulated state model for every state model and `STATE_MODEL_FACTORY_NAME` the
 resources use, including resources added during the run. Its participants start with no current states,
@@ -136,7 +137,8 @@ so WAGED starts from the copied assignment (the served layout when the source ha
 rebalancers place again, and round 1 notes when the start differs from the copy. A rebalance that fails
 during the start counts as a round 1 failure, as the dry run would compute it there (the controller does
 not retry it by itself), unless round 1 changes the cluster and the controller's pass then succeeds. A
-round also waits while a WAGED baseline pass runs in the background, however long it takes. A local run
+round also waits while a WAGED baseline or partial pass runs in the background, however long it takes. A
+WARN the controller logs for a retry it recovered from is not a rebalance failure. A local run
 cleans up its temporary ZooKeeper data on Ctrl-C too.
 
 ## Scenarios

@@ -50,9 +50,9 @@ public final class StatNames {
 
   /**
    * Stats of a scale-down probe when {@code feasibleIf} judges it: the collector's and the probe's own.
-   * The evacuation stats are there when the probe evacuated, {@code evacuation.drainBlockers} when it got
-   * stuck. Stats added after the judgement ({@code search.k}, {@code capacity.resized.<key>}, the outage
-   * summary) are not.
+   * The evacuation stats are there when the search evacuates (all 0 for the probe that removes nothing),
+   * {@code evacuation.drainBlockers} when it got stuck. Stats added after the judgement ({@code search.k},
+   * {@code capacity.resized.<key>}, the outage summary) are not.
    */
   public static final List<String> PROBE = concat(COLLECTOR, Arrays.asList(
       "rebalanceFailures", "passes.global", "passes.partial", "passes.overwrite", "rounds", "evacuationStuck",

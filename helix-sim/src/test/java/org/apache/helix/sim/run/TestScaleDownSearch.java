@@ -1158,18 +1158,30 @@ public class TestScaleDownSearch {
     } catch (IllegalArgumentException expected) {
       Assert.assertTrue(expected.getMessage().startsWith("search.feasibleIf reads search.k"), expected.getMessage());
     }
-    // evacuation.rounds is there only when a probe evacuated: the probe that removes nothing warns.
+    // An evacuating search's probe that removes nothing reports its evacuation stats as 0.
+    Runner.VariantResult evacuated = run(state, scenario(String.join("\n",
+        "name: evacuation-rounds",
+        "search: {removeNodes: {strategy: mz-balanced}, feasibleIf: \"rebalanceFailures == 0 and "
+            + "evacuation.rounds <= 100\"}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-evac-k0")).get("plan");
+    Assert.assertEquals(evacuated.search.get("maxRemovable"), 3, evacuated.search.toString());
+    // A search that deletes never evacuates: every probe lacks the stat, which the warning and the verdict name.
     ByteArrayOutputStream console = new ByteArrayOutputStream();
     Runner runner = new Runner(scenario(String.join("\n",
         "name: evacuation-rounds",
-        "search: {removeNodes: {strategy: mz-balanced, max: 1}, feasibleIf: \"rebalanceFailures == 0 and "
-            + "evacuation.rounds < 50\"}",
+        "search: {removeNodes: {strategy: mz-balanced, max: 1, as: delete}, feasibleIf: \"rebalanceFailures == 0 "
+            + "and evacuation.rounds < 50\"}",
         "variants:",
         "  plan: {}")), new RunOutput(Files.createTempDirectory("helix-sim-warn")),
         new PrintStream(console, true, "UTF-8"), DryRunEngine::new, "CU");
-    runner.run(state, 1);
+    Runner.VariantResult deleted = runner.run(state, 1).get(0);
     Assert.assertTrue(console.toString("UTF-8").contains("warning: feasibleIf reads evacuation.rounds, which the "
         + "probe removing 0 did not report"), console.toString("UTF-8"));
+    Assert.assertEquals(deleted.search.get("maxRemovable"), -1, deleted.search.toString());
+    Assert.assertTrue(deleted.verdict.reason.contains("The cluster fails the feasibility condition even before any "
+        + "instance is removed") && deleted.verdict.reason.contains("it reads evacuation.rounds, which this probe did "
+        + "not report"), deleted.verdict.reason);
   }
 
   @Test

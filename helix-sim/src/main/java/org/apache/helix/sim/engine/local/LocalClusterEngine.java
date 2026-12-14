@@ -369,11 +369,11 @@ public class LocalClusterEngine implements Engine {
     while (System.currentTimeMillis() < deadline) {
       int pending = _cluster.pendingMessages();
       long[] versions = _cluster.assignmentVersions();
-      // The controller computes WAGED baselines in the background and writes nothing until one is done,
-      // however long it takes: a round is not quiet while one runs.
-      int baselines = baselinesInFlight(readLog(_logOffset));
+      // The controller computes WAGED baselines and partial passes in the background and writes nothing
+      // until one is done, however long it takes: a round is not quiet while one runs.
+      int passes = passesInFlight(readLog(_logOffset));
       String now = pending + "|" + versions[0] + "|" + versions[1] + "|" + _cluster.servedLayout().hashCode();
-      if (!now.equals(fingerprint) || baselines > 0) {
+      if (!now.equals(fingerprint) || passes > 0) {
         fingerprint = now;
         quietSince = System.currentTimeMillis();
       } else if (pending == 0 && System.currentTimeMillis() - quietSince >= _settings.settleQuietMillis) {
@@ -458,11 +458,19 @@ public class LocalClusterEngine implements Engine {
     }
   }
 
-  /** @return WAGED baseline passes the log shows started but not yet finished (completed or failed) */
-  static int baselinesInFlight(String log) {
-    return count(log, "Start calculating the new baseline.")
+  /**
+   * @return WAGED passes the log shows started but not yet finished (completed or failed): baselines
+   *         (GlobalRebalanceRunner) and partial passes (PartialRebalanceRunner)
+   */
+  static int passesInFlight(String log) {
+    int baselines = count(log, "Start calculating the new baseline.")
         - count(log, "Global baseline calculation completed")
         - count(log, "Failed to calculate baseline assignment");
+    int partial = count(log, "Start calculating the new best possible assignment.")
+        - count(log, "Finish calculating the new best possible assignment.")
+        - count(log, "Failed to calculate best possible assignment");
+    // One that started before the round's part of the log ends in it: it does not cancel one still running.
+    return Math.max(0, baselines) + Math.max(0, partial);
   }
 
   private static int count(String text, String marker) {
@@ -473,7 +481,11 @@ public class LocalClusterEngine implements Engine {
     return count;
   }
 
-  /** @return the rebalance failures in controller log text, one per log record, at most 5 */
+  /**
+   * @return the rebalance failures in controller log text, one per log record, at most 5: ERROR records
+   *         (a WARN with a rebalance exception is a retry the controller recovered from) and the instance tag
+   *         isolation warnings
+   */
   static List<String> controllerErrors(String text) {
     List<String> errors = new ArrayList<>();
     List<String> records = new ArrayList<>();
@@ -495,11 +507,18 @@ public class LocalClusterEngine implements Engine {
       String first = record.split("\n", 2)[0];
       if (record.contains("Instance tag isolation skipped")) {
         errors.add(ISOLATION_SKIPPED + truncate(first));
-      } else if (record.contains("Failed to calculate") || record.contains("HelixRebalanceException")) {
+      } else if (isError(first) && (record.contains("Failed to calculate")
+          || record.contains("HelixRebalanceException"))) {
         errors.add(truncate(first));
       }
     }
     return errors.size() > 5 ? new ArrayList<>(errors.subList(0, 5)) : errors;
+  }
+
+  /** @return whether a record's first line, "HH:mm:ss LEVEL logger - message", is logged at ERROR or FATAL */
+  private static boolean isError(String first) {
+    String[] parts = first.trim().split("\\s+", 3);
+    return parts.length > 1 && (parts[1].equals("ERROR") || parts[1].equals("FATAL"));
   }
 
   private static String truncate(String line) {

@@ -347,15 +347,24 @@ public class TestDryRunEngine {
       List<String> instances = engine.state().getInstanceNames();
       StateOps.kill(engine.state(), instances.get(0));
       StateOps.kill(engine.state(), instances.get(1));
+      Map<String, Map<String, Map<String, String>>> before = engine.state().getServedLayout();
       RoundResult round = engine.runRound(1);
       Assert.assertTrue(round.maintenance, round.notes.toString());
       Assert.assertEquals(new MaintenanceSignal(engine.state().get(StateOps.MAINTENANCE_PATH)).getAutoTriggerReason(),
           MaintenanceSignal.AutoTriggerReason.MAX_PARTITION_PER_INSTANCE_EXCEEDED);
-      // With room for every replica again, the controller leaves maintenance mode by itself.
-      ClusterConfig raised = engine.state().getClusterConfig();
-      raised.setMaxPartitionsPerInstance(100);
-      engine.state().setClusterConfig(raised);
+      // The controller stops before sending a message: nothing moves, no instance goes over the limit.
+      Assert.assertEquals(engine.state().getServedLayout(), before);
+      // Once the instances are back, the controller leaves maintenance mode by itself and the replicas return.
+      StateOps.revive(engine.state(), instances.get(0), 2);
+      StateOps.revive(engine.state(), instances.get(1), 2);
       Assert.assertFalse(engine.runRound(2).maintenance);
+      engine.runRound(3);
+      Map<String, Integer> hosted = new java.util.TreeMap<>();
+      engine.state().getServedLayout().values().forEach(partitions -> partitions.values().forEach(
+          replicas -> replicas.keySet().forEach(instance -> hosted.merge(instance, 1, Integer::sum))));
+      Assert.assertEquals(hosted.size(), 6, hosted.toString());
+      Assert.assertTrue(hosted.values().stream().allMatch(count -> count <= 4), hosted.toString());
+      Assert.assertFalse(StateOps.isMaintenance(engine.state()));
     }
   }
 

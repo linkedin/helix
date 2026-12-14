@@ -302,9 +302,11 @@ public class LocalCluster implements AutoCloseable {
         // Instance tag isolation reports the resources it skipped as a warning.
         "logger.wagedutil.name = org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil",
         "logger.wagedutil.level = warn",
-        // A round waits for a WAGED baseline pass to finish: its start and end lines tell when one runs.
+        // A round waits for WAGED's background passes to finish: their start and end lines tell when one runs.
         "logger.globalrebalance.name = org.apache.helix.controller.rebalancer.waged.GlobalRebalanceRunner",
-        "logger.globalrebalance.level = info"), StandardCharsets.UTF_8);
+        "logger.globalrebalance.level = info",
+        "logger.partialrebalance.name = org.apache.helix.controller.rebalancer.waged.PartialRebalanceRunner",
+        "logger.partialrebalance.level = info"), StandardCharsets.UTF_8);
     String java = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
     String classpath = conf.toAbsolutePath() + File.pathSeparator + System.getProperty("java.class.path");
     List<String> command = new ArrayList<>();

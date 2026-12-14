@@ -109,6 +109,8 @@ class ScaleDownSearch {
     Map<String, Map<String, Long>> problems = new HashMap<>();
     /** Replicas still on the evacuating instances when the evacuation stopped. */
     List<Map<String, String>> leftOnEvacuating = new ArrayList<>();
+    /** Stats the feasibility condition read that this probe did not report. */
+    Set<String> missingStats = new java.util.TreeSet<>();
     /** Fault zones with serving instances after the removal, and the most replicas any resource wants. */
     int zonesLeft;
     int replicas;
@@ -176,7 +178,9 @@ class ScaleDownSearch {
         }
       }
       return "no rebalance failure, but the feasibility condition does not hold"
-          + (problems.isEmpty() ? "" : ": " + String.join(", ", problems));
+          + (problems.isEmpty() ? "" : ": " + String.join(", ", problems))
+          + (missingStats.isEmpty() ? "" : (problems.isEmpty() ? ": " : "; ") + "it reads "
+              + String.join(", ", missingStats) + ", which this probe did not report");
     }
 
     /** @return the first replicas left on the evacuating instances, such as "db0_24 on node_00 (ERROR)" */
@@ -503,7 +507,9 @@ class ScaleDownSearch {
           ? "Even before any instance is removed, the cluster does not ride out an outage of zone "
               + zero.zoneOutage.lostZone + " (" + zero.zoneOutage.lostInstances + " instances) within the delay "
               + "window: " + zero.zoneOutage.reason()
-          : "WAGED cannot place every replica even before any instance is removed: " + zero.reason();
+          : !zero.failures.isEmpty()
+          ? "WAGED cannot place every replica even before any instance is removed: " + zero.reason()
+          : "The cluster fails the feasibility condition even before any instance is removed: " + zero.reason();
       verdict = Verdict.fail(probes.size(), reason);
     } else {
       List<String> removed = new ArrayList<>(order.subList(0, best.k));
@@ -948,6 +954,7 @@ class ScaleDownSearch {
       long operatorPlaced = 0;
       List<Map<String, Map<String, Map<String, String>>>> inflight = new ArrayList<>();
       boolean maintenance = false;
+      boolean evacuatedNothing = false;
       if (_spec.evacuate && !removed.isEmpty()) {
         // Evacuate in batches that keep the instances unable to take replicas within
         // MAX_OFFLINE_INSTANCES_ALLOWED: past it the controller enters maintenance mode and stops moving
@@ -1014,6 +1021,8 @@ class ScaleDownSearch {
           probe.leftOnEvacuating = leftOn(engine.state(), batch);
         }
       } else {
+        // An evacuating search's probe that removes nothing has nothing to evacuate: its evacuation stats are 0.
+        evacuatedNothing = _spec.evacuate;
         for (String instance : removed) {
           StateOps.removeInstance(engine.state(), instance);
         }
@@ -1064,7 +1073,7 @@ class ScaleDownSearch {
         probe.stats.put("evacuation.drainBlockers",
             probe.leftOnEvacuating.stream().filter(ScaleDownSearch::isDrainBlocker).count());
       }
-      if (evacuationRounds > 0) {
+      if (evacuationRounds > 0 || evacuatedNothing) {
         probe.stats.put("evacuation.rounds", evacuationRounds);
         probe.stats.put("evacuation.batches", batches);
         probe.stats.put("evacuation.batchSize", batchSizeUsed);
@@ -1092,6 +1101,9 @@ class ScaleDownSearch {
       probe.blocking.putAll(round.blockingConstraints);
       Condition feasibleIf = event == ZoneEvent.OUTAGE ? _outageFeasibleIf : _spec.feasibleIf;
       for (String stat : feasibleIf.stats()) {
+        if (!probe.stats.containsKey(stat)) {
+          probe.missingStats.add(stat);
+        }
         if (!probe.stats.containsKey(stat) && _warnedMissing.add(stat)) {
           _console.println("[" + _variantName + "] warning: " + (event == ZoneEvent.OUTAGE ? "outageFeasibleIf"
               : "feasibleIf") + " reads " + stat + ", which the probe removing " + removed.size()

@@ -253,9 +253,10 @@ the controller serves), each also with `.added` (problems relative to removing n
 instance and per partition), as are `underReplicated.added` and `missingTopState.added`;
 `replicasOnNonServing`, `zones.serving`, `rebalanceFailures`, `passes.overwrite`, `rounds`,
 `evacuationStuck`, `inflight.maxUtil.all.K` and `inflight.peak.K` (an instance holding its old and new
-replicas while they move, over every evacuation batch, against full capacity); when the probe evacuated,
-`evacuation.rounds`, `.batches`, `.batchSize`, `.operatorPlacedReplicas`, `.waitedForDelayWindow`,
-`.waitingOnDownInstances` and `.maintenance`, and `evacuation.drainBlockers` when it got stuck. An outage
+replicas while they move, over every evacuation batch, against full capacity); when the search
+evacuates, `evacuation.rounds`, `.batches`, `.batchSize`, `.operatorPlacedReplicas`, `.waitedForDelayWindow`,
+`.waitingOnDownInstances` and `.maintenance` (all 0 for the probe that removes nothing), and
+`evacuation.drainBlockers` when it got stuck. An outage
 check adds `outage.missingTopState`, `outage.maxUtil.top.K`, `outage.maintenance` and
 `outage.rebalanceFailures` for `outageFeasibleIf`. A probe's summary also shows `search.k`,
 `search.feasible`, `capacity.resized.K` and the outage results, which come after it is judged and so are
@@ -272,8 +273,8 @@ over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.a
 `time.roundMs`, `simTime.hours`. K can also be a capacity key a scenario, variant or event cluster config
 adds. A comparison with a missing stat is false. A condition naming a stat that is never there when it is
 judged (usually a typo) is an error before anything runs; one that is only absent this time
-(`drift.baseline` without WAGED resources, the evacuation stats for the probe that removes nothing) keeps
-the verdict and adds a warning. Rebalance failures include resources the
+(`drift.baseline` without WAGED resources, the evacuation stats when the search deletes) keeps the verdict
+and adds a warning; a probe that fails for it names the stat in its reason. Rebalance failures include resources the
 controller computed no assignment for and resources instance tag isolation skipped.
 
 ## Presets

@@ -178,10 +178,12 @@ public class TestLocalClusterEngine {
       RoundResult round = engine.runRound(1);
       Assert.assertTrue(round.failures.isEmpty(), round.failures.toString());
       Assert.assertTrue(round.notes.stream().anyMatch(n -> n.contains("followed by a clean pass")), round.notes.toString());
-      // The controller logs when its baseline passes start and end, which the rounds wait on.
+      // The controller logs when its baseline and partial passes start and end, which the rounds wait on.
       String log = new String(Files.readAllBytes(engine.cluster().controllerLog()), java.nio.charset.StandardCharsets.UTF_8);
       Assert.assertTrue(log.contains("Start calculating the new baseline."), "baseline pass markers are logged");
-      Assert.assertEquals(LocalClusterEngine.baselinesInFlight(log), 0);
+      Assert.assertTrue(log.contains("Start calculating the new best possible assignment."),
+          "partial pass markers are logged");
+      Assert.assertEquals(LocalClusterEngine.passesInFlight(log), 0);
     }
   }
 
@@ -287,7 +289,12 @@ public class TestLocalClusterEngine {
         "\tat org.apache.helix.Foo.bar(Foo.java:2)",
         "10:00:02 WARN  WagedRebalanceUtil - Instance tag isolation skipped 2 resource(s) during the GLOBAL_BASELINE"
             + " rebalance of cluster C.",
-        "10:00:03 ERROR ZkClient - unrelated");
+        // A retry the controller recovered from is not a failure.
+        "10:00:03 WARN  GlobalRebalanceRunner - Baseline calculation with 2 retried resources failed, calculating"
+            + " without them.",
+        "org.apache.helix.HelixRebalanceException: Failed to calculate for the new baseline.",
+        "\tat org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil.calculateAssignment(WagedRebalanceUtil.java:1)",
+        "10:00:04 ERROR ZkClient - unrelated");
     List<String> errors = LocalClusterEngine.controllerErrors(log);
     Assert.assertEquals(errors.size(), 2, errors.toString());
     Assert.assertTrue(errors.get(0).startsWith("10:00:01 ERROR WagedRebalancer"), errors.toString());
@@ -295,16 +302,26 @@ public class TestLocalClusterEngine {
   }
 
   @Test
-  public void testBaselinesInFlight() {
+  public void testPassesInFlight() {
     String started = "10:00:01 INFO  GlobalRebalanceRunner - Start calculating the new baseline.\n";
     String completed = "10:00:09 INFO  GlobalRebalanceRunner - Global baseline calculation completed and has been "
         + "persisted into metadata store.\n";
     String failed = "10:00:09 ERROR GlobalRebalanceRunner - Failed to calculate baseline assignment for cluster C! "
         + "category=CAPACITY_DEFICIT\n";
-    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(""), 0);
-    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started), 1);
-    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started + completed), 0);
-    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started + failed + started), 1);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(""), 0);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(started), 1);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(started + completed), 0);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(started + failed + started), 1);
+    // Partial passes run in the background too.
+    String partial = "10:00:10 INFO  PartialRebalanceRunner - Start calculating the new best possible assignment.\n";
+    String finished = "10:00:11 INFO  PartialRebalanceRunner - Finish calculating the new best possible assignment.\n";
+    String partialFailed = "10:00:11 ERROR PartialRebalanceRunner - Failed to calculate best possible assignment for "
+        + "cluster C! category=CAPACITY_DEFICIT\n";
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(partial), 1);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(partial + finished), 0);
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(partial + partialFailed), 0);
+    // A baseline that started before this part of the log ends in it without hiding a partial pass running.
+    Assert.assertEquals(LocalClusterEngine.passesInFlight(completed + partial), 1);
   }
 
   @Test

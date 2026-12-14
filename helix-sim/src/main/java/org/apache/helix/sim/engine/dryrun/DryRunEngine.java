@@ -338,21 +338,29 @@ public class DryRunEngine implements Engine {
       _state.put(StateOps.MAINTENANCE_PATH, signal.getRecord());
       result.notes.add("controller entered maintenance mode");
     }
-    checkMaxPartitionsPerInstance(layout, result);
+    if (overMaxPartitionsPerInstance(layout, result)) {
+      // IntermediateStateCalcStage throws, so no message goes out: the replicas stay where they are. WAGED's
+      // stored assignments stand, as the stage before it persisted them.
+      result.notes.add("over MAX_PARTITIONS_PER_INSTANCE: nothing moved");
+      return served;
+    }
     return layout;
   }
 
   /**
    * MAX_PARTITIONS_PER_INSTANCE, as production checks it: IntermediateStateCalcStage puts the cluster into
-   * maintenance mode when an instance would hold more replicas (DROPPED and task resources aside), and
-   * MaintenanceRecoveryStage takes it out once none does. The dry run has no throttling, so the round's
-   * layout stands for the intermediate state.
+   * maintenance mode when an instance would hold more replicas (DROPPED and task resources aside) and stops
+   * the pipeline before any message goes out, in maintenance mode too; MaintenanceRecoveryStage takes the
+   * cluster out once no instance is over. The dry run has no throttling, so the round's layout stands for
+   * the intermediate state.
+   *
+   * @return whether an instance would hold more replicas than the limit, so the layout is not served
    */
-  private void checkMaxPartitionsPerInstance(Map<String, Map<String, Map<String, String>>> layout,
+  private boolean overMaxPartitionsPerInstance(Map<String, Map<String, Map<String, String>>> layout,
       RoundResult result) {
     int max = _state.getClusterConfig().getMaxPartitionsPerInstance();
     if (max <= 0) {
-      return;
+      return false;
     }
     List<String> over = overPartitionLimit(layout, _state, max);
     if (!StateOps.isMaintenance(_state)) {
@@ -367,15 +375,19 @@ public class DryRunEngine implements Engine {
         result.notes.add("controller entered maintenance mode: " + describe(over) + " over "
             + "MAX_PARTITIONS_PER_INSTANCE " + max);
       }
-      return;
+      return !over.isEmpty();
+    }
+    if (!over.isEmpty()) {
+      return true;
     }
     MaintenanceSignal signal = new MaintenanceSignal(_state.get(StateOps.MAINTENANCE_PATH));
-    if (over.isEmpty() && signal.getTriggeringEntity() == MaintenanceSignal.TriggeringEntity.CONTROLLER
+    if (signal.getTriggeringEntity() == MaintenanceSignal.TriggeringEntity.CONTROLLER
         && signal.getAutoTriggerReason() == MaintenanceSignal.AutoTriggerReason.MAX_PARTITION_PER_INSTANCE_EXCEEDED) {
       _state.remove(StateOps.MAINTENANCE_PATH);
       result.notes.add("controller left maintenance mode automatically: no instance over "
           + "MAX_PARTITIONS_PER_INSTANCE " + max);
     }
+    return false;
   }
 
   /** @return instances holding more than {@code max} replicas in the layout, DROPPED and task resources aside */

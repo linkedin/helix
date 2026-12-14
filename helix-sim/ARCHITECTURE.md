@@ -179,7 +179,8 @@ sequenceDiagram
   time that passes, and back by each `advanceClock`.
 - **Maintenance.** The controller enters maintenance mode by itself as in production: too many instances
   unable to take replicas, or an instance over `MAX_PARTITIONS_PER_INSTANCE` (checked on the round's
-  layout, which stands for the intermediate state since nothing is throttled). Leaving it mirrors
+  layout, which stands for the intermediate state since nothing is throttled; while an instance would be
+  over the limit, the round serves what it started with, as the controller sends no message). Leaving it mirrors
   `MaintenanceRecoveryStage` (which needs a connected manager): once few enough instances are unable to
   take replicas and `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT` is set, or once no instance is over the limit.
 - **Forced passes.** `settings.pass: partial | global | cold` runs one WAGED pass directly on the
@@ -212,9 +213,10 @@ sequenceDiagram
 - Constraint weights reach the controller the production way: a generated
   `soft-constraint-weight.properties` at the front of its classpath. A weight change restarts it.
 - Each round writes the changed configuration, starts or stops participants to match liveness, then
-  waits until the cluster is quiet: no pending messages, no WAGED baseline pass running (the controller
-  logs when each starts and ends), and current states and assignments unchanged for the settle window (or
-  `roundTimeout`).
+  waits until the cluster is quiet: no pending messages, no WAGED baseline or partial pass running (the
+  controller logs when each starts and ends), and current states and assignments unchanged for the settle
+  window (or `roundTimeout`). Rebalance failures are the controller's ERROR records (a WARN with a
+  rebalance exception is a retry it recovered from) and the instance tag isolation warnings.
 - Time-based settings (delay window, rebalance timer) are divided by `timeCompression` (default 3600,
   so one hour takes one second). `advanceClock` waits the compressed time.
 - `up` starts the same cluster and keeps it running, for helix-rest or helix-front.
