@@ -23,6 +23,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import org.apache.helix.sim.TestClusters;
+import org.apache.helix.sim.source.FolderSource;
+import org.apache.helix.sim.source.SpecSource;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -30,14 +32,7 @@ public class TestClusterFolder {
 
   @Test
   public void testRoundTrip() throws Exception {
-    ClusterState state = TestClusters.tiny("TEST_FOLDER");
-    state.getManifest().source = "spec";
-    java.util.Map<String, java.util.Map<String, java.util.Map<String, String>>> layout = new java.util.TreeMap<>();
-    TestClusters.place(layout, "db", "db_0", "n0", "MASTER");
-    TestClusters.place(layout, "db", "db_0", "n1", "SLAVE");
-    state.replaceCurrentStates(layout);
-    state.setBaseline(layout);
-    state.setBestPossible(layout);
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_FOLDER", 6, 1, 8, true));
     Path dir = Files.createTempDirectory("helix-sim-folder");
     ClusterFolder.write(state, dir);
     ClusterState read = ClusterFolder.read(dir);
@@ -47,7 +42,8 @@ public class TestClusterFolder {
     Assert.assertEquals(read.getBestPossible(), state.getBestPossible());
     Assert.assertEquals(ClusterFolder.contentHash(read), ClusterFolder.contentHash(state));
     Assert.assertEquals(read.getManifest().source, "spec");
-    Assert.assertEquals(read.getServedLayout(), state.getServedLayout());
+    ClusterState opened = FolderSource.open(dir);
+    Assert.assertEquals(opened.getServedLayout(), state.getServedLayout());
   }
 
   @Test
@@ -55,7 +51,7 @@ public class TestClusterFolder {
     Path dir = Files.createTempDirectory("helix-sim-other");
     Files.write(dir.resolve("important.txt"), "keep".getBytes());
     try {
-      ClusterFolder.write(TestClusters.tiny("TEST_X"), dir);
+      ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_X", 3, 1, 3, false)), dir);
       Assert.fail("Expected a refusal");
     } catch (java.io.IOException expected) {
       Assert.assertTrue(Files.exists(dir.resolve("important.txt")));
@@ -68,7 +64,7 @@ public class TestClusterFolder {
     Files.write(dir.resolve("manifest.json"), "{\"name\": \"some web app\"}".getBytes());
     Files.write(dir.resolve("index.html"), "<html/>".getBytes());
     try {
-      ClusterFolder.write(TestClusters.tiny("TEST_Y"), dir);
+      ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_Y", 3, 1, 3, false)), dir);
       Assert.fail("Expected a refusal");
     } catch (java.io.IOException expected) {
       Assert.assertTrue(Files.exists(dir.resolve("index.html")));
@@ -78,7 +74,7 @@ public class TestClusterFolder {
   @Test
   public void testRewriteKeepsUnrelatedFiles() throws Exception {
     Path dir = Files.createTempDirectory("helix-sim-rewrite");
-    ClusterState state = TestClusters.tiny("TEST_Z");
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_Z", 3, 1, 3, false));
     ClusterFolder.write(state, dir);
     Files.write(dir.resolve("notes.txt"), "mine".getBytes());
     ClusterFolder.write(state, dir);
@@ -89,7 +85,7 @@ public class TestClusterFolder {
   @Test
   public void testFailedRewriteKeepsTheFolder() throws Exception {
     Path dir = Files.createTempDirectory("helix-sim-failed-rewrite");
-    ClusterState state = TestClusters.tiny("TEST_W");
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_W", 3, 1, 3, false));
     ClusterFolder.write(state, dir);
     String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));
     ClusterState broken = state.copy();
