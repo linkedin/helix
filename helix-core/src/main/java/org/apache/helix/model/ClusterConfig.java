@@ -828,7 +828,8 @@ public class ClusterConfig extends HelixProperty {
     String prefix = rules ? AUTO_PAUSE_RULE_PREFIX : AUTO_PAUSE_TRIGGER_PREFIX;
     Map<String, Map<String, String>> result = new HashMap<>();
     for (Map.Entry<String, Map<String, String>> e : _record.getMapFields().entrySet()) {
-      if (e.getKey().startsWith(prefix)) {
+      // A null value, such as a trigger removed by a REST update, is not a definition
+      if (e.getKey().startsWith(prefix) && e.getValue() != null) {
         result.put(e.getKey().substring(prefix.length()), new HashMap<>(e.getValue()));
       }
     }
