@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -142,8 +143,9 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
       if (monitor != null) {
         monitor.clearAutoPauseMetrics();
       }
-      if (manager != null && manager.isConnected()) {
-        trackSession(manager, System.currentTimeMillis());
+      Optional<String> eventSession = event.getAttribute(AttributeName.EVENT_SESSION.name());
+      if (eventSession != null && eventSession.isPresent()) {
+        trackSession(eventSession.get(), System.currentTimeMillis());
       }
       _resetLatchRecovery = true;
       _lastHealthyEvaluationMs = -1L;
@@ -402,7 +404,10 @@ public class AutoPauseDetectionStage extends AbstractBaseStage {
    * a controller that has been running for a while does not start a needless settle period.
    */
   void trackSession(HelixManager manager, long now) {
-    String sessionId = manager.getSessionId();
+    trackSession(manager.getSessionId(), now);
+  }
+
+  private void trackSession(String sessionId, long now) {
     if (_lastSessionId == null) {
       // A new stage, for example after a controller takeover, builds its cache from scratch on
       // this run, so there is no stale view to wait out

@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
@@ -105,16 +106,49 @@ public class TestAutoPauseDetectionStage {
   }
 
   @Test
-  public void testSessionTrackedWhileOffAvoidsSettleWhenEnabled() {
+  public void testOffTracksEventSessionWithoutManagerCalls() throws Exception {
+    for (String mode : new String[] {null, "OFF"}) {
+      AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
+      ClusterEvent event = new ClusterEvent("autoPauseEnable", ClusterEventType.OnDemandRebalance);
+      ClusterConfig config = new ClusterConfig("autoPauseEnable");
+      config.setAutoPauseMode(mode);
+      BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+      when(cache.getClusterConfig()).thenReturn(config);
+      HelixManager manager = mock(HelixManager.class);
+      event.addAttribute(AttributeName.ControllerDataProvider.name(), cache);
+      event.addAttribute(AttributeName.helixmanager.name(), manager);
+      event.addAttribute(AttributeName.EVENT_SESSION.name(), Optional.of("session0"));
+
+      stage.process(event);
+      AutoPauseDetectionStage sameSessionStage = new AutoPauseDetectionStage();
+      sameSessionStage.process(event);
+      verifyNoInteractions(manager);
+
+      when(manager.getSessionId()).thenReturn("session0");
+      long now = System.currentTimeMillis();
+      Assert.assertFalse(sameSessionStage.skipForRecentSessionChange(event, manager, now));
+      when(manager.getSessionId()).thenReturn("session1");
+      Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, now + 1));
+    }
+  }
+
+  @Test
+  public void testOffWithMissingOrEmptyEventSession() throws Exception {
     AutoPauseDetectionStage stage = new AutoPauseDetectionStage();
     ClusterEvent event = new ClusterEvent("autoPauseEnable", ClusterEventType.OnDemandRebalance);
+    BaseControllerDataProvider cache = mock(BaseControllerDataProvider.class);
+    when(cache.getClusterConfig()).thenReturn(new ClusterConfig("autoPauseEnable"));
     HelixManager manager = mock(HelixManager.class);
-    when(manager.getSessionId()).thenReturn("session0");
-    stage.trackSession(manager, 0);
-    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, 10 * 60_000));
+    event.addAttribute(AttributeName.ControllerDataProvider.name(), cache);
+    event.addAttribute(AttributeName.helixmanager.name(), manager);
 
-    when(manager.getSessionId()).thenReturn("session1");
-    Assert.assertTrue(stage.skipForRecentSessionChange(event, manager, 10 * 60_000 + 1));
+    stage.process(event);
+    event.addAttribute(AttributeName.EVENT_SESSION.name(), Optional.empty());
+    stage.process(event);
+    verifyNoInteractions(manager);
+
+    when(manager.getSessionId()).thenReturn("session0");
+    Assert.assertFalse(stage.skipForRecentSessionChange(event, manager, System.currentTimeMillis()));
   }
 
   @Test
