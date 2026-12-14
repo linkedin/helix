@@ -102,8 +102,24 @@ public class TestClusterFolder {
   }
 
   @Test
+  public void testWritesAndReadsThroughASymlink() throws Exception {
+    Path real = Files.createTempDirectory("helix-sim-symlink-target");
+    Path link = Files.createTempDirectory("helix-sim-symlink").resolve("cluster");
+    Files.createSymbolicLink(link, real);
+    ClusterState state = TestClusters.tiny("TEST_SYMLINK");
+    ClusterFolder.write(state, link);
+    String hash = ClusterFolder.contentHash(ClusterFolder.read(link));
+    Assert.assertEquals(hash, ClusterFolder.contentHash(ClusterFolder.read(real)));
+    Assert.assertEquals(hash, ClusterFolder.contentHash(state));
+    ClusterFolder.write(state, link);
+    Assert.assertEquals(ClusterFolder.contentHash(ClusterFolder.read(link)), hash);
+    Assert.assertTrue(Files.isSymbolicLink(link), "the link stays a link");
+  }
+
+  @Test
   public void testFailedSwapMovesTheOldFilesBack() throws Exception {
-    Path dir = Files.createTempDirectory("helix-sim-failed-swap");
+    // The real path: the folder is written there (a temporary folder can sit behind a symlink).
+    Path dir = Files.createTempDirectory("helix-sim-failed-swap").toRealPath();
     ClusterState state = TestClusters.tiny("TEST_SWAP");
     ClusterFolder.write(state, dir);
     String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));
@@ -136,7 +152,8 @@ public class TestClusterFolder {
 
   @Test
   public void testFailedRestoreKeepsTheOldFiles() throws Exception {
-    Path dir = Files.createTempDirectory("helix-sim-failed-restore");
+    // The real path: the folder is written there (a temporary folder can sit behind a symlink).
+    Path dir = Files.createTempDirectory("helix-sim-failed-restore").toRealPath();
     ClusterState state = TestClusters.tiny("TEST_RESTORE");
     ClusterFolder.write(state, dir);
     String hash = ClusterFolder.contentHash(ClusterFolder.read(dir));

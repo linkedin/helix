@@ -49,10 +49,13 @@ open ~/.helix-sim/runs/SIM_SMALL-*/report.html
 
 `setup` takes `-o DIR` (default `~/.helix-sim/clusters/<cluster>`) and `--set key=value` for cluster config
 overrides. `run` takes `--until COND`, `--fail-if COND`, `--max-rounds N`, `--timeout 20m`, `--variant NAME`,
-`--focus-key KEY`, `--format md,html` and `-o RUN_DIR` (default `~/.helix-sim/runs/...`; a folder used
-before loses the earlier run's output files). Exit codes for `run`: 0 every variant passed, 1 a variant
-failed, 2 an error. An option a command does not take, a `--mode` other than `dry-run` or `local`, or an
-unknown report format is an error before anything runs. Set `HELIX_SIM_HOME` to move the workspace.
+`--focus-key KEY`, `--format md,html` and `-o RUN_DIR` (default `~/.helix-sim/runs/...`; a run folder used
+before loses the earlier run's output files, and a folder that holds files with those names but is not a
+run folder is refused). Exit codes for `run`: 0 every variant passed, 1 a variant failed, 2 an error. An
+option a command does not take, a `--mode` other than `dry-run` or `local`, an unknown report format, or a
+scenario mistake (an unknown stat in a condition, a run that cannot pass within `maxRounds`, variant names
+that map to the same file name) is an error before anything runs or is written. Set `HELIX_SIM_HOME` to move
+the workspace. A cluster folder may be a symlink to a folder.
 
 ## ZooKeeper dump format
 
@@ -66,7 +69,9 @@ can read ZooKeeper or its snapshots:
 - An optional `dump.json`: `{"cluster": "MyCluster", "capturedAt": "2026-12-01T10:00:00Z", "covers":
   ["/MyCluster/CONTROLLER", "/MyCluster/INSTANCES"]}`. `covers` lists the subtrees the dump holds
   completely, so a znode missing there did not exist: without the maintenance signal under a covered
-  `CONTROLLER`, the cluster was not in maintenance mode; otherwise the copy says it cannot tell.
+  `CONTROLLER`, the cluster was not in maintenance mode; otherwise the copy says it cannot tell. Without a
+  `capturedAt` (or `--captured-at`), the simulation starts at the current time and the copy flags it:
+  delay windows and maintenance expiries recorded long before may already have run out.
 
 It reads, under `/<cluster>`: `CONFIGS` (cluster, participants, resources), `IDEALSTATES`, `EXTERNALVIEW`,
 `STATEMODELDEFS`, `LIVEINSTANCES`, `INSTANCES/<instance>/HISTORY`, the current states of each live
@@ -114,21 +119,25 @@ Both engines simulate every resource except task framework resources. A disabled
 stages up to best possible, which is served at once: no intermediate states, throttling or messages, so
 rounds are not production time. Rebalancers that hand over in steps take a few rounds to settle. A forced pass
 (`settings.pass: partial | global | cold`) runs one WAGED pass directly, which is how the `rca` preset
-probes the causes of top-state skew.
+probes the causes of top-state skew; its result is served through the same state mapping as the
+controller's, and resources instance tag isolation skips keep their previous assignment.
 
 WAGED's own failure logs are off (see `src/main/config/log4j2.properties`): every failure is recorded
 per round in `rounds.jsonl` and in the report. Rebalance failures are WAGED's failures, resources the
 controller computed no assignment for (`RESOURCE_NOT_COMPUTED`, for example a user-defined rebalancer class
 that is missing) and resources instance tag isolation skipped (`ISOLATION_SKIPPED`). The dry run also
 leaves a maintenance mode the controller entered by itself once `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT`
-allows, as the controller does.
+allows, and enters and leaves it for `MAX_PARTITIONS_PER_INSTANCE` (an instance that would hold more
+replicas; WAGED itself treats that limit as a hard constraint), as the controller does.
 
 Local mode registers a simulated state model for every state model and `STATE_MODEL_FACTORY_NAME` the
 resources use, including resources added during the run. Its participants start with no current states,
 so WAGED starts from the copied assignment (the served layout when the source has none); other
 rebalancers place again, and round 1 notes when the start differs from the copy. A rebalance that fails
 during the start counts as a round 1 failure, as the dry run would compute it there (the controller does
-not retry it by itself). A local run cleans up its temporary ZooKeeper data on Ctrl-C too.
+not retry it by itself), unless round 1 changes the cluster and the controller's pass then succeeds. A
+round also waits while a WAGED baseline pass runs in the background, however long it takes. A local run
+cleans up its temporary ZooKeeper data on Ctrl-C too.
 
 ## Scenarios
 
@@ -143,10 +152,12 @@ the stat names usable in `until` and `failIf`. Exit criteria:
   `minRounds`) is an error before anything runs.
 - Always: FAIL on `failIf`, a rebalance failure (unless `failOnRebalanceFailure: false`), a round that
   did not settle, `timeout` (wall clock) or `maxSimTime` (virtual time).
-- A comparison with a stat that is missing is false. A condition (`until`, `failIf`, `feasibleIf`,
-  `outageFeasibleIf`) naming a stat the tool never reports, such as a misspelled name, is an error
-  before anything runs. One the cluster does not have, such as `drift.baseline` without WAGED
-  resources, keeps the verdict and adds a warning.
+- A comparison with a stat that is missing is false. A condition naming a stat that is never there when
+  it is judged is an error before anything runs: a misspelled name, a capacity key that neither the
+  cluster nor the scenario has, or in `feasibleIf` a stat a probe only gets afterwards (`search.k`,
+  `capacity.resized.<key>`; the `outage.*` stats are for `outageFeasibleIf`). A stat that is simply
+  absent this time, such as `drift.baseline` without WAGED resources or `evacuation.rounds` for the probe
+  that removes nothing, keeps the verdict and adds a warning.
 
 ## Scale-down search
 
@@ -223,7 +234,8 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
 - **Removal orders.** When resources keep to instance group tags, each tag group is ordered on its own
   and the next instance comes from the group that stays least utilized without it (most utilized for
   `mz-tightest` and `most-loaded`), so one tight group does not cap the answer while others have room.
-  `random` and `name` ignore tags.
+  `mz-single` and `mz-flatten` are about whole zones, so they keep to zones and ignore tags, as do
+  `random` and `name`.
   - `mz-balanced` (default): the next instance comes from the zone that stays least utilized without
     it, smallest instance first, so zones stay even. This is the best case.
   - `mz-tightest`: the opposite. Removals pile up in the zone that is most utilized without the
@@ -250,7 +262,8 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
   With fewer zones left than replicas, it does not fail: it places fewer replicas. Unplaced replicas
   catch that.
 - **Surviving a zone going down: two answers.** Both take out the zone with the most capacity left
-  after the removal (`largest`), or each zone in turn (`every`).
+  after the removal (`largest`), or each zone in turn (`every`), with every instance in it: down and
+  disabled ones go with their zone too.
   - `tolerateZoneOutage`: the zone goes offline and comes back within the delay window. The removal
     settles first (two controller rounds). Then the zone's instances go offline and one more round
     runs. WAGED keeps their replicas in place and only adds temporary replicas where a partition falls
@@ -287,7 +300,9 @@ variants:                       # per variant: searchStrategy, tolerateZoneOutag
   becomes max(`min`, floor(`factor` x total requirement of `key` / instances left)). The instances left
   are the serving ones plus those brought back by `nonServing`, minus k. Instances that set their own
   capacity of the key get the same value. Each probe records the value as `capacity.resized.<key>`, and
-  the capacity bound ignores the key.
+  the capacity bound ignores the key. A key the cluster does not have is an error.
+- **Maintenance mode.** A cluster in maintenance mode moves no replica, so a search on it is an error
+  rather than an answer of 0: search a copy taken out of maintenance mode.
 
 The report's "Scale-down search" section has the answer per variant, why the next removal fails (the
 WAGED failure and the hard constraints that blocked it), every probe, and instances and utilization per
@@ -305,7 +320,8 @@ capacities; replica and leader counts cover every resource. Skew is max/mean of 
 capacity) over serving instances (enabled, live, assignable), including empty ones. Health stats count
 the states a resource's `ACTIVE_STATES_FOR_MIN_ACTIVE_REPLICA_CHECK` lists (by default every state but
 the initial state, ERROR and DROPPED). A partition is under-replicated with fewer of those than its
-replicas, or than the instances that could hold it (live or not) when there are fewer. The top-state
+replicas, or than the instances that could hold it (live or not) when there are fewer, and with none at
+all; `ANY_LIVEINSTANCE` wants one per serving instance. The top-state
 floor counts the top states on serving instances, and is reported only when they have equal capacity
 on the focus key.
 

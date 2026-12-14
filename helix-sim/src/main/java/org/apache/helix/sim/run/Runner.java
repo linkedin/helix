@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Supplier;
 
+import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.sim.cluster.ClusterNormalizer;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Layouts;
@@ -91,25 +92,7 @@ public class Runner {
   }
 
   public List<VariantResult> run(ClusterState base, int parallelism) throws Exception {
-    checkConditionNames(base);
-    if (_scenario.search == null) {
-      // A run stops at maxRounds: events or a minimum after it would silently never happen.
-      int last = _scenario.lastEventRound();
-      Integer minRounds = _scenario.exit.minRounds;
-      if (last > _scenario.exit.maxRounds || (minRounds != null && minRounds > _scenario.exit.maxRounds)) {
-        throw new IllegalArgumentException("exit.maxRounds " + _scenario.exit.maxRounds + " ends the run before "
-            + (last > _scenario.exit.maxRounds ? "the event at round " + last : "minRounds " + minRounds)
-            + "; raise maxRounds");
-      }
-      // The streak towards a pass counts from minRounds (by default the last event's round).
-      int from = Math.max(1, minRounds != null ? minRounds : last);
-      int needed = from + _scenario.exit.stableRounds() - 1;
-      if (_scenario.exit.conditional() && needed > _scenario.exit.maxRounds) {
-        throw new IllegalArgumentException("exit.maxRounds " + _scenario.exit.maxRounds + " ends the run before it "
-            + "can pass: stableFor " + _scenario.exit.stableRounds() + " counts from round " + from + ", so it needs "
-            + "maxRounds " + needed + " or more");
-      }
-    }
+    check(_scenario, base, _focusKey);
     List<VariantResult> results = new ArrayList<>();
     List<Scenario.Variant> variants = new ArrayList<>(_scenario.variants.values());
     if (parallelism <= 1 || variants.size() == 1) {
@@ -244,30 +227,103 @@ public class Runner {
     return result;
   }
 
-  /** Rejects a condition that reads a stat no round or scale-down probe reports: it would never hold. */
-  private void checkConditionNames(ClusterState base) {
-    List<String> keys = base.getClusterConfig() == null || base.getClusterConfig().getInstanceCapacityKeys() == null
-        ? java.util.Collections.emptyList() : base.getClusterConfig().getInstanceCapacityKeys();
-    Map<String, Condition> conditions = new java.util.LinkedHashMap<>();
-    conditions.put("exit.until", _scenario.exit.until);
-    conditions.put("exit.failIf", _scenario.exit.failIf);
-    if (_scenario.search != null) {
-      conditions.put("search.feasibleIf", _scenario.search.feasibleIf);
-      conditions.put("search.outageFeasibleIf", _scenario.search.outageFeasibleIf);
-      _scenario.variants.values().forEach(
+  /**
+   * Checks a scenario before anything runs or is written: a condition that names a stat nothing reports
+   * (it would never hold), a run that cannot pass within maxRounds, events past it, and variant names that
+   * would write the same files.
+   */
+  public static void check(Scenario scenario, ClusterState base, String focusKey) {
+    List<String> keys = new ArrayList<>(capacityKeys(scenario, base, focusKey));
+    Map<String, Condition> conditions = new LinkedHashMap<>();
+    Map<String, List<String>> names = new LinkedHashMap<>();
+    conditions.put("exit.until", scenario.exit.until);
+    conditions.put("exit.failIf", scenario.exit.failIf);
+    if (scenario.search != null) {
+      conditions.put("search.feasibleIf", scenario.search.feasibleIf);
+      conditions.put("search.outageFeasibleIf", scenario.search.outageFeasibleIf);
+      scenario.variants.values().forEach(
           v -> conditions.put("variants." + v.name + ".outageFeasibleIf", v.outageFeasibleIf));
     }
-    List<String> names = _scenario.search == null ? StatNames.ROUND : StatNames.all();
     conditions.forEach((where, condition) -> {
-      java.util.Set<String> unknown = condition == null ? java.util.Collections.emptySet()
-          : StatNames.unknown(condition, names, keys);
+      List<String> known = where.endsWith("outageFeasibleIf") ? StatNames.OUTAGE
+          : where.endsWith("feasibleIf") ? StatNames.PROBE : StatNames.ROUND;
+      Set<String> unknown = condition == null ? Collections.emptySet()
+          : StatNames.unknown(condition, known, keys);
       if (!unknown.isEmpty()) {
         throw new IllegalArgumentException(where + " reads " + String.join(", ", unknown) + ", which no "
-            + (_scenario.search == null ? "round" : "round or probe") + " reports"
+            + (where.startsWith("exit.") ? "round" : where.endsWith("outageFeasibleIf") ? "outage check" : "probe")
+            + " reports when it is judged"
             + (keys.isEmpty() ? " (the cluster has no capacity keys)" : " (capacity keys: " + keys + ")")
             + "; the stat names are listed in helix-sim/skill/SKILL.md");
       }
     });
+    Map<String, String> files = new LinkedHashMap<>();
+    for (String variant : scenario.variants.keySet()) {
+      String other = files.put(RunOutput.safe(variant), variant);
+      if (other != null) {
+        throw new IllegalArgumentException("Variants '" + other + "' and '" + variant + "' would write the same "
+            + "files (nodes_" + RunOutput.safe(variant) + "_*.csv); rename one");
+      }
+    }
+    if (scenario.search != null) {
+      return;
+    }
+    // A run stops at maxRounds: events or a minimum after it would silently never happen.
+    int last = scenario.lastEventRound();
+    Integer minRounds = scenario.exit.minRounds;
+    if (last > scenario.exit.maxRounds || (minRounds != null && minRounds > scenario.exit.maxRounds)) {
+      throw new IllegalArgumentException("exit.maxRounds " + scenario.exit.maxRounds + " ends the run before "
+          + (last > scenario.exit.maxRounds ? "the event at round " + last : "minRounds " + minRounds)
+          + "; raise maxRounds");
+    }
+    // The streak towards a pass counts from minRounds (by default the last event's round).
+    int from = Math.max(1, minRounds != null ? minRounds : last);
+    int needed = from + scenario.exit.stableRounds() - 1;
+    if (scenario.exit.conditional() && needed > scenario.exit.maxRounds) {
+      throw new IllegalArgumentException("exit.maxRounds " + scenario.exit.maxRounds + " ends the run before it "
+          + "can pass: stableFor " + scenario.exit.stableRounds() + " counts from round " + from + ", so it needs "
+          + "maxRounds " + needed + " or more");
+    }
+  }
+
+  /**
+   * @return the cluster's capacity keys and any the scenario's, a variant's or an event's cluster config
+   *         adds, so a condition may name a key the run introduces
+   */
+  static Set<String> capacityKeys(Scenario scenario, ClusterState base, String focusKey) {
+    Set<String> keys = new java.util.TreeSet<>();
+    ClusterConfig config = base.getClusterConfig();
+    if (config != null && config.getInstanceCapacityKeys() != null) {
+      keys.addAll(config.getInstanceCapacityKeys());
+    }
+    List<Map<String, Object>> overrides = new ArrayList<>();
+    overrides.add(scenario.clusterConfig);
+    scenario.variants.values().forEach(v -> overrides.add(v.clusterConfig));
+    for (EventSpec event : scenario.events) {
+      if ("clusterConfig".equals(event.kind) && event.args instanceof Map) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> args = (Map<String, Object>) event.args;
+        overrides.add(args);
+      }
+    }
+    for (Map<String, Object> override : overrides) {
+      if (override == null || override.isEmpty() || config == null) {
+        continue;
+      }
+      ClusterState scratch = new ClusterState(base.getClusterName());
+      scratch.setClusterConfig(new ClusterConfig(new org.apache.helix.zookeeper.datamodel.ZNRecord(
+          config.getRecord())));
+      try {
+        ClusterConfigOverrides.apply(scratch, ClusterConfigOverrides.withFocusKey(override, focusKey));
+      } catch (RuntimeException e) {
+        continue; // The run reports a cluster config it cannot apply.
+      }
+      List<String> added = scratch.getClusterConfig().getInstanceCapacityKeys();
+      if (added != null) {
+        keys.addAll(added);
+      }
+    }
+    return keys;
   }
 
   /**

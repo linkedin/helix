@@ -78,7 +78,9 @@ public final class ClusterFolder {
    * Writes the cluster folder. Everything is written to a staging folder inside it first and then
    * swapped in, so a failure part way leaves the existing folder as it was.
    */
-  public static void write(ClusterState state, Path dir) throws IOException {
+  public static void write(ClusterState state, Path folder) throws IOException {
+    // A symlink to a folder: work in its target, so creating and walking it behave like a plain folder.
+    Path dir = Files.isDirectory(folder) ? folder.toRealPath() : folder;
     boolean replace = false;
     boolean created = !Files.exists(dir);
     if (!created) {
@@ -185,7 +187,8 @@ public final class ClusterFolder {
 
   static Mover _mover = (from, to) -> Files.move(from, to);
 
-  public static ClusterState read(Path dir) throws IOException {
+  public static ClusterState read(Path folder) throws IOException {
+    Path dir = Files.isDirectory(folder) ? folder.toRealPath() : folder;
     if (!isClusterFolder(dir)) {
       throw new IOException(dir + " is not a cluster folder (no " + MANIFEST + ")");
     }

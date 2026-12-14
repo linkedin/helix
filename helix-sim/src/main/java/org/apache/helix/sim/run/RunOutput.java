@@ -40,16 +40,27 @@ public class RunOutput {
   public static final String ROUNDS = "rounds.jsonl";
   private final Path _dir;
 
-  /** Starts a run's output; the files an earlier run wrote into the folder are removed first. */
+  /**
+   * Starts a run's output. In a folder an earlier run wrote, its files are removed first; a folder that
+   * holds files with those names but is not a run's (no rounds.jsonl) is refused, so nothing else is lost.
+   */
   public RunOutput(Path dir) throws IOException {
     _dir = dir;
     Files.createDirectories(dir);
+    List<Path> earlier = new ArrayList<>();
     try (java.util.stream.Stream<Path> files = Files.list(dir)) {
       for (Path file : (Iterable<Path>) files::iterator) {
         if (isOutput(file.getFileName().toString()) && Files.isRegularFile(file)) {
-          Files.delete(file);
+          earlier.add(file);
         }
       }
+    }
+    if (!earlier.isEmpty() && !Files.isRegularFile(dir.resolve(ROUNDS))) {
+      throw new IOException(dir + " holds " + earlier.get(0).getFileName() + " but is not a helix-sim run folder "
+          + "(no " + ROUNDS + "); refusing to overwrite it. Use an empty or new folder for -o");
+    }
+    for (Path file : earlier) {
+      Files.delete(file);
     }
     Files.createFile(dir.resolve(ROUNDS));
   }

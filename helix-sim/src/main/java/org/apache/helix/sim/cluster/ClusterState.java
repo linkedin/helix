@@ -387,10 +387,23 @@ public final class ClusterState {
 
   public ClusterState copy() {
     ClusterState copy = new ClusterState(_clusterName);
-    _znodes.forEach((path, record) -> copy._znodes.put(path, new ZNRecord(record)));
+    _znodes.forEach((path, record) -> copy._znodes.put(path, deepCopy(record)));
     copy._baseline = Layouts.copy(_baseline);
     copy._bestPossible = Layouts.copy(_bestPossible);
     copy._manifest = _manifest.copy();
+    return copy;
+  }
+
+  /**
+   * @return a copy of the record that shares no list or map with it: ZNRecord's copy constructor keeps the
+   *         same lists and maps, and code such as ParticipantHistory changes them in place
+   */
+  static ZNRecord deepCopy(ZNRecord record) {
+    ZNRecord copy = new ZNRecord(record);
+    record.getListFields().forEach((key, list) -> copy.setListField(key,
+        list == null ? null : new java.util.ArrayList<>(list)));
+    record.getMapFields().forEach((key, map) -> copy.setMapField(key,
+        map == null ? null : map instanceof TreeMap ? new TreeMap<>(map) : new java.util.LinkedHashMap<>(map)));
     return copy;
   }
 

@@ -425,6 +425,19 @@ public final class StatsCollector {
     stats.put("underReplicated", problems.get("underReplicated").size());
   }
 
+  /** @return serving instances carrying the resource's instance group tag if it has one */
+  private int servingInstances(IdealState idealState, Map<String, NodeStats> nodes) {
+    String tag = idealState.getInstanceGroupTag();
+    int count = 0;
+    for (NodeStats node : nodes.values()) {
+      InstanceConfig config = _state.getInstanceConfig(node.instance);
+      if (node.serving && (tag == null || (config != null && config.containsTag(tag)))) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   /** @return instances in the cluster, live or not, carrying the resource's instance group tag if it has one */
   private int hostingInstances(IdealState idealState, Map<String, Integer> byTag) {
     String tag = idealState.getInstanceGroupTag();
@@ -451,9 +464,15 @@ public final class StatsCollector {
       StateModelDefinition model = _models.get(entry.getValue().getStateModelDefRef());
       String top = topState(resource);
       Set<String> inactive = inactiveStates(resource, model);
-      // As many active replicas as configured, but no more than the instances that could hold the
-      // resource, live or not: replicas lost with dead or disabled instances still count as missing.
-      int wanted = Math.min(entry.getValue().getReplicaCount(liveCount), hostingInstances(entry.getValue(), byTag));
+      // As many active replicas as configured (ANY_LIVEINSTANCE: one per serving instance with the resource's
+      // tag), but no more than the instances that could hold the resource, live or not, so replicas lost
+      // with dead or disabled instances still count as missing; and at least one: a partition no instance
+      // can hold is under-replicated, as it is missing its top state.
+      IdealState idealState = entry.getValue();
+      boolean anyLive = IdealState.IdealStateConstants.ANY_LIVEINSTANCE.name().equals(idealState.getReplicas());
+      int replicas = anyLive ? servingInstances(idealState, nodes) : idealState.getReplicaCount(liveCount);
+      int wanted = !anyLive && replicas <= 0 ? 0
+          : Math.max(1, anyLive ? replicas : Math.min(replicas, hostingInstances(idealState, byTag)));
       Map<String, Map<String, String>> partitions =
           layout == null ? Collections.emptyMap() : layout.getOrDefault(resource, Collections.emptyMap());
       for (String partition : entry.getValue().getPartitionSet()) {

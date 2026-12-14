@@ -37,9 +37,9 @@ import org.apache.helix.sim.util.Json;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 
 /**
- * Converts the single-file snapshots written by the leader-skew investigation
+ * Converts single-file cluster snapshots, an older format that keeps a cluster in one JSON file
  * ({@code clusterConfig}, {@code instanceConfigs}, ..., {@code baseline}, {@code bestPossible},
- * {@code externalView}) into a cluster definition.
+ * {@code externalView}), into a cluster definition.
  */
 public final class LegacySnapshotConverter {
   private static final DateTimeFormatter DATE_TO_STRING =

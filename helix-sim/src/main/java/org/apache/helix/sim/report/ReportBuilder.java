@@ -66,6 +66,9 @@ public final class ReportBuilder {
         + "(see the notes).");
     FIDELITY.put(Manifest.CHANGE_CHECK_UNAVAILABLE, "The copy could not check whether the cluster changed while "
         + "it was copied (helix-rest's ZooKeeper endpoint did not answer).");
+    FIDELITY.put(Manifest.CAPTURED_AT_UNKNOWN, "The source did not say when it was captured, so the simulation "
+        + "starts at the current time: delay windows and maintenance expiries recorded before may have run out. "
+        + "Give the capture time (setup --captured-at) to start from it.");
   }
 
   private ReportBuilder() {

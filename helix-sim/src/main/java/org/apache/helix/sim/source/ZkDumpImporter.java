@@ -186,6 +186,8 @@ public final class ZkDumpImporter {
     manifest.capturedAtMillis = capturedAt != null ? capturedAt : dump.capturedAt;
     if (manifest.capturedAtMillis != null) {
       manifest.capturedAt = Instant.ofEpochMilli(manifest.capturedAtMillis).toString();
+    } else {
+      manifest.addFidelity(Manifest.CAPTURED_AT_UNKNOWN);
     }
     byte[] leader = dump.data.get(root + "CONTROLLER/LEADER");
     ZNRecord leaderRecord = leader == null ? null : record(root + "CONTROLLER/LEADER", leader, unreadable);

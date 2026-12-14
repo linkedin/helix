@@ -68,6 +68,8 @@ public class LocalClusterEngine implements Engine {
   private final List<String> _startNotes = new ArrayList<>();
   /** Controller failures during the start: the controller does not retry them, so round 1 reports them. */
   private final List<String> _startFailures = new ArrayList<>();
+  /** Changes this round made to what the controller watches (configs, participants, its restart). */
+  private int _changes;
 
   @Override
   public String mode() {
@@ -246,6 +248,7 @@ public class LocalClusterEngine implements Engine {
     result.round = round;
     result.notes.addAll(_startNotes);
     _startNotes.clear();
+    _changes = 0;
     long start = System.currentTimeMillis();
     applyConfiguration();
     applyLiveness(result);
@@ -253,6 +256,7 @@ public class LocalClusterEngine implements Engine {
       long previousLeader = _cluster.leaderSession();
       _cluster.startController(_settings.constraintWeights);
       _restartPending = false;
+      _changes++;
       result.notes.add("controller restarted");
       awaitNewLeader(previousLeader, System.currentTimeMillis() + _settings.roundTimeoutMillis);
     }
@@ -265,9 +269,17 @@ public class LocalClusterEngine implements Engine {
     result.passes.put("global", versions[0] != _versions[0] ? 1L : 0L);
     result.passes.put("partial", versions[1] != _versions[1] ? 1L : 0L);
     _versions = versions;
-    result.failures.addAll(_startFailures);
+    List<String> errors = newControllerErrors();
+    // The round changed what the controller watches, so it ran again, and without errors: an event fixed
+    // what failed at the start, as the dry run's round would show.
+    boolean cleanPass = errors.isEmpty() && _changes > 0;
+    if (cleanPass && !_startFailures.isEmpty()) {
+      result.notes.add("the start's controller failure(s) were followed by a clean pass in this round");
+    } else {
+      result.failures.addAll(_startFailures);
+    }
     _startFailures.clear();
-    result.failures.addAll(newControllerErrors());
+    result.failures.addAll(errors);
     for (String failure : result.failures) {
       result.failureCategories.add(failure.startsWith(ISOLATION_SKIPPED) ? "ISOLATION_SKIPPED"
           : failure.contains("CAPACITY") ? "CAPACITY_DEFICIT" : "CONTROLLER_ERROR");
@@ -310,6 +322,7 @@ public class LocalClusterEngine implements Engine {
         }
         _cluster.write(entry.getKey(), record);
         _written.put(entry.getKey(), new ZNRecord(entry.getValue()));
+        _changes++;
       }
     }
     for (String path : new ArrayList<>(_written.keySet())) {
@@ -320,6 +333,7 @@ public class LocalClusterEngine implements Engine {
         }
         _cluster.remove(path);
         _written.remove(path);
+        _changes++;
       }
     }
   }
@@ -331,14 +345,17 @@ public class LocalClusterEngine implements Engine {
     for (String instance : running) {
       if (!desired.containsKey(instance)) {
         _cluster.stopParticipant(instance);
+        _changes++;
       } else if (!Objects.equals(desired.get(instance), _sessions.get(instance))) {
         _cluster.stopParticipant(instance);
         _cluster.startParticipant(instance);
+        _changes++;
       }
     }
     for (String instance : desired.keySet()) {
       if (!running.contains(instance) && _state.getInstanceConfig(instance) != null) {
         _cluster.startParticipant(instance);
+        _changes++;
       }
     }
     _sessions = desired;
@@ -352,8 +369,11 @@ public class LocalClusterEngine implements Engine {
     while (System.currentTimeMillis() < deadline) {
       int pending = _cluster.pendingMessages();
       long[] versions = _cluster.assignmentVersions();
+      // The controller computes WAGED baselines in the background and writes nothing until one is done,
+      // however long it takes: a round is not quiet while one runs.
+      int baselines = baselinesInFlight(readLog(_logOffset));
       String now = pending + "|" + versions[0] + "|" + versions[1] + "|" + _cluster.servedLayout().hashCode();
-      if (!now.equals(fingerprint)) {
+      if (!now.equals(fingerprint) || baselines > 0) {
         fingerprint = now;
         quietSince = System.currentTimeMillis();
       } else if (pending == 0 && System.currentTimeMillis() - quietSince >= _settings.settleQuietMillis) {
@@ -419,6 +439,38 @@ public class LocalClusterEngine implements Engine {
       errors.add("Cannot read controller log: " + e.getMessage());
     }
     return errors;
+  }
+
+  /** @return the controller log from {@code offset} on, or "" when there is none to read */
+  private String readLog(long offset) {
+    Path log = _cluster.controllerLog();
+    if (!Files.exists(log)) {
+      return "";
+    }
+    try (RandomAccessFile file = new RandomAccessFile(log.toFile(), "r")) {
+      long from = file.length() < offset ? 0 : offset;
+      file.seek(from);
+      byte[] bytes = new byte[(int) (file.length() - from)];
+      file.readFully(bytes);
+      return new String(bytes, StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      return "";
+    }
+  }
+
+  /** @return WAGED baseline passes the log shows started but not yet finished (completed or failed) */
+  static int baselinesInFlight(String log) {
+    return count(log, "Start calculating the new baseline.")
+        - count(log, "Global baseline calculation completed")
+        - count(log, "Failed to calculate baseline assignment");
+  }
+
+  private static int count(String text, String marker) {
+    int count = 0;
+    for (int at = text.indexOf(marker); at >= 0; at = text.indexOf(marker, at + marker.length())) {
+      count++;
+    }
+    return count;
   }
 
   /** @return the rebalance failures in controller log text, one per log record, at most 5 */

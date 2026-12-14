@@ -24,6 +24,7 @@ import java.util.Map;
 
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.model.ClusterConfig;
+import org.apache.helix.model.MaintenanceSignal;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.ResourceConfig;
 import org.apache.helix.sim.TestClusters;
@@ -330,6 +331,103 @@ public class TestDryRunEngine {
     StateOps.setOperation(state, "node_00", InstanceConstants.InstanceOperation.ENABLE,
         InstanceConstants.InstanceOperationSource.ADMIN);
     Assert.assertTrue(state.getInstanceConfig("node_00").getInstanceEnabled());
+  }
+
+  @Test
+  public void testMaxPartitionsPerInstanceMaintenance() throws Exception {
+    // WAGED treats the limit as a hard constraint; other rebalancers do not, so production stops them with
+    // maintenance mode. 24 DelayedAuto replicas on 6 instances: 4 each, and 6 each once two are gone.
+    ClusterState state = SpecSource.build(TestClusters.rebalancerSpec("TEST_MAX_PARTITIONS", 6, false,
+        TestClusters.map("name", "auto", "partitions", 12, "replicas", 2, "rebalancer", "delayed-auto")));
+    ClusterConfig config = state.getClusterConfig();
+    config.setMaxPartitionsPerInstance(4);
+    state.setClusterConfig(config);
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, new EngineSettings());
+      List<String> instances = engine.state().getInstanceNames();
+      StateOps.kill(engine.state(), instances.get(0));
+      StateOps.kill(engine.state(), instances.get(1));
+      RoundResult round = engine.runRound(1);
+      Assert.assertTrue(round.maintenance, round.notes.toString());
+      Assert.assertEquals(new MaintenanceSignal(engine.state().get(StateOps.MAINTENANCE_PATH)).getAutoTriggerReason(),
+          MaintenanceSignal.AutoTriggerReason.MAX_PARTITION_PER_INSTANCE_EXCEEDED);
+      // With room for every replica again, the controller leaves maintenance mode by itself.
+      ClusterConfig raised = engine.state().getClusterConfig();
+      raised.setMaxPartitionsPerInstance(100);
+      engine.state().setClusterConfig(raised);
+      Assert.assertFalse(engine.runRound(2).maintenance);
+    }
+  }
+
+  @Test
+  public void testForcedPassMapsStatesAsProduction() throws Exception {
+    // Within the delay window a disabled instance stays active for WAGED, which keeps it in the assignment;
+    // the state mapping production applies afterwards gives it no top state.
+    ClusterState state = cluster(true);
+    EngineSettings settings = new EngineSettings();
+    settings.pass = EngineSettings.Pass.PARTIAL;
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, settings);
+      String disabled = "node_00";
+      Assert.assertTrue(engine.state().getServedLayout().values().stream().flatMap(p -> p.values().stream())
+          .anyMatch(r -> "MASTER".equals(r.get(disabled))));
+      StateOps.setOperation(engine.state(), disabled, org.apache.helix.constants.InstanceConstants.InstanceOperation.DISABLE);
+      RoundResult result = engine.runRound(1);
+      Assert.assertTrue(result.failures.isEmpty(), result.failures.toString());
+      Assert.assertTrue(engine.state().getBestPossible().values().stream().flatMap(p -> p.values().stream())
+          .anyMatch(r -> "MASTER".equals(r.get(disabled))), "WAGED keeps the disabled instance in the window");
+      Assert.assertFalse(engine.state().getServedLayout().values().stream().flatMap(p -> p.values().stream())
+          .anyMatch(r -> "MASTER".equals(r.get(disabled))), "served with no top state on the disabled instance");
+    }
+  }
+
+  @Test
+  public void testForcedPassKeepsResourcesIsolationSkipped() throws Exception {
+    ClusterState state = isolationCluster();
+    EngineSettings settings = new EngineSettings();
+    settings.pass = EngineSettings.Pass.GLOBAL;
+    try (DryRunEngine engine = new DryRunEngine()) {
+      engine.start(state, settings);
+      Map<String, Map<String, String>> before = engine.state().getBaseline().get("dbA");
+      makeDbAHeavy(engine);
+      RoundResult result = engine.runRound(1);
+      Assert.assertTrue(result.failureCategories.contains("ISOLATION_SKIPPED"), result.failures.toString());
+      // The skipped resource keeps its previous assignment in the saved baseline, as in production.
+      Assert.assertEquals(engine.state().getBaseline().get("dbA"), before);
+    }
+  }
+
+  private static ClusterState isolationCluster() throws Exception {
+    Map<String, Object> spec = TestClusters.spec("TEST_ISOLATION", 6, 1, 6, false);
+    spec.put("instances", java.util.Arrays.asList(
+        TestClusters.map("count", 3, "prefix", "a", "zones", 3, "tags", java.util.Collections.singletonList("A")),
+        TestClusters.map("count", 3, "prefix", "b", "zones", 3, "tags", java.util.Collections.singletonList("B"))));
+    Map<String, Object> weights = TestClusters.map("CU", 100, "DISK", 100, "PARTCOUNT", 1);
+    spec.put("resources", java.util.Arrays.asList(
+        TestClusters.map("name", "dbA", "partitions", 6, "replicas", 3, "tag", "A", "weights", weights),
+        TestClusters.map("name", "dbB", "partitions", 6, "replicas", 3, "tag", "B", "weights", weights)));
+    ClusterState state = SpecSource.build(spec);
+    ClusterConfig config = state.getClusterConfig();
+    config.setWagedInstanceTagIsolationEnabled(true);
+    state.setClusterConfig(config);
+    return state;
+  }
+
+  /** dbA needs 18 x 2000 CU on 3 instances of 10000: over capacity, so isolation skips it. */
+  private static void makeDbAHeavy(DryRunEngine engine) {
+    ResourceConfig dbA = new ResourceConfig(engine.state().get(ClusterState.resourceConfigPath("dbA")));
+    Map<String, Map<String, Integer>> heavy = new java.util.TreeMap<>();
+    Map<String, Integer> weight = new java.util.TreeMap<>();
+    weight.put("CU", 2000);
+    weight.put("DISK", 100);
+    weight.put("PARTCOUNT", 1);
+    heavy.put(ResourceConfig.DEFAULT_PARTITION_KEY, weight);
+    try {
+      dbA.setPartitionCapacityMap(heavy);
+    } catch (java.io.IOException e) {
+      throw new IllegalStateException(e);
+    }
+    engine.state().put(ClusterState.resourceConfigPath("dbA"), dbA.getRecord());
   }
 
   @Test

@@ -21,6 +21,7 @@ package org.apache.helix.sim.engine.dryrun;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -32,8 +33,10 @@ import java.util.stream.Collectors;
 
 import org.apache.helix.HelixConstants;
 import org.apache.helix.HelixRebalanceException;
+import org.apache.helix.controller.common.PartitionStateMap;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.pipeline.Stage;
+import org.apache.helix.controller.rebalancer.DelayedAutoRebalancer;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
 import org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterModel;
@@ -44,9 +47,10 @@ import org.apache.helix.controller.stages.BestPossibleStateOutput;
 import org.apache.helix.controller.stages.ClusterEvent;
 import org.apache.helix.controller.stages.ClusterEventType;
 import org.apache.helix.controller.stages.CurrentStateComputationStage;
+import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.controller.stages.ResourceComputationStage;
-import org.apache.helix.controller.common.PartitionStateMap;
 import org.apache.helix.manager.zk.ZKHelixDataAccessor;
+import org.apache.helix.model.BuiltInStateModelDefinitions;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.LiveInstance;
@@ -56,13 +60,13 @@ import org.apache.helix.model.Resource;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.monitoring.metrics.WagedRebalancerMetricCollector;
 import org.apache.helix.monitoring.metrics.model.CountMetric;
-import org.apache.helix.util.RebalanceUtil;
 import org.apache.helix.sim.cluster.ClusterState;
 import org.apache.helix.sim.cluster.Layouts;
 import org.apache.helix.sim.engine.Engine;
 import org.apache.helix.sim.engine.EngineSettings;
 import org.apache.helix.sim.engine.RoundResult;
 import org.apache.helix.sim.engine.StateOps;
+import org.apache.helix.util.RebalanceUtil;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 
 /**
@@ -334,7 +338,68 @@ public class DryRunEngine implements Engine {
       _state.put(StateOps.MAINTENANCE_PATH, signal.getRecord());
       result.notes.add("controller entered maintenance mode");
     }
+    checkMaxPartitionsPerInstance(layout, result);
     return layout;
+  }
+
+  /**
+   * MAX_PARTITIONS_PER_INSTANCE, as production checks it: IntermediateStateCalcStage puts the cluster into
+   * maintenance mode when an instance would hold more replicas (DROPPED and task resources aside), and
+   * MaintenanceRecoveryStage takes it out once none does. The dry run has no throttling, so the round's
+   * layout stands for the intermediate state.
+   */
+  private void checkMaxPartitionsPerInstance(Map<String, Map<String, Map<String, String>>> layout,
+      RoundResult result) {
+    int max = _state.getClusterConfig().getMaxPartitionsPerInstance();
+    if (max <= 0) {
+      return;
+    }
+    List<String> over = overPartitionLimit(layout, _state, max);
+    if (!StateOps.isMaintenance(_state)) {
+      if (!over.isEmpty()) {
+        MaintenanceSignal signal = new MaintenanceSignal("maintenance");
+        signal.setReason("Entered automatically: " + describe(over) + " would hold more than " + max
+            + " replicas (MAX_PARTITIONS_PER_INSTANCE)");
+        signal.setTriggeringEntity(MaintenanceSignal.TriggeringEntity.CONTROLLER);
+        signal.setAutoTriggerReason(MaintenanceSignal.AutoTriggerReason.MAX_PARTITION_PER_INSTANCE_EXCEEDED);
+        signal.setTimestamp(System.currentTimeMillis());
+        _state.put(StateOps.MAINTENANCE_PATH, signal.getRecord());
+        result.notes.add("controller entered maintenance mode: " + describe(over) + " over "
+            + "MAX_PARTITIONS_PER_INSTANCE " + max);
+      }
+      return;
+    }
+    MaintenanceSignal signal = new MaintenanceSignal(_state.get(StateOps.MAINTENANCE_PATH));
+    if (over.isEmpty() && signal.getTriggeringEntity() == MaintenanceSignal.TriggeringEntity.CONTROLLER
+        && signal.getAutoTriggerReason() == MaintenanceSignal.AutoTriggerReason.MAX_PARTITION_PER_INSTANCE_EXCEEDED) {
+      _state.remove(StateOps.MAINTENANCE_PATH);
+      result.notes.add("controller left maintenance mode automatically: no instance over "
+          + "MAX_PARTITIONS_PER_INSTANCE " + max);
+    }
+  }
+
+  /** @return instances holding more than {@code max} replicas in the layout, DROPPED and task resources aside */
+  static List<String> overPartitionLimit(Map<String, Map<String, Map<String, String>>> layout, ClusterState state,
+      int max) {
+    Map<String, Integer> counts = new TreeMap<>();
+    layout.forEach((resource, partitions) -> {
+      IdealState idealState = state.getIdealStates().get(resource);
+      if (idealState != null && BuiltInStateModelDefinitions.Task.name().equals(idealState.getStateModelDefRef())) {
+        return;
+      }
+      partitions.values().forEach(replicas -> replicas.forEach((instance, replicaState) -> {
+        if (!"DROPPED".equals(replicaState)) {
+          counts.merge(instance, 1, Integer::sum);
+        }
+      }));
+    });
+    List<String> over = new ArrayList<>();
+    counts.forEach((instance, count) -> {
+      if (count > max) {
+        over.add(instance);
+      }
+    });
+    return over;
   }
 
   /**
@@ -371,6 +436,7 @@ public class DryRunEngine implements Engine {
     ClusterEvent event = new ClusterEvent(_state.getClusterName(), ClusterEventType.Unknown);
     event.addAttribute(AttributeName.ControllerDataProvider.name(), _provider);
     run(event, new ResourceComputationStage());
+    run(event, new CurrentStateComputationStage());
     Map<String, Resource> all = event.getAttribute(AttributeName.RESOURCES_TO_REBALANCE.name());
     Set<String> waged = _state.getWagedIdealStates().keySet();
     if (waged.isEmpty()) {
@@ -403,7 +469,9 @@ public class DryRunEngine implements Engine {
     }
     Map<String, ResourceAssignment> assignment;
     try {
-      assignment = WagedRebalanceUtil.calculateAssignment(model, _algorithm);
+      // As production does: a resource tag isolation skips keeps its previous assignment.
+      assignment = WagedRebalanceUtil.calculateAssignment(model, _algorithm,
+          _settings.pass == EngineSettings.Pass.PARTIAL ? best : baseline);
     } catch (HelixRebalanceException e) {
       result.failures.add(e.getFailureType() + "/" + e.getFailureCategory() + ": " + e.getMessage());
       result.failureCategories.add(String.valueOf(e.getFailureCategory()));
@@ -419,8 +487,47 @@ public class DryRunEngine implements Engine {
     _rebalancer.getStore().persistBestPossibleAssignment(assignment);
     // A forced pass runs WAGED only; the other resources keep their replicas.
     Map<String, Map<String, Map<String, String>>> next = Layouts.copy(served);
-    next.putAll(Layouts.copy(layout));
+    next.putAll(mapStates(assignment, resources, event.getAttribute(AttributeName.CURRENT_STATE.name())));
     return next;
+  }
+
+  /**
+   * @return the states WAGED's assignment serves, mapped as WagedRebalancer does: preference lists in
+   *         state priority order, then the DelayedAutoRebalancer state mapping against the current
+   *         states (so a disabled instance, for example, keeps no top state)
+   */
+  private Map<String, Map<String, Map<String, String>>> mapStates(Map<String, ResourceAssignment> assignment,
+      Map<String, Resource> resources, CurrentStateOutput currentStates) {
+    DelayedAutoRebalancer mapping = new DelayedAutoRebalancer();
+    Map<String, Map<String, Map<String, String>>> layout = new TreeMap<>();
+    assignment.forEach((name, resourceAssignment) -> {
+      IdealState current = _provider.getIdealState(name);
+      Resource resource = resources.get(name);
+      if (current == null || resource == null) {
+        return;
+      }
+      Map<String, Integer> priority =
+          _provider.getStateModelDef(current.getStateModelDefRef()).getStatePriorityMap();
+      IdealState idealState = new IdealState(name);
+      idealState.getRecord().setSimpleFields(current.getRecord().getSimpleFields());
+      for (Partition partition : resourceAssignment.getMappedPartitions()) {
+        Map<String, String> replicas = resourceAssignment.getReplicaMap(partition);
+        List<String> nodes = new ArrayList<>(replicas.keySet());
+        nodes.sort(Comparator.comparing((String node) -> priority.getOrDefault(replicas.get(node), Integer.MAX_VALUE))
+            .thenComparing(Comparator.naturalOrder()));
+        idealState.setPreferenceList(partition.getPartitionName(), nodes);
+      }
+      ResourceAssignment mapped =
+          mapping.computeBestPossiblePartitionState(_provider, idealState, resource, currentStates);
+      Map<String, Map<String, String>> partitions = new TreeMap<>();
+      for (Partition partition : mapped.getMappedPartitions()) {
+        Map<String, String> replicas = new TreeMap<>(mapped.getReplicaMap(partition));
+        replicas.values().removeIf("DROPPED"::equals);
+        partitions.put(partition.getPartitionName(), replicas);
+      }
+      layout.put(name, partitions);
+    });
+    return layout;
   }
 
   /** Global passes use every assignable node, unless the settings restrict them to enabled-live nodes. */

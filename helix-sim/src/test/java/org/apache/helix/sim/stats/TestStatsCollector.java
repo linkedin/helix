@@ -247,6 +247,40 @@ public class TestStatsCollector {
   }
 
   @Test
+  public void testAnyLiveInstanceWantsOnlyServingInstances() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_ANY_LIVE");
+    IdealState any = new IdealState("any");
+    any.setRebalanceMode(IdealState.RebalanceMode.FULL_AUTO);
+    any.setStateModelDefRef("OnlineOffline");
+    any.setReplicas(IdealState.IdealStateConstants.ANY_LIVEINSTANCE.name());
+    any.setNumPartitions(1);
+    any.setPreferenceList("any_0", new java.util.ArrayList<>());
+    state.put(ClusterState.idealStatePath("any"), any.getRecord());
+    InstanceConfig disabled = state.getInstanceConfig("n3");
+    disabled.setInstanceOperation(org.apache.helix.constants.InstanceConstants.InstanceOperation.DISABLE);
+    state.putInstanceConfig(disabled);
+    Map<String, Map<String, Map<String, String>>> layout = layout();
+    for (String instance : new String[] {"n0", "n1", "n2"}) {
+      TestClusters.place(layout, "any", "any_0", instance, "ONLINE");
+    }
+    // n3 is live but disabled: an ONLINE replica on each of the three serving instances is all Helix wants.
+    Assert.assertEquals(statsOf(state, layout).get("underReplicated"), 0);
+  }
+
+  @Test
+  public void testATagNoInstanceCarriesIsUnderReplicated() throws Exception {
+    ClusterState state = TestClusters.tiny("TEST_NO_TAGGED");
+    IdealState db = state.getIdealStates().get("db");
+    db.setInstanceGroupTag("NOT_ON_ANY_INSTANCE");
+    state.put(ClusterState.idealStatePath("db"), db.getRecord());
+    Map<String, Map<String, Map<String, String>>> layout = layout();
+    layout.remove("db");
+    Map<String, Object> stats = statsOf(state, layout);
+    Assert.assertEquals(stats.get("missingTopState"), 3);
+    Assert.assertEquals(stats.get("underReplicated"), 3);
+  }
+
+  @Test
   public void testNoReplicasWantedIsNotUnderReplicated() throws Exception {
     ClusterState state = TestClusters.tiny("TEST_ZERO_REPLICAS");
     IdealState semi = state.getIdealStates().get("semi");

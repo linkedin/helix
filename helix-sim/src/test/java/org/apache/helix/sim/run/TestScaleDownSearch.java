@@ -750,6 +750,8 @@ public class TestScaleDownSearch {
     Assert.assertEquals(ok.search.get("strategy"), "list");
     Assert.assertEquals(ok.search.get("servingInstances"), 12);
     Assert.assertEquals(ok.search.get("listedInstances"), 1);
+    // Per zone before the removal: every serving instance, not just the listed one.
+    Assert.assertEquals(ok.search.get("servingPerZoneBefore"), TestClusters.map("z00", 4, "z01", 4, "z02", 4));
 
     ClusterState blocked = SpecSource.build(spec("TEST_DRAIN"));
     String resource = "db0";
@@ -1084,6 +1086,109 @@ public class TestScaleDownSearch {
       Assert.assertTrue(expected.getMessage().startsWith("search.feasibleIf reads overCapacityInstance.added"),
           expected.getMessage());
     }
+  }
+
+  @Test
+  public void testZoneWideOrdersIgnoreTagGroups() {
+    // Group A has one instance in each of z1 and z2, group B one in z1 and two in z2. Interleaving the
+    // groups would alternate zones; mz-single empties z2 (the largest) first, then z1.
+    Map<String, NodeStats> nodes = new LinkedHashMap<>();
+    Map<String, String> groups = new LinkedHashMap<>();
+    String[][] instances = {{"a0", "z1", "A"}, {"a1", "z2", "A"}, {"b0", "z1", "B"}, {"b1", "z2", "B"}, {"b2", "z2", "B"}};
+    for (String[] spec : instances) {
+      NodeStats node = new NodeStats();
+      node.instance = spec[0];
+      node.zone = spec[1];
+      node.serving = true;
+      node.assignable = true;
+      node.capacity.put("CU", 100);
+      node.allLoad.put("CU", 50L);
+      nodes.put(spec[0], node);
+      groups.put(spec[0], spec[2]);
+    }
+    for (RemovalOrder.Strategy strategy : new RemovalOrder.Strategy[] {RemovalOrder.Strategy.MZ_SINGLE,
+        RemovalOrder.Strategy.MZ_FLATTEN}) {
+      List<String> withGroups = RemovalOrder.order(strategy, nodes.keySet(), nodes, "CU", new Random(1),
+          Collections.emptyList(), groups);
+      Assert.assertEquals(withGroups, RemovalOrder.order(strategy, nodes.keySet(), nodes, "CU", new Random(1)),
+          strategy.label());
+    }
+    List<String> single = RemovalOrder.order(RemovalOrder.Strategy.MZ_SINGLE, nodes.keySet(), nodes, "CU",
+        new Random(1), Collections.emptyList(), groups);
+    Assert.assertEquals(single.stream().map(i -> nodes.get(i).zone).collect(java.util.stream.Collectors.toList()),
+        Arrays.asList("z2", "z2", "z2", "z1", "z1"), single.toString());
+  }
+
+  @Test
+  public void testSearchInputsThatCannotGiveAnAnswer() throws Exception {
+    // A scaleCapacity key the cluster does not have would resize nothing.
+    Runner.VariantResult typo = run(SpecSource.build(spec("TEST_SCALE_TYPO")), scenario(String.join("\n",
+        "name: typo",
+        "search: {removeNodes: {strategy: mz-balanced}}",
+        "variants:",
+        "  resized: {scaleCapacity: {key: Cu, factor: 1.2}}")), Files.createTempDirectory("helix-sim-typo")).get("resized");
+    Assert.assertEquals(typo.verdict.status, Verdict.Status.ERROR, typo.verdict.toString());
+    Assert.assertTrue(typo.verdict.reason.contains("scaleCapacity key Cu"), typo.verdict.reason);
+    // In maintenance mode the controller moves nothing, so every removal would look infeasible.
+    ClusterState held = SpecSource.build(spec("TEST_SEARCH_MAINTENANCE"));
+    org.apache.helix.model.MaintenanceSignal signal = new org.apache.helix.model.MaintenanceSignal("maintenance");
+    signal.setReason("an operator's maintenance");
+    held.put(org.apache.helix.sim.engine.StateOps.MAINTENANCE_PATH, signal.getRecord());
+    Runner.VariantResult result = run(held, scenario(String.join("\n",
+        "name: held",
+        "search: {removeNodes: {strategy: mz-balanced}}",
+        "variants:",
+        "  plan: {}")), Files.createTempDirectory("helix-sim-held")).get("plan");
+    Assert.assertEquals(result.verdict.status, Verdict.Status.ERROR, result.verdict.toString());
+    Assert.assertTrue(result.verdict.reason.contains("maintenance mode (an operator's maintenance)"),
+        result.verdict.reason);
+  }
+
+  @Test
+  public void testFeasibleIfReadsWhatAProbeReportsWhenJudged() throws Exception {
+    ClusterState state = SpecSource.build(spec("TEST_PROBE_STATS"));
+    // search.k is added to a probe after it is judged: a condition on it would never hold.
+    try {
+      run(state, scenario(String.join("\n",
+          "name: k",
+          "search: {removeNodes: {strategy: mz-balanced}, feasibleIf: \"search.k < 3\"}",
+          "variants:",
+          "  plan: {}")), Files.createTempDirectory("helix-sim-k"));
+      Assert.fail("a condition on search.k was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("search.feasibleIf reads search.k"), expected.getMessage());
+    }
+    // evacuation.rounds is there only when a probe evacuated: the probe that removes nothing warns.
+    ByteArrayOutputStream console = new ByteArrayOutputStream();
+    Runner runner = new Runner(scenario(String.join("\n",
+        "name: evacuation-rounds",
+        "search: {removeNodes: {strategy: mz-balanced, max: 1}, feasibleIf: \"rebalanceFailures == 0 and "
+            + "evacuation.rounds < 50\"}",
+        "variants:",
+        "  plan: {}")), new RunOutput(Files.createTempDirectory("helix-sim-warn")),
+        new PrintStream(console, true, "UTF-8"), DryRunEngine::new, "CU");
+    runner.run(state, 1);
+    Assert.assertTrue(console.toString("UTF-8").contains("warning: feasibleIf reads evacuation.rounds, which the "
+        + "probe removing 0 did not report"), console.toString("UTF-8"));
+  }
+
+  @Test
+  public void testZoneChecksTakeEveryInstanceOfTheZone() {
+    Map<String, NodeStats> nodes = new LinkedHashMap<>();
+    String[][] instances = {{"a", "z1", "true"}, {"b", "z1", "false"}, {"c", "z2", "true"}, {"d", "z3", "false"}};
+    for (String[] spec : instances) {
+      NodeStats node = new NodeStats();
+      node.instance = spec[0];
+      node.zone = spec[1];
+      node.serving = Boolean.parseBoolean(spec[2]);
+      node.capacity.put("CU", spec[0].equals("a") ? 100 : 50);
+      nodes.put(spec[0], node);
+    }
+    // b is down or disabled: it goes with its zone. z3 has no serving instance, so nothing to check there.
+    Map<String, List<String>> every = ScaleDownSearch.zonesToLose(nodes, "every", "CU");
+    Assert.assertEquals(every.get("z1"), Arrays.asList("a", "b"));
+    Assert.assertEquals(every.keySet(), new HashSet<>(Arrays.asList("z1", "z2")));
+    Assert.assertEquals(ScaleDownSearch.zonesToLose(nodes, "largest", "CU").keySet(), Collections.singleton("z1"));
   }
 
   @Test

@@ -143,6 +143,25 @@ public class TestScenarioRun {
   }
 
   @Test
+  public void testCliKeepsTheEarlierRunWhenTheScenarioIsWrong() throws Exception {
+    Path work = Files.createTempDirectory("helix-sim-cli-keep");
+    Path clusterDir = work.resolve("cluster");
+    ClusterFolder.write(SpecSource.build(TestClusters.spec("TEST_CLI_KEEP", 6, 1, 6, false)), clusterDir);
+    Path good = work.resolve("good.yaml");
+    Files.write(good, String.join("\n", "name: good", "variants: {prod: {}}", "exit: {maxRounds: 1}")
+        .getBytes(StandardCharsets.UTF_8));
+    Path runDir = work.resolve("run");
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    SimCli cli = new SimCli(new PrintStream(out, true, "UTF-8"), System.err);
+    Assert.assertEquals(cli.execute(new String[]{"run", clusterDir.toString(), "--scenario", good.toString(),
+        "-o", runDir.toString()}), 0, out.toString("UTF-8"));
+    byte[] before = Files.readAllBytes(runDir.resolve("run.json"));
+    Assert.assertEquals(cli.execute(new String[]{"run", clusterDir.toString(), "--scenario", good.toString(),
+        "-o", runDir.toString(), "--fail-if", "violations.capcity > 0"}), 2, out.toString("UTF-8"));
+    Assert.assertEquals(Files.readAllBytes(runDir.resolve("run.json")), before, "the earlier run is untouched");
+  }
+
+  @Test
   public void testCliRejectsTyposBeforeRunning() throws Exception {
     Path work = Files.createTempDirectory("helix-sim-cli-typos");
     Path clusterDir = work.resolve("cluster");
@@ -363,6 +382,51 @@ public class TestScenarioRun {
     Assert.assertEquals(result.verdict.status, Verdict.Status.PASS, result.verdict.toString());
     Assert.assertTrue(console.toString("UTF-8").contains("warning: no round reported drift.baseline"),
         console.toString("UTF-8"));
+  }
+
+  @Test
+  public void testCheckKnowsAddedKeysAndFileNames() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_CHECK", 6, 1, 6, false));
+    // A variant adds the capacity key NET: a condition on it is valid; one on a key nothing adds is not.
+    Scenario added = ScenarioLoader.fromMap(new Yaml().load(String.join("\n", "name: net",
+        "variants: {net: {clusterConfig: {instanceCapacityKeys: [CU, DISK, PARTCOUNT, NET]}}}",
+        "exit: {failIf: \"maxUtil.all.NET > 99\", maxRounds: 2}")));
+    Runner.check(added, state, "CU");
+    added.exit.failIf = Condition.parse("maxUtil.all.NETWORK > 99");
+    try {
+      Runner.check(added, state, "CU");
+      Assert.fail("a key nothing adds was accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().startsWith("exit.failIf reads maxUtil.all.NETWORK"),
+          expected.getMessage());
+    }
+    // ts:x4 and ts_x4 would write the same node CSV files.
+    Scenario clash = ScenarioLoader.fromMap(new Yaml().load(String.join("\n", "name: clash",
+        "variants: {\"ts:x4\": {}, ts_x4: {}}", "exit: {maxRounds: 2}")));
+    try {
+      Runner.check(clash, state, "CU");
+      Assert.fail("variants writing the same files were accepted");
+    } catch (IllegalArgumentException expected) {
+      Assert.assertTrue(expected.getMessage().contains("would write the same files"), expected.getMessage());
+    }
+  }
+
+  @Test
+  public void testRunOutputLeavesOtherFoldersAlone() throws Exception {
+    Path dir = Files.createTempDirectory("helix-sim-not-a-run");
+    Files.write(dir.resolve("report.md"), "mine".getBytes(StandardCharsets.UTF_8));
+    try {
+      new RunOutput(dir);
+      Assert.fail("a folder that is not a run was overwritten");
+    } catch (java.io.IOException expected) {
+      Assert.assertTrue(expected.getMessage().contains("not a helix-sim run folder"), expected.getMessage());
+    }
+    Assert.assertEquals(new String(Files.readAllBytes(dir.resolve("report.md")), StandardCharsets.UTF_8), "mine");
+    // A folder with nothing a run writes is fine.
+    Path other = Files.createTempDirectory("helix-sim-other-files");
+    Files.write(other.resolve("notes.txt"), "mine".getBytes(StandardCharsets.UTF_8));
+    new RunOutput(other);
+    Assert.assertTrue(Files.exists(other.resolve("notes.txt")));
   }
 
   @Test

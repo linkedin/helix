@@ -57,6 +57,11 @@ public class Manifest {
   public static final String UNMERGED_BUCKETS = "buckets=missing";
   /** Fidelity flag: znodes the source holds could not be read as Helix records and were skipped. */
   public static final String UNREADABLE_ZNODES = "znodes=unreadable";
+  /**
+   * Fidelity flag: the source did not say when it was captured, so the simulation starts at the current
+   * time, and delay windows and maintenance expiries recorded long before may already have run out.
+   */
+  public static final String CAPTURED_AT_UNKNOWN = "capturedAt=unknown";
 
   public int format = FORMAT;
   public String cluster;

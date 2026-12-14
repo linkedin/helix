@@ -177,11 +177,16 @@ sequenceDiagram
   The controller compares recorded times with the wall clock, so the engine moves the recorded offline
   times, enable times, maintenance expiries and the last on-demand rebalance time forward by the wall
   time that passes, and back by each `advanceClock`.
-- **Maintenance.** The controller enters maintenance mode by itself as in production. Leaving it
-  mirrors `MaintenanceRecoveryStage` (which needs a connected manager): once few enough instances are
-  unable to take replicas and `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT` is set.
+- **Maintenance.** The controller enters maintenance mode by itself as in production: too many instances
+  unable to take replicas, or an instance over `MAX_PARTITIONS_PER_INSTANCE` (checked on the round's
+  layout, which stands for the intermediate state since nothing is throttled). Leaving it mirrors
+  `MaintenanceRecoveryStage` (which needs a connected manager): once few enough instances are unable to
+  take replicas and `NUM_OFFLINE_INSTANCES_FOR_AUTO_EXIT` is set, or once no instance is over the limit.
 - **Forced passes.** `settings.pass: partial | global | cold` runs one WAGED pass directly on the
-  cluster model, which is how the `rca` probes work. Other resources keep their replicas.
+  cluster model, which is how the `rca` probes work. Like the controller, it keeps the previous
+  assignment of resources tag isolation skips, and serves the result through `WagedRebalancer`'s state
+  mapping (preference lists by state priority, then `DelayedAutoRebalancer`). Other resources keep their
+  replicas.
 - **A round runs the stages up to best possible**, and the best possible is served at once: no
   intermediate states, throttling or messages, so rounds are not production time. Rebalancers that hand
   over in steps (add a replica, move the top state, then drop the old replica) take several rounds to
@@ -202,12 +207,14 @@ sequenceDiagram
   starts in-process participants whose state model completes every transition after a configurable
   latency. They register it for every state model and factory name the resources use, including
   resources added during the run. Round 1 notes when the start differs from the copy, and counts a
-  rebalance that failed during the start (the controller does not retry it by itself).
+  rebalance that failed during the start (the controller does not retry it by itself) unless round 1
+  changes the cluster and the controller's pass then succeeds.
 - Constraint weights reach the controller the production way: a generated
   `soft-constraint-weight.properties` at the front of its classpath. A weight change restarts it.
 - Each round writes the changed configuration, starts or stops participants to match liveness, then
-  waits until the cluster is quiet: no pending messages, and current states and assignments unchanged
-  for the settle window (or `roundTimeout`).
+  waits until the cluster is quiet: no pending messages, no WAGED baseline pass running (the controller
+  logs when each starts and ends), and current states and assignments unchanged for the settle window (or
+  `roundTimeout`).
 - Time-based settings (delay window, rebalance timer) are divided by `timeCompression` (default 3600,
   so one hour takes one second). `advanceClock` waits the compressed time.
 - `up` starts the same cluster and keeps it running, for helix-rest or helix-front.

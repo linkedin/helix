@@ -34,29 +34,38 @@ import java.util.TreeSet;
  * cluster.
  */
 public final class StatNames {
-  /** Stats of every round; a scale-down probe reports them too. */
-  public static final List<String> ROUND = Collections.unmodifiableList(Arrays.asList(
+  /** What the stats collector reports, for a round and for a scale-down probe alike. */
+  public static final List<String> COLLECTOR = Collections.unmodifiableList(Arrays.asList(
       "nodes.serving", "nodes.total", "capacity.<key>", "load.top.<key>", "load.all.<key>", "required.all.<key>",
       "util.top.<key>", "util.all.<key>", "util.required.<key>", "exposure.<key>", "skew.top.<key>",
       "skew.all.<key>", "cv.top.<key>", "cv.all.<key>", "maxUtil.top.<key>", "maxUtil.all.<key>", "skew.topCount",
       "skew.replicaCount", "floor.top.<key>", "peak.top.<key>", "drift.baseline", "yardstick.targetKey",
       "yardstick.misrated", "yardstick.misratedShare", "violations.capacity", "missingTopState", "underReplicated",
-      "moves.replicas", "moves.topState", "moves.kept", "moves.roleSwap", "moves.toNonHolder", "moves.cumulative",
-      "round", "passes.global", "passes.partial", "rebalanceFailures", "maintenance", "time.roundMs",
-      "simTime.hours"));
+      "moves.replicas", "moves.topState", "moves.kept", "moves.roleSwap", "moves.toNonHolder"));
 
-  /** Stats only a scale-down probe reports. */
-  public static final List<String> SEARCH = Collections.unmodifiableList(Arrays.asList(
-      "search.k", "search.feasible", "rounds", "passes.overwrite", "capacity.resized.<key>",
-      "inflight.maxUtil.all.<key>", "inflight.peak.<key>", "zoneLoss.checked", "zoneOutage.checked",
-      "outage.maxUtil.top.<key>", "outage.passes.overwrite", "outage.maintenance", "outage.missingTopState",
-      "outage.rebalanceFailures", "evacuationStuck", "evacuation.drainBlockers", "evacuation.rounds",
-      "evacuation.batches", "evacuation.batchSize", "evacuation.operatorPlacedReplicas",
-      "evacuation.waitedForDelayWindow", "evacuation.waitingOnDownInstances", "evacuation.maintenance",
-      "unplacedReplicas", "overCapacityInstances", "zoneConflicts", "replicasOnNonServing", "belowMinActive",
-      "noLiveReplica", "zones.serving", "unplacedReplicas.added", "overCapacityInstances.added",
-      "zoneConflicts.added", "belowMinActive.added", "noLiveReplica.added", "underReplicated.added",
-      "missingTopState.added"));
+  /** Stats of every round: the collector's and the runner's ({@code until} and {@code failIf}). */
+  public static final List<String> ROUND = concat(COLLECTOR, Arrays.asList(
+      "moves.cumulative", "round", "passes.global", "passes.partial", "rebalanceFailures", "maintenance",
+      "time.roundMs", "simTime.hours"));
+
+  /**
+   * Stats of a scale-down probe when {@code feasibleIf} judges it: the collector's and the probe's own.
+   * The evacuation stats are there when the probe evacuated, {@code evacuation.drainBlockers} when it got
+   * stuck. Stats added after the judgement ({@code search.k}, {@code capacity.resized.<key>}, the outage
+   * summary) are not.
+   */
+  public static final List<String> PROBE = concat(COLLECTOR, Arrays.asList(
+      "rebalanceFailures", "passes.global", "passes.partial", "passes.overwrite", "rounds", "evacuationStuck",
+      "evacuation.drainBlockers", "evacuation.rounds", "evacuation.batches", "evacuation.batchSize",
+      "evacuation.operatorPlacedReplicas", "evacuation.waitedForDelayWindow", "evacuation.waitingOnDownInstances",
+      "evacuation.maintenance", "inflight.maxUtil.all.<key>", "inflight.peak.<key>", "unplacedReplicas",
+      "overCapacityInstances", "zoneConflicts", "replicasOnNonServing", "belowMinActive", "noLiveReplica",
+      "zones.serving", "unplacedReplicas.added", "overCapacityInstances.added", "zoneConflicts.added",
+      "belowMinActive.added", "noLiveReplica.added", "underReplicated.added", "missingTopState.added"));
+
+  /** Stats of a zone outage check when {@code outageFeasibleIf} judges it: a probe's, and the outage's. */
+  public static final List<String> OUTAGE = concat(PROBE, Arrays.asList(
+      "outage.missingTopState", "outage.maxUtil.top.<key>", "outage.maintenance", "outage.rebalanceFailures"));
 
   private StatNames() {
   }
@@ -78,10 +87,9 @@ public final class StatNames {
     return unknown;
   }
 
-  /** @return round and probe stat names together */
-  public static List<String> all() {
-    List<String> all = new ArrayList<>(ROUND);
-    all.addAll(SEARCH);
-    return all;
+  private static List<String> concat(List<String> first, List<String> second) {
+    List<String> all = new ArrayList<>(first);
+    all.addAll(second);
+    return Collections.unmodifiableList(all);
   }
 }

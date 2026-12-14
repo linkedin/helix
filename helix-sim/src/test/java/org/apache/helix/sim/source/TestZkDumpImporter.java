@@ -204,6 +204,7 @@ public class TestZkDumpImporter {
     ClusterState imported = ZkDumpImporter.importDump(dir, null, null);
     Manifest manifest = imported.getManifest();
     Assert.assertEquals(manifest.capturedAt, "2026-09-22T07:25:34Z");
+    Assert.assertFalse(manifest.fidelity.contains(Manifest.CAPTURED_AT_UNKNOWN), manifest.fidelity.toString());
     Assert.assertNull(imported.get(StateOps.MAINTENANCE_PATH));
     Assert.assertFalse(manifest.fidelity.contains(Manifest.MAINTENANCE_UNKNOWN), manifest.fidelity.toString());
     Assert.assertTrue(manifest.fidelity.contains(Manifest.PENDING_MESSAGES), manifest.fidelity.toString());
@@ -231,6 +232,10 @@ public class TestZkDumpImporter {
     out.write(dir.resolve("znodes.jsonl"));
     Manifest manifest = ZkDumpImporter.importDump(dir, null, null).getManifest();
     Assert.assertTrue(manifest.fidelity.contains(Manifest.UNREADABLE_ZNODES), manifest.fidelity.toString());
+    // No dump.json and no --captured-at: the run starts now, which the copy says.
+    Assert.assertTrue(manifest.fidelity.contains(Manifest.CAPTURED_AT_UNKNOWN), manifest.fidelity.toString());
+    Assert.assertFalse(ZkDumpImporter.importDump(dir, null, 1_700_000_000_000L).getManifest().fidelity
+        .contains(Manifest.CAPTURED_AT_UNKNOWN));
     Assert.assertTrue(String.join(" | ", manifest.notes).contains(root + "/CONFIGS/RESOURCE/broken"));
 
     out.text(root + "/CONFIGS/RESOURCE/broken", new ZNRecord("broken"));

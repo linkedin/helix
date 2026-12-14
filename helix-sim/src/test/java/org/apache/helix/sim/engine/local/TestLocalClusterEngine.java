@@ -161,6 +161,31 @@ public class TestLocalClusterEngine {
   }
 
   @Test
+  public void testAStartFailureFixedInRoundOneIsNotCounted() throws Exception {
+    ClusterState state = SpecSource.build(TestClusters.spec("TEST_START_FIXED", 6, 1, 6, false));
+    org.apache.helix.model.ClusterConfig config = state.getClusterConfig();
+    Map<String, Integer> capacity = new java.util.HashMap<>(config.getDefaultInstanceCapacityMap());
+    Map<String, Integer> tiny = new java.util.HashMap<>(capacity);
+    tiny.replaceAll((key, value) -> 1);
+    config.setDefaultInstanceCapacityMap(tiny);
+    state.setClusterConfig(config);
+    try (LocalClusterEngine engine = new LocalClusterEngine()) {
+      engine.start(state, settings());
+      // A round 1 event gives the capacity back: the controller's pass then succeeds, as in the dry run.
+      org.apache.helix.model.ClusterConfig restored = engine.state().getClusterConfig();
+      restored.setDefaultInstanceCapacityMap(capacity);
+      engine.state().setClusterConfig(restored);
+      RoundResult round = engine.runRound(1);
+      Assert.assertTrue(round.failures.isEmpty(), round.failures.toString());
+      Assert.assertTrue(round.notes.stream().anyMatch(n -> n.contains("followed by a clean pass")), round.notes.toString());
+      // The controller logs when its baseline passes start and end, which the rounds wait on.
+      String log = new String(Files.readAllBytes(engine.cluster().controllerLog()), java.nio.charset.StandardCharsets.UTF_8);
+      Assert.assertTrue(log.contains("Start calculating the new baseline."), "baseline pass markers are logged");
+      Assert.assertEquals(LocalClusterEngine.baselinesInFlight(log), 0);
+    }
+  }
+
+  @Test
   public void testAgreesWithDryRunOnPlacement() throws Exception {
     ClusterState source = SpecSource.build(TestClusters.spec("TEST_AGREE", 6, 2, 8, false));
     Map<String, Map<String, Map<String, String>>> local;
@@ -267,6 +292,19 @@ public class TestLocalClusterEngine {
     Assert.assertEquals(errors.size(), 2, errors.toString());
     Assert.assertTrue(errors.get(0).startsWith("10:00:01 ERROR WagedRebalancer"), errors.toString());
     Assert.assertTrue(errors.get(1).startsWith("ISOLATION_SKIPPED: "), errors.toString());
+  }
+
+  @Test
+  public void testBaselinesInFlight() {
+    String started = "10:00:01 INFO  GlobalRebalanceRunner - Start calculating the new baseline.\n";
+    String completed = "10:00:09 INFO  GlobalRebalanceRunner - Global baseline calculation completed and has been "
+        + "persisted into metadata store.\n";
+    String failed = "10:00:09 ERROR GlobalRebalanceRunner - Failed to calculate baseline assignment for cluster C! "
+        + "category=CAPACITY_DEFICIT\n";
+    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(""), 0);
+    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started), 1);
+    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started + completed), 0);
+    Assert.assertEquals(LocalClusterEngine.baselinesInFlight(started + failed + started), 1);
   }
 
   @Test

@@ -241,17 +241,25 @@ never revive evacuating, `UNKNOWN` or swapping-in instances.
 
 Strategies: `mz-balanced` (zones kept even), `mz-tightest` (worst case for zones), `mz-flatten` (largest
 zones first: best case for surviving a zone loss when instances can be chosen), `mz-single`,
-`least-loaded`, `most-loaded`, `random`, `name`; all but `random` and `name` interleave instance
-group tags by headroom when resources use tags. Probe stats (judged on WAGED's assignment):
+`least-loaded`, `most-loaded`, `random`, `name`; `mz-balanced`, `mz-tightest`, `least-loaded` and
+`most-loaded` interleave instance group tags by headroom when resources use tags. A search on a cluster
+in maintenance mode, or with a `scaleCapacity` key the cluster lacks, is an error. Zone checks take out
+every instance of the zone, down and disabled ones included.
+
+Probe stats when `feasibleIf` judges a probe (on WAGED's assignment): the stats below except the
+round-only ones (`moves.cumulative`, `round`, `maintenance`, `time.roundMs`, `simTime.hours`);
 `unplacedReplicas`, `overCapacityInstances`, `zoneConflicts`, `belowMinActive`, `noLiveReplica` (on what
 the controller serves), each also with `.added` (problems relative to removing nothing, counted per
-instance and per partition), as are `underReplicated.added` and `missingTopState.added`; plus
-`replicasOnNonServing`, `zones.serving`, `search.k`, `search.feasible`, `evacuationStuck`,
-`evacuation.drainBlockers`, `evacuation.operatorPlacedReplicas`, `inflight.maxUtil.all.K` (utilization
-of an instance holding its
-old and new replicas while they move, over every evacuation batch, against full capacity) and the stats
-below. Outage checks also record `outage.maxUtil.top.K` (the worst zone with `every`),
-`outage.missingTopState`, `outage.maintenance` and `passes.overwrite`.
+instance and per partition), as are `underReplicated.added` and `missingTopState.added`;
+`replicasOnNonServing`, `zones.serving`, `rebalanceFailures`, `passes.overwrite`, `rounds`,
+`evacuationStuck`, `inflight.maxUtil.all.K` and `inflight.peak.K` (an instance holding its old and new
+replicas while they move, over every evacuation batch, against full capacity); when the probe evacuated,
+`evacuation.rounds`, `.batches`, `.batchSize`, `.operatorPlacedReplicas`, `.waitedForDelayWindow`,
+`.waitingOnDownInstances` and `.maintenance`, and `evacuation.drainBlockers` when it got stuck. An outage
+check adds `outage.missingTopState`, `outage.maxUtil.top.K`, `outage.maintenance` and
+`outage.rebalanceFailures` for `outageFeasibleIf`. A probe's summary also shows `search.k`,
+`search.feasible`, `capacity.resized.K` and the outage results, which come after it is judged and so are
+not for conditions.
 
 Stats usable in conditions (per capacity key K): `skew.top.K`, `skew.all.K` (max/mean of utilization
 over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.all.K`,
@@ -261,10 +269,11 @@ over serving instances), `maxUtil.top.K`, `maxUtil.all.K`, `util.top.K`, `util.a
 `moves.toNonHolder`, `moves.cumulative`, `drift.baseline`, `yardstick.targetKey`,
 `yardstick.misrated`, `yardstick.misratedShare`, `missingTopState`, `underReplicated`,
 `violations.capacity`, `passes.global`, `passes.partial`, `rebalanceFailures`, `maintenance`, `round`,
-`time.roundMs`, `simTime.hours`; in a search also the probe stats above. A comparison with a missing
-stat is false. A condition naming a stat not in these lists (usually a typo) is an error before
-anything runs; a listed stat the cluster does not report (`drift.baseline` without WAGED resources)
-keeps the verdict and adds a warning. Rebalance failures include resources the
+`time.roundMs`, `simTime.hours`. K can also be a capacity key a scenario, variant or event cluster config
+adds. A comparison with a missing stat is false. A condition naming a stat that is never there when it is
+judged (usually a typo) is an error before anything runs; one that is only absent this time
+(`drift.baseline` without WAGED resources, the evacuation stats for the probe that removes nothing) keeps
+the verdict and adds a warning. Rebalance failures include resources the
 controller computed no assignment for and resources instance tag isolation skipped.
 
 ## Presets

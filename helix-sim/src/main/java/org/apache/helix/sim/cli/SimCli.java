@@ -363,6 +363,8 @@ public final class SimCli {
       }
     }
     scenario.report.stats = stats;
+    // Before the output folder is touched: a scenario mistake leaves an earlier run's files alone.
+    Runner.check(scenario, state, focusKey);
     String stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").format(LocalDateTime.now());
     Path out = Paths.get(options.get("out", workspace().resolve("runs")
         .resolve(state.getClusterName() + "-" + scenario.name + "-" + stamp).toString()));

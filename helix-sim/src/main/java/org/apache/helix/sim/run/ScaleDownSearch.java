@@ -38,6 +38,7 @@ import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
+import org.apache.helix.model.MaintenanceSignal;
 import org.apache.helix.model.StateModelDefinition;
 import org.apache.helix.util.InstanceUtil;
 import org.apache.helix.sim.cluster.ClusterState;
@@ -76,6 +77,9 @@ class ScaleDownSearch {
   /** largest, every or none. */
   private String _zoneOutage = "none";
   private Condition _outageFeasibleIf;
+  private String _variantName = "";
+  /** Stats a condition read that a probe did not report, each warned about once. */
+  private final Set<String> _warnedMissing = new java.util.TreeSet<>();
   /** Whether WAGED places by fault zone; without topology awareness every instance is its own zone. */
   private boolean _faultZones = true;
   /** Resizes a capacity key to the instances left with every probe; null to keep the capacity as is. */
@@ -225,6 +229,21 @@ class ScaleDownSearch {
             + "key of the cluster " + (capacityKeys == null ? "(it has none)" : capacityKeys));
       }
     }
+    if (variant.scaleCapacity != null
+        && (capacityKeys == null || !capacityKeys.contains(variant.scaleCapacity.key))) {
+      throw new IllegalArgumentException("scaleCapacity key " + variant.scaleCapacity.key + " in variant "
+          + variant.name + " is not a capacity key of the cluster "
+          + (capacityKeys == null ? "(it has none)" : capacityKeys));
+    }
+    if (StateOps.isMaintenance(state)) {
+      // In maintenance mode the controller moves no replica, so every removal would look infeasible.
+      MaintenanceSignal signal = new MaintenanceSignal(state.get(StateOps.MAINTENANCE_PATH));
+      throw new IllegalArgumentException("The cluster is in maintenance mode"
+          + (signal.getReason() == null ? "" : " (" + signal.getReason() + ")") + ": the controller moves no "
+          + "replica, so a scale-down search cannot answer. Search a copy taken out of maintenance mode, for "
+          + "example with " + StateOps.MAINTENANCE_PATH + ".json removed from a copy of the cluster folder");
+    }
+    _variantName = variant.name;
     if (!_reserve.isEmpty()) {
       // WAGED places against the capacity left after the reserve, so the answer keeps that headroom.
       state = withReserve(state, _reserve);
@@ -436,7 +455,8 @@ class ScaleDownSearch {
     if (strategy == RemovalOrder.Strategy.RANDOM && _spec.nodes == null) {
       summary.put("seed", seed);
     }
-    Map<String, Integer> before = RemovalOrder.countByZone(order, nodes);
+    // Every serving instance, also with a fixed list: zones the list does not touch count too.
+    Map<String, Integer> before = RemovalOrder.countByZone(candidates, nodes);
     summary.put("servingPerZoneBefore", before);
     summary.put("zoneUtilBefore", zoneUtil(zero.nodes));
     List<Map<String, Object>> probeRows = new ArrayList<>();
@@ -792,7 +812,7 @@ class ScaleDownSearch {
       probe.stats.put("capacity.resized." + _scaling.key, resized);
     }
     if (probe.feasible && !"none".equals(_zoneLoss)) {
-      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneLoss).entrySet()) {
+      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneLoss, _focusKey).entrySet()) {
         Probe check = evaluate(base, settings, removed, ZoneEvent.LOSS, zone.getValue(), startLayout,
             reference != null ? reference : probe);
         check.lostZone = zone.getKey();
@@ -807,7 +827,7 @@ class ScaleDownSearch {
       probe.stats.put("zoneLoss.checked", probe.zoneLossResults.size());
     }
     if (probe.feasible && !"none".equals(_zoneOutage)) {
-      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneOutage).entrySet()) {
+      for (Map.Entry<String, List<String>> zone : zonesToLose(probe.nodes, _zoneOutage, _focusKey).entrySet()) {
         Probe check = evaluate(base, settings, removed, ZoneEvent.OUTAGE, zone.getValue(), startLayout,
             reference != null ? reference : probe);
         check.lostZone = zone.getKey();
@@ -850,16 +870,22 @@ class ScaleDownSearch {
    * @return the zones a zone check takes out, with their serving instances: every zone, or the one
    *         with the most capacity on the focus key (the biggest loss)
    */
-  private Map<String, List<String>> zonesToLose(Map<String, NodeStats> nodes, String mode) {
+  /**
+   * @return the zones a zone check takes out, each with every instance in it, serving or not: a down or
+   *         disabled instance goes with its zone too, rather than staying as capacity or a delay-window
+   *         holder. Zones are chosen among those with a serving instance, the largest by serving capacity.
+   */
+  static Map<String, List<String>> zonesToLose(Map<String, NodeStats> nodes, String mode, String focusKey) {
     Map<String, List<String>> zones = new TreeMap<>(RemovalOrder.ZONE_ORDER);
     Map<String, Long> capacity = new TreeMap<>(RemovalOrder.ZONE_ORDER);
     for (NodeStats node : nodes.values()) {
+      String zone = node.zone == null ? "(none)" : node.zone;
+      zones.computeIfAbsent(zone, z -> new ArrayList<>()).add(node.instance);
       if (node.serving) {
-        String zone = node.zone == null ? "(none)" : node.zone;
-        zones.computeIfAbsent(zone, z -> new ArrayList<>()).add(node.instance);
-        capacity.merge(zone, _focusKey == null ? 0L : (long) node.capacity.getOrDefault(_focusKey, 0), Long::sum);
+        capacity.merge(zone, focusKey == null ? 0L : (long) node.capacity.getOrDefault(focusKey, 0), Long::sum);
       }
     }
+    zones.keySet().retainAll(capacity.keySet());
     if ("every".equals(mode) || zones.isEmpty()) {
       return zones;
     }
@@ -1064,7 +1090,15 @@ class ScaleDownSearch {
       }
       probe.failures.addAll(round.failures);
       probe.blocking.putAll(round.blockingConstraints);
-      probe.feasible = (event == ZoneEvent.OUTAGE ? _outageFeasibleIf : _spec.feasibleIf).test(probe.stats);
+      Condition feasibleIf = event == ZoneEvent.OUTAGE ? _outageFeasibleIf : _spec.feasibleIf;
+      for (String stat : feasibleIf.stats()) {
+        if (!probe.stats.containsKey(stat) && _warnedMissing.add(stat)) {
+          _console.println("[" + _variantName + "] warning: " + (event == ZoneEvent.OUTAGE ? "outageFeasibleIf"
+              : "feasibleIf") + " reads " + stat + ", which the probe removing " + removed.size()
+              + " did not report; a comparison with a missing stat is false");
+        }
+      }
+      probe.feasible = feasibleIf.test(probe.stats);
       probe.round = round;
     }
     return probe;

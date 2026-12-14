@@ -119,14 +119,16 @@ public final class RemovalOrder {
    * @param groups instance to its tag group ({@link #tagGroups}); with two or more groups among the
    *        candidates, each group is ordered by the strategy on its own, and every step takes the next
    *        instance of the group that stays least utilized without it (most utilized for mz-tightest
-   *        and most-loaded); random and name orders ignore groups
+   *        and most-loaded). mz-single and mz-flatten are about zones as a whole (one zone at a time,
+   *        largest zones first), so they ignore groups, as do random and name
    * @return every candidate, in removal order
    */
   public static List<String> order(Strategy strategy, Collection<String> candidates, Map<String, NodeStats> nodes,
       String key, Random random, Collection<String> staying, Map<String, String> groups) {
     Map<String, List<String>> byGroup = new TreeMap<>();
     candidates.forEach(i -> byGroup.computeIfAbsent(groups.getOrDefault(i, ""), g -> new ArrayList<>()).add(i));
-    if (byGroup.size() < 2 || strategy == Strategy.NAME || strategy == Strategy.RANDOM) {
+    if (byGroup.size() < 2 || strategy == Strategy.NAME || strategy == Strategy.RANDOM
+        || strategy == Strategy.MZ_SINGLE || strategy == Strategy.MZ_FLATTEN) {
       return order(strategy, candidates, nodes, key, random, staying);
     }
     boolean tightest = strategy == Strategy.MZ_TIGHTEST || strategy == Strategy.MOST_LOADED;
