@@ -108,9 +108,16 @@ public interface ClusterStatusMonitorMBean extends SensorNameProvider {
   long getTotalPartitionGauge();
 
   /**
-   * @return number of all partitions in this cluster that have errors
+   * @return number of ERROR replicas across all partitions in this cluster (a partition with
+   *         several ERROR replicas is counted once per replica)
    */
   long getErrorPartitionGauge();
+
+  /**
+   * @return number of distinct partitions in this cluster with at least one replica in ERROR
+   *         state (a partition with several ERROR replicas is counted once)
+   */
+  long getPartitionsWithErrorReplicaGauge();
 
   /**
    * @return number of all partitions in this cluster without any top-state replicas

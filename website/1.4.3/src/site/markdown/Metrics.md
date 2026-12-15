@@ -116,9 +116,10 @@ ObjectName: "ClusterStatus:cluster=[cluster-name],resourceName=[resource-name]"
 |----------|-----------|
 |PartitionGauge|Get number of partitions of the resource in best possible ideal state for this resource|
 |ErrorPartitionGauge|Get the number of current partitions in ERORR state for this resource|
+|PartitionsWithErrorReplicaGauge|Get the number of current partitions with at least one replica in ERROR state for this resource. Unlike ErrorPartitionGauge, a partition with multiple ERROR replicas is counted once|
 |DifferenceWithIdealStateGauge|Get the number of how many replicas' current state are different from ideal state for this resource|
 |MissingTopStatePartitionGauge|Get the number of partitions do not have top state for this resource|
-|ExternalViewPartitionGauge|Get number of partitions in ExternalView for this resource|
+|ErrorPartitionGauge|Get the number of replicas currently in ERROR state for this resource (a partition with multiple ERROR replicas is counted once per replica)|
 |TotalMessageReceived|Get number of messages sent to this resource by controller|
 |LoadRebalanceThrottledPartitionGauge|Get number of partitions that need load rebalance but were throttled.|
 |RecoveryRebalanceThrottledPartitionGauge|Get number of partitions that need recovery rebalance but were throttled.|

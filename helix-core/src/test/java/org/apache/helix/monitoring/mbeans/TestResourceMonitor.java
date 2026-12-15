@@ -105,11 +105,26 @@ public class TestResourceMonitor {
 
       Assert.assertEquals(monitor.getDifferenceWithIdealStateGauge(), errorCount);
       Assert.assertEquals(monitor.getErrorPartitionGauge(), errorCount);
+      Assert.assertEquals(monitor.getPartitionsWithErrorReplicaGauge(), errorCount);
       Assert.assertEquals(monitor.getExternalViewPartitionGauge(), _partitions);
       Assert.assertEquals(monitor.getPartitionGauge(), _partitions);
       Assert.assertEquals(monitor.getMissingMinActiveReplicaPartitionGauge(), 0);
       Assert.assertEquals(monitor.getMissingReplicaPartitionGauge(), errorCount);
       Assert.assertEquals(monitor.getMissingTopStatePartitionGauge(), 0);
+
+      // A second ERROR replica in an already-errored partition raises only the replica count.
+      String errPartition = _dbName + "_" + start;
+      Map<String, String> errMap = externalView.getStateMap(errPartition);
+      for (String key : errMap.keySet()) {
+        if (errMap.get(key).equalsIgnoreCase("SLAVE")) {
+          errMap.put(key, "ERROR");
+          break;
+        }
+      }
+      externalView.setStateMap(errPartition, errMap);
+      monitor.updateResourceState(externalView, idealState, stateModelDef);
+      Assert.assertEquals(monitor.getErrorPartitionGauge(), errorCount + 1);
+      Assert.assertEquals(monitor.getPartitionsWithErrorReplicaGauge(), errorCount);
 
       int lessMinActiveReplica = 6;
       externalView = new ExternalView(deepCopyZNRecord(idealStateRecord));
