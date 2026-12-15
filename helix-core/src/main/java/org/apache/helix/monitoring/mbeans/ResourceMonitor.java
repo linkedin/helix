@@ -59,6 +59,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
   private SimpleDynamicMetric<Long> _postDispatchHandoffBeyondThresholdGauge;
   private SimpleDynamicMetric<Long> _numOfPartitionsInExternalView;
   private SimpleDynamicMetric<Long> _numOfErrorPartitions;
+  private SimpleDynamicMetric<Long> _numOfPartitionsWithErrorReplica;
   private SimpleDynamicMetric<Long> _numNonTopStatePartitions;
   private SimpleDynamicMetric<Long> _externalViewIdealStateDiff;
   private SimpleDynamicMetric<Long> _numLessMinActiveReplicaPartitions;
@@ -153,6 +154,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
     _postDispatchHandoffBeyondThresholdGauge =
         new SimpleDynamicMetric("PartitionsTopStateHandoffDurationBeyondThreshold", 0L);
     _numOfErrorPartitions = new SimpleDynamicMetric("ErrorPartitionGauge", 0L);
+    _numOfPartitionsWithErrorReplica = new SimpleDynamicMetric("PartitionsWithErrorReplicaGauge", 0L);
     _numOfPartitionsInExternalView = new SimpleDynamicMetric("ExternalViewPartitionGauge", 0L);
     _numOfPartitions = new SimpleDynamicMetric("PartitionGauge", 0L);
     _numPendingStateTransitions = new SimpleDynamicMetric("PendingStateTransitionGauge", 0L);
@@ -210,6 +212,10 @@ public class ResourceMonitor extends DynamicMBeanProvider {
 
   public long getErrorPartitionGauge() {
     return _numOfErrorPartitions.getValue();
+  }
+
+  public long getPartitionsWithErrorReplicaGauge() {
+    return _numOfPartitionsWithErrorReplica.getValue();
   }
 
   public long getMissingTopStatePartitionGauge() {
@@ -329,6 +335,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
     assert (_resourceName.equals(externalView.getId()));
 
     long numOfErrorPartitions = 0;
+    long numOfPartitionsWithErrorReplica = 0;
     long numOfDiff = 0;
     long numOfPartitionWithTopState = 0;
 
@@ -361,10 +368,12 @@ public class ResourceMonitor extends DynamicMBeanProvider {
 
       int activeReplicaCount = 0;
       boolean hasTopState = false;
+      boolean hasErrorReplica = false;
       for (String host : externalViewRecord.keySet()) {
         String currentState = externalViewRecord.get(host);
         if (HelixDefinedState.ERROR.toString().equalsIgnoreCase(currentState)) {
           numOfErrorPartitions++;
+          hasErrorReplica = true;
         }
         if (topState != null && topState.equalsIgnoreCase(currentState)) {
           hasTopState = true;
@@ -372,6 +381,9 @@ public class ResourceMonitor extends DynamicMBeanProvider {
         if (currentState != null && activeStates.contains(currentState)) {
           activeReplicaCount++;
         }
+      }
+      if (hasErrorReplica) {
+        numOfPartitionsWithErrorReplica++;
       }
       if (hasTopState) {
         numOfPartitionWithTopState ++;
@@ -388,6 +400,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
     // Update resource-level metrics
     _numOfPartitions.updateValue((long) partitions.size());
     _numOfErrorPartitions.updateValue(numOfErrorPartitions);
+    _numOfPartitionsWithErrorReplica.updateValue(numOfPartitionsWithErrorReplica);
     _externalViewIdealStateDiff.updateValue(numOfDiff);
     _numOfPartitionsInExternalView.updateValue((long) externalView.getPartitionSet().size());
     _numNonTopStatePartitions.updateValue(_numOfPartitions.getValue() - numOfPartitionWithTopState);
@@ -402,6 +415,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
 
   private void resetResourceStateGauges() {
     _numOfErrorPartitions.updateValue(0L);
+    _numOfPartitionsWithErrorReplica.updateValue(0L);
     _numNonTopStatePartitions.updateValue(0L);
     _externalViewIdealStateDiff.updateValue(0L);
     _numOfPartitionsInExternalView.updateValue(0L);
@@ -644,6 +658,7 @@ public class ResourceMonitor extends DynamicMBeanProvider {
         _numOfPartitions,
         _numOfPartitionsInExternalView,
         _numOfErrorPartitions,
+        _numOfPartitionsWithErrorReplica,
         _numNonTopStatePartitions,
         _missingTopStatePartitionsBeyondThresholdGauge,
         _controllerHandoffBeyondThresholdGauge,
