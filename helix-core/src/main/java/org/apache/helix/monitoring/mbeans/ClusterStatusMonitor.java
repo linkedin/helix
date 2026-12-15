@@ -1067,6 +1067,15 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   }
 
   @Override
+  public long getPartitionsWithErrorReplicaGauge() {
+    long total = 0;
+    for (Map.Entry<String, ResourceMonitor> entry : _resourceMonitorMap.entrySet()) {
+      total += entry.getValue().getPartitionsWithErrorReplicaGauge();
+    }
+    return total;
+  }
+
+  @Override
   public long getErrorPartitionGauge() {
     long total = 0;
     for (Map.Entry<String, ResourceMonitor> entry : _resourceMonitorMap.entrySet()) {
