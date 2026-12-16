@@ -7,12 +7,18 @@ import {
   platformBrowserDynamicTesting,
 } from '@angular/platform-browser-dynamic/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
+import { NgxDatatableModule } from '@swimlane/ngx-datatable';
 import { beforeEach, describe, expect, it } from '@jest/globals';
+import { of } from 'rxjs';
 
 import { WorkflowListComponent } from './workflow-list.component';
 import { WorkflowService } from '../shared/workflow.service';
 import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { ListStatusComponent } from '../../shared/list-status/list-status.component';
+import { SearchMatchComponent } from '../../shared/search-match.component';
 
 describe('WorkflowListComponent', () => {
   let component: WorkflowListComponent;
@@ -38,5 +44,68 @@ describe('WorkflowListComponent', () => {
 
   it('should be created', () => {
     expect(component).toBeTruthy();
+  });
+});
+
+describe('WorkflowListComponent search box', () => {
+  // 25 workflows match 'flow': two pages of 20
+  const workflows = [
+    ...Array.from({ length: 25 }, (_, i) => `flow-${i}`),
+    'job-a',
+    'job-b',
+  ];
+  let fixture: ComponentFixture<WorkflowListComponent>;
+
+  function search(text: string) {
+    const input = fixture.nativeElement.querySelector('input[type="search"]');
+    input.value = text;
+    input.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+  }
+
+  function rowCount(): number {
+    return fixture.nativeElement.querySelectorAll('datatable-body-row').length;
+  }
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({
+      imports: [FormsModule, NgxDatatableModule],
+      declarations: [
+        WorkflowListComponent,
+        ListStatusComponent,
+        SearchMatchComponent,
+      ],
+      providers: [
+        {
+          provide: ActivatedRoute,
+          useValue: { parent: { snapshot: { params: { name: 'Demo' } } } },
+        },
+        { provide: Router, useValue: { navigate: () => {} } },
+        { provide: WorkflowService, useValue: { getAll: () => of(workflows) } },
+      ],
+      schemas: [NO_ERRORS_SCHEMA],
+    });
+    fixture = TestBed.createComponent(WorkflowListComponent);
+    fixture.detectChanges();
+  });
+
+  it('stays above the empty state when nothing matches', () => {
+    search('missing');
+
+    const root: HTMLElement = fixture.nativeElement;
+    const input = root.querySelector('input[type="search"]');
+    const empty = root.querySelector('[data-testid="list-status-empty"]');
+    expect(input.compareDocumentPosition(empty)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it('returns to the first page on a new query', () => {
+    fixture.componentInstance.table.onFooterPage({ page: 2 });
+    fixture.detectChanges();
+    expect(rowCount()).toBe(7);
+
+    search('flow');
+    expect(rowCount()).toBe(20);
   });
 });

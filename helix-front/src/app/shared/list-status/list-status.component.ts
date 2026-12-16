@@ -26,6 +26,9 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
  *
  * It exists so the legacy list screens report freshness and failure the
  * same way instead of each silently swallowing errors.
+ *
+ * Projected content, such as a list's filter toolbar, renders between the
+ * status bar and the empty state, so it stays put when nothing matches.
  */
 @Component({
   selector: 'hi-list-status',

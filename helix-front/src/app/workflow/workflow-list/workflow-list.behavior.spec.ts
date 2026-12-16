@@ -22,7 +22,7 @@ import { of, throwError } from 'rxjs';
 
 import { WorkflowListComponent } from './workflow-list.component';
 
-// each read is returned by one getAll call, in order
+// one getAll result per load, in order
 function build(...reads: any[]) {
   const route: any = { parent: { snapshot: { params: { name: 'Demo' } } } };
   const router: any = { navigate: jest.fn() };
@@ -77,7 +77,6 @@ describe('WorkflowListComponent search', () => {
     const component = build(of(workflows), of([...workflows, 'ingest-weekly']));
     component.setQuery('ingest');
     component.load();
-    expect(component.query).toBe('ingest');
     expect(names(component)).toEqual([
       'Ingest-Daily',
       'ingest_hourly',

@@ -22,11 +22,11 @@ export class WorkflowListComponent implements OnInit {
   error = '';
   updated: number | null = null;
   clusterName: string;
-  // every workflow in the cluster; null until the first successful read
-  allWorkflowRows: WorkflowRow[] | null = null;
-  // the workflows matching the query
-  workflowRows: WorkflowRow[] | null = null;
+  allWorkflowRows: WorkflowRow[] = [];
+  workflowRows: WorkflowRow[];
   query = '';
+  // the table's page; sorting and a new query both return it to page one
+  pageOffset = 0;
 
   headerHeight = Settings.tableHeaderHeight;
   rowHeight = Settings.tableRowHeight;
@@ -47,7 +47,7 @@ export class WorkflowListComponent implements OnInit {
   }
 
   get emptyText(): string {
-    return this.allWorkflowRows && this.allWorkflowRows.length
+    return this.allWorkflowRows.length
       ? 'No workflows match this filter.'
       : 'There are no workflows in this cluster.';
   }
@@ -78,13 +78,11 @@ export class WorkflowListComponent implements OnInit {
 
   setQuery(query: string) {
     this.query = query;
+    this.pageOffset = 0;
     this.applyFilter();
   }
 
   private applyFilter() {
-    if (!this.allWorkflowRows) {
-      return;
-    }
     const q = this.query.trim().toLowerCase();
     this.workflowRows = this.allWorkflowRows.filter(
       (row) => !q || row.name.toLowerCase().includes(q),
