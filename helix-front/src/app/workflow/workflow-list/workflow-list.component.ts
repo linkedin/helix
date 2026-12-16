@@ -22,7 +22,11 @@ export class WorkflowListComponent implements OnInit {
   error = '';
   updated: number | null = null;
   clusterName: string;
-  workflowRows: WorkflowRow[];
+  // every workflow in the cluster; null until the first successful read
+  allWorkflowRows: WorkflowRow[] | null = null;
+  // the workflows matching the query
+  workflowRows: WorkflowRow[] | null = null;
+  query = '';
 
   headerHeight = Settings.tableHeaderHeight;
   rowHeight = Settings.tableRowHeight;
@@ -42,16 +46,23 @@ export class WorkflowListComponent implements OnInit {
     }
   }
 
+  get emptyText(): string {
+    return this.allWorkflowRows && this.allWorkflowRows.length
+      ? 'No workflows match this filter.'
+      : 'There are no workflows in this cluster.';
+  }
+
   load() {
     this.isLoading = true;
     this.error = '';
     this.workflowService.getAll(this.clusterName).subscribe(
       (workflows) => {
-        this.workflowRows = workflows.map((workflowName) => {
+        this.allWorkflowRows = workflows.map((workflowName) => {
           return {
             name: workflowName,
           };
         });
+        this.applyFilter();
         this.updated = Date.now();
       },
       (error) => {
@@ -62,6 +73,21 @@ export class WorkflowListComponent implements OnInit {
         this.isLoading = false;
       },
       () => (this.isLoading = false)
+    );
+  }
+
+  setQuery(query: string) {
+    this.query = query;
+    this.applyFilter();
+  }
+
+  private applyFilter() {
+    if (!this.allWorkflowRows) {
+      return;
+    }
+    const q = this.query.trim().toLowerCase();
+    this.workflowRows = this.allWorkflowRows.filter(
+      (row) => !q || row.name.toLowerCase().includes(q),
     );
   }
 

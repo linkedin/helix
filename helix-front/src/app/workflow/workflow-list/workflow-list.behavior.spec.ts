@@ -22,13 +22,19 @@ import { of, throwError } from 'rxjs';
 
 import { WorkflowListComponent } from './workflow-list.component';
 
-function build(data: any) {
+// each read is returned by one getAll call, in order
+function build(...reads: any[]) {
   const route: any = { parent: { snapshot: { params: { name: 'Demo' } } } };
   const router: any = { navigate: jest.fn() };
-  const service: any = { getAll: jest.fn(() => data) };
+  const service: any = { getAll: jest.fn() };
+  reads.forEach((read) => service.getAll.mockReturnValueOnce(read));
   const component = new WorkflowListComponent(router, route, service);
   component.ngOnInit();
   return component;
+}
+
+function names(component: WorkflowListComponent): string[] {
+  return component.workflowRows.map((row) => row.name);
 }
 
 describe('WorkflowListComponent error and empty states', () => {
@@ -51,5 +57,42 @@ describe('WorkflowListComponent error and empty states', () => {
     const component = build(throwError('HTTP 503'));
     expect(component.error).toBe('HTTP 503');
     expect(component.isLoading).toBe(false);
+  });
+});
+
+describe('WorkflowListComponent search', () => {
+  const workflows = ['Ingest-Daily', 'ingest_hourly', 'Compaction'];
+
+  it('filters by a trimmed, case-insensitive substring of the name', () => {
+    const component = build(of(workflows));
+    component.setQuery('  INGEST ');
+    expect(names(component)).toEqual(['Ingest-Daily', 'ingest_hourly']);
+    component.setQuery('pact');
+    expect(names(component)).toEqual(['Compaction']);
+    component.setQuery('');
+    expect(names(component)).toEqual(workflows);
+  });
+
+  it('keeps the query across a refresh', () => {
+    const component = build(of(workflows), of([...workflows, 'ingest-weekly']));
+    component.setQuery('ingest');
+    component.load();
+    expect(component.query).toBe('ingest');
+    expect(names(component)).toEqual([
+      'Ingest-Daily',
+      'ingest_hourly',
+      'ingest-weekly',
+    ]);
+  });
+
+  it('tells an empty cluster apart from a query that matches nothing', () => {
+    const empty = build(of([]));
+    expect(empty.workflowRows).toEqual([]);
+    expect(empty.emptyText).toBe('There are no workflows in this cluster.');
+
+    const component = build(of(workflows));
+    component.setQuery('missing');
+    expect(component.workflowRows).toEqual([]);
+    expect(component.emptyText).toBe('No workflows match this filter.');
   });
 });

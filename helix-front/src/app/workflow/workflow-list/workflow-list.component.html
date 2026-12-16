@@ -24,9 +24,23 @@
     [count]="workflowRows ? workflowRows.length : null"
     [updated]="updated"
     label="workflows"
-    emptyText="There are no workflows in this cluster."
+    [emptyText]="emptyText"
     (refresh)="load()"
   ></hi-list-status>
+
+  <div class="hi-toolbar list-toolbar">
+    <div class="hi-toolbar-end">
+      <label class="hi-search">
+        <input
+          type="search"
+          placeholder="Filter workflows"
+          aria-label="Filter workflows"
+          [ngModel]="query"
+          (ngModelChange)="setQuery($event)"
+        />
+      </label>
+    </div>
+  </div>
 
   <section *ngIf="workflowRows && workflowRows.length">
       <ngx-datatable
@@ -50,7 +64,12 @@
           [canAutoResize]="true"
         >
           <ng-template let-row="row" ngx-datatable-cell-template>
-            <a routerLink="{{ row.name }}">{{ row.name }}</a>
+            <a routerLink="{{ row.name }}"
+              ><hi-search-match
+                [text]="row.name"
+                [query]="query"
+              ></hi-search-match
+            ></a>
           </ng-template>
         </ngx-datatable-column>
         <ngx-datatable-row-detail rowHeight="auto">
