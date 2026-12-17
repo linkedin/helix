@@ -27,19 +27,15 @@
     [emptyText]="emptyText"
     (refresh)="load()"
   >
-    <div class="hi-toolbar list-toolbar">
-      <div class="hi-toolbar-end">
-        <label class="hi-search">
-          <input
-            type="search"
-            placeholder="Filter workflows"
-            aria-label="Filter workflows"
-            [ngModel]="query"
-            (ngModelChange)="setQuery($event)"
-          />
-        </label>
-      </div>
-    </div>
+    <label class="hi-search">
+      <input
+        type="search"
+        placeholder="Filter workflows"
+        aria-label="Filter workflows"
+        [ngModel]="query"
+        (ngModelChange)="setQuery($event)"
+      />
+    </label>
   </hi-list-status>
 
   <section *ngIf="workflowRows && workflowRows.length">

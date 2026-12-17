@@ -58,6 +58,8 @@
 
   <span fxFlex="1 1 auto"></span>
 
+  <ng-content></ng-content>
+
   <button
     mat-icon-button
     class="refresh-button"
@@ -69,8 +71,6 @@
     <mat-icon>refresh</mat-icon>
   </button>
 </section>
-
-<ng-content></ng-content>
 
 <section
   *ngIf="!error && showEmpty"
