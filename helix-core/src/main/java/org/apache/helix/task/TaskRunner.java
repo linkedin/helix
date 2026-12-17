@@ -19,14 +19,18 @@ package org.apache.helix.task;
  * under the License.
  */
 
+import java.util.concurrent.TimeUnit;
+
 import org.apache.helix.HelixDataAccessor;
 import org.apache.helix.HelixException;
 import org.apache.helix.HelixManager;
 import org.apache.helix.PropertyKey;
 import org.apache.helix.SystemPropertyKeys;
+import org.apache.helix.manager.zk.ZKHelixManager;
 import org.apache.helix.model.CurrentState;
 import org.apache.helix.task.TaskResult.Status;
 import org.apache.helix.util.InstanceValidationUtil;
+import org.apache.helix.zookeeper.zkclient.exception.ZkInterruptedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +40,16 @@ import org.slf4j.LoggerFactory;
  */
 public class TaskRunner implements Runnable {
   private static final Logger LOG = LoggerFactory.getLogger(TaskRunner.class);
+  static final long DEFAULT_FINAL_STATE_RETRY_TIMEOUT_MS = 30 * 60 * 1000L;
+  static final long DEFAULT_FINAL_STATE_RETRY_INITIAL_INTERVAL_MS = 1000L;
+  static final long DEFAULT_FINAL_STATE_RETRY_MAX_INTERVAL_MS = 15 * 1000L;
+
+  private enum WriteOutcome {
+    WRITTEN,
+    SKIPPED_UNREGISTERED,
+    FAILED
+  }
+
   private final HelixManager _manager;
   private final String _taskName;
   private final String _taskPartition;
@@ -45,7 +59,12 @@ public class TaskRunner implements Runnable {
   private final Object _startedSync = new Object();
   // Synchronization object used to signal that the task has finished.
   private final Object _doneSync = new Object();
+  // Synchronization object used to wake a retrying final-state write on reset().
+  private final Object _resetSync = new Object();
   private final Task _task;
+  private final long _finalStateRetryTimeoutMs;
+  private final long _finalStateRetryInitialIntervalMs;
+  private final long _finalStateRetryMaxIntervalMs;
   // Stores the result of the task once it has finished.
   private volatile TaskResult _result = null;
   // If true, indicates that the task has started.
@@ -54,11 +73,22 @@ public class TaskRunner implements Runnable {
   private volatile boolean _timeout = false;
   // If true, indicates that the task has finished.
   private volatile boolean _done = false;
+  // If true, the participant reset this partition (manager disconnect or new session).
+  private volatile boolean _reset = false;
   private TaskStateModel _stateModel;
 
 
   public TaskRunner(Task task, String taskName, String taskPartition, String instance,
       HelixManager manager, String sessionId, TaskStateModel stateModel) {
+    this(task, taskName, taskPartition, instance, manager, sessionId, stateModel,
+        DEFAULT_FINAL_STATE_RETRY_TIMEOUT_MS, DEFAULT_FINAL_STATE_RETRY_INITIAL_INTERVAL_MS,
+        DEFAULT_FINAL_STATE_RETRY_MAX_INTERVAL_MS);
+  }
+
+  TaskRunner(Task task, String taskName, String taskPartition, String instance,
+      HelixManager manager, String sessionId, TaskStateModel stateModel,
+      long finalStateRetryTimeoutMs, long finalStateRetryInitialIntervalMs,
+      long finalStateRetryMaxIntervalMs) {
     _task = task;
     _taskName = taskName;
     _taskPartition = taskPartition;
@@ -66,6 +96,9 @@ public class TaskRunner implements Runnable {
     _manager = manager;
     _sessionId = sessionId;
     _stateModel = stateModel;
+    _finalStateRetryTimeoutMs = finalStateRetryTimeoutMs;
+    _finalStateRetryInitialIntervalMs = finalStateRetryInitialIntervalMs;
+    _finalStateRetryMaxIntervalMs = finalStateRetryMaxIntervalMs;
   }
 
   @Override
@@ -130,9 +163,22 @@ public class TaskRunner implements Runnable {
    * Signals the task to cancel itself.
    */
   public void cancel() {
-    if (!_done) {
+    // Once the task has returned, only its final state write is left, which cancel must not stop.
+    if (!_done && _result == null) {
       _task.cancel();
     }
+  }
+
+  /**
+   * Called when the participant resets this partition. Cancels the task and wakes any pending
+   * final-state retry so it stops immediately, since Helix no longer expects this session's state.
+   */
+  void reset() {
+    synchronized (_resetSync) {
+      _reset = true;
+      _resetSync.notifyAll();
+    }
+    cancel();
   }
 
   /**
@@ -181,18 +227,139 @@ public class TaskRunner implements Runnable {
   }
 
   /**
-   * Requests the controller for a state transition.
+   * Requests the controller for a state transition. The final state is the only signal the
+   * controller gets that the task ended, and nothing resends it, so transient ZK failures are
+   * retried with backoff until the write lands. Retrying stops when the partition is reset, the
+   * manager is closed, the session changes, the instance is no longer registered, the thread is
+   * interrupted, or the retry deadline passes.
    * @param state The state transition that is being requested.
    */
   private void updateCurrentState(TaskPartitionState state) {
-    synchronized (_stateModel) {
-      _stateModel.updateState(state.name());
-      if (!setZKCurrentState(_manager.getHelixDataAccessor(), _instance, _sessionId, _taskName,
-          _taskPartition, state)) {
-        LOG.error(String.format(
-            "Failed to set the requested state to %s for instance %s, session id %s, task partition %s.",
-            state, _instance, _sessionId, _taskPartition));
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(_finalStateRetryTimeoutMs);
+    long backoffMs = _finalStateRetryInitialIntervalMs;
+    for (int attempt = 1; ; attempt++) {
+      if (shouldStopRetrying(state)) {
+        return;
       }
+      String failureReason = null;
+      Throwable failureCause = null;
+      try {
+        HelixDataAccessor accessor = _manager.getHelixDataAccessor();
+        if (hasSessionChanged()) {
+          LOG.warn("Session {} ended, not writing state {} for task partition {}.", _sessionId,
+              state, _taskPartition);
+          return;
+        }
+        synchronized (_stateModel) {
+          if (shouldStopRetrying(state)) {
+            return;
+          }
+          if (hasLiveSessionChanged()) {
+            LOG.warn("Session {} ended, not writing state {} for task partition {}.", _sessionId,
+                state, _taskPartition);
+            return;
+          }
+          WriteOutcome outcome =
+              setZKCurrentState(accessor, _instance, _sessionId, _taskName, _taskPartition, state);
+          if (outcome == WriteOutcome.WRITTEN) {
+            _stateModel.updateState(state.name());
+            return;
+          }
+          if (outcome == WriteOutcome.SKIPPED_UNREGISTERED) {
+            return;
+          }
+          failureReason = "ZK current state update returned false";
+        }
+      } catch (ZkInterruptedException e) {
+        LOG.warn("Interrupted while writing state {} for task partition {}.", state,
+            _taskPartition);
+        return;
+      } catch (Exception e) {
+        failureReason = e.getMessage();
+        failureCause = e;
+      }
+
+      if (shouldStopRetrying(state)) {
+        return;
+      }
+      long remainingNanos = deadline - System.nanoTime();
+      if (remainingNanos <= 0) {
+        LOG.error(
+            "Giving up writing state {} for instance {}, session id {}, task partition {} after "
+                + "{} attempts; current state remains RUNNING.",
+            state, _instance, _sessionId, _taskPartition, attempt, failureCause);
+        return;
+      }
+      long sleepMs = Math.min(backoffMs, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+      LOG.warn(
+          "Failed to write state {} for task partition {} (attempt {}), retrying in {} ms: {}",
+          state, _taskPartition, attempt, sleepMs, failureReason);
+      if (!waitForRetry(sleepMs)) {
+        if (_reset) {
+          LOG.warn("Task partition {} was reset, not writing state {}.", _taskPartition, state);
+        } else {
+          LOG.warn("Interrupted while retrying state {} for task partition {}.", state,
+              _taskPartition);
+        }
+        return;
+      }
+      backoffMs = Math.min(backoffMs * 2, _finalStateRetryMaxIntervalMs);
+    }
+  }
+
+  private boolean shouldStopRetrying(TaskPartitionState state) {
+    if (_reset) {
+      LOG.warn("Task partition {} was reset, not writing state {}.", _taskPartition, state);
+      return true;
+    }
+    if (isManagerClosed()) {
+      LOG.warn("HelixManager is closed, not writing state {} for task partition {}.", state,
+          _taskPartition);
+      return true;
+    }
+    return false;
+  }
+
+  private boolean isManagerClosed() {
+    return _manager instanceof ZKHelixManager && ((ZKHelixManager) _manager).isClosed();
+  }
+
+  private boolean hasLiveSessionChanged() {
+    if (_sessionId == null || !(_manager instanceof ZKHelixManager)) {
+      return false;
+    }
+    String liveSessionId = ((ZKHelixManager) _manager).getLiveSessionId();
+    return liveSessionId != null && !_sessionId.equals(liveSessionId);
+  }
+
+  private boolean hasSessionChanged() {
+    if (_sessionId == null) {
+      return false;
+    }
+    if (hasLiveSessionChanged()) {
+      return true;
+    }
+    return !_sessionId.equals(_manager.getSessionId());
+  }
+
+  private boolean waitForRetry(long waitMs) {
+    if (Thread.currentThread().isInterrupted()) {
+      return false;
+    }
+    if (waitMs <= 0) {
+      return !_reset;
+    }
+    synchronized (_resetSync) {
+      if (_reset) {
+        return false;
+      }
+      try {
+        _resetSync.wait(waitMs);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+      return !_reset;
     }
   }
 
@@ -205,49 +372,43 @@ public class TaskRunner implements Runnable {
    * @param resource  the job name
    * @param partition the task partition name
    * @param state     the requested state
-   * @return true if the request was persisted, false otherwise
+   * @return outcome of the ZK persistence attempt
    */
-  private boolean setZKCurrentState(HelixDataAccessor accessor, String instance,
+  private WriteOutcome setZKCurrentState(HelixDataAccessor accessor, String instance,
       String sessionId, String resource, String partition, TaskPartitionState state) {
     LOG.debug(
         String.format("Updating current state %s for partition %s.", state, partition));
-    try {
-      // Re-validate immediately before the actual ZK write: the instance may have been cleanly
-      // dropped (InstanceConfig + /INSTANCES/{instance} removed, e.g. during a hardware swap)
-      // while this task was still running and ignoring cancellation. The underlying ZK accessor
-      // recursively recreates any missing parent znodes as a side effect of a write, so writing
-      // here after a drop would silently resurrect the dropped instance's ZK subtree as an
-      // orphan TaskCurrentState/CurrentState node. This check is not atomic with the write below,
-      // so it narrows (does not eliminate) that race window -- see
-      // InstanceValidationUtil#isInstanceRegistered for the full rationale.
-      if (!InstanceValidationUtil.isInstanceRegistered(accessor, instance)) {
-        LOG.warn(String.format(
-            "Instance %s is no longer a registered cluster member (InstanceConfig not found). "
-                + "Skipping current state ZK update to %s for partition %s to avoid "
-                + "resurrecting a dropped instance's ZK node.", instance, state, partition));
-        return false;
-      }
-
-      PropertyKey.Builder keyBuilder = accessor.keyBuilder();
-      PropertyKey key =
-          Boolean.getBoolean(SystemPropertyKeys.TASK_CURRENT_STATE_PATH_DISABLED) ? keyBuilder
-              .currentState(instance, sessionId, resource)
-              : keyBuilder.taskCurrentState(instance, sessionId, resource);
-
-      String prevState = _stateModel.getCurrentState();
-      CurrentState currentStateDelta = new CurrentState(resource);
-      currentStateDelta.setSessionId(sessionId);
-      currentStateDelta.setStateModelDefRef(TaskConstants.STATE_MODEL_NAME);
-      currentStateDelta.setState(partition, state.name());
-      currentStateDelta.setInfo(partition, _result.getInfo());
-      currentStateDelta.setPreviousState(partition, prevState);
-
-      return accessor.updateProperty(key, currentStateDelta);
-    } catch (Exception e) {
-      LOG.error(String
-          .format("Error when updating current state  to %s for partition %s.", state,
-              partition), e);
-      return false;
+    // Re-validate immediately before the actual ZK write: the instance may have been cleanly
+    // dropped (InstanceConfig + /INSTANCES/{instance} removed, e.g. during a hardware swap)
+    // while this task was still running and ignoring cancellation. The underlying ZK accessor
+    // recursively recreates any missing parent znodes as a side effect of a write, so writing
+    // here after a drop would silently resurrect the dropped instance's ZK subtree as an
+    // orphan TaskCurrentState/CurrentState node. This check is not atomic with the write below,
+    // so it narrows (does not eliminate) that race window -- see
+    // InstanceValidationUtil#isInstanceRegistered for the full rationale.
+    if (!InstanceValidationUtil.isInstanceRegistered(accessor, instance)) {
+      LOG.warn(String.format(
+          "Instance %s is no longer a registered cluster member (InstanceConfig not found). "
+              + "Skipping current state ZK update to %s for partition %s to avoid "
+              + "resurrecting a dropped instance's ZK node.", instance, state, partition));
+      return WriteOutcome.SKIPPED_UNREGISTERED;
     }
+
+    PropertyKey.Builder keyBuilder = accessor.keyBuilder();
+    PropertyKey key =
+        Boolean.getBoolean(SystemPropertyKeys.TASK_CURRENT_STATE_PATH_DISABLED) ? keyBuilder
+            .currentState(instance, sessionId, resource)
+            : keyBuilder.taskCurrentState(instance, sessionId, resource);
+
+    String prevState = _stateModel.getCurrentState();
+    CurrentState currentStateDelta = new CurrentState(resource);
+    currentStateDelta.setSessionId(sessionId);
+    currentStateDelta.setStateModelDefRef(TaskConstants.STATE_MODEL_NAME);
+    currentStateDelta.setState(partition, state.name());
+    currentStateDelta.setInfo(partition, _result.getInfo());
+    currentStateDelta.setPreviousState(partition, prevState);
+
+    return accessor.updateProperty(key, currentStateDelta) ? WriteOutcome.WRITTEN
+        : WriteOutcome.FAILED;
   }
 }

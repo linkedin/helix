@@ -1039,6 +1039,32 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
     }
   }
 
+  /**
+   * Returns true if this manager is closed (disconnected or never connected) and will not
+   * reconnect on its own.
+   */
+  public boolean isClosed() {
+    RealmAwareZkClient client = _zkclient;
+    return client == null || client.isClosed();
+  }
+
+  /**
+   * Returns the live ZooKeeper session id in hex directly from the underlying client, without
+   * waiting for {@link #handleNewSession} to refresh {@link #_sessionId}, or null if unavailable.
+   */
+  public String getLiveSessionId() {
+    RealmAwareZkClient client = _zkclient;
+    if (client == null || client.isClosed()) {
+      return null;
+    }
+    try {
+      long sessionId = client.getSessionId();
+      return sessionId == 0L ? null : ZKUtil.toHexSessionId(sessionId);
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
   @Override
   public long getLastNotificationTime() {
     return 0;
