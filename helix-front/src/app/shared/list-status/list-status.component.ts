@@ -27,8 +27,9 @@ import { Component, EventEmitter, Input, Output } from '@angular/core';
  * It exists so the legacy list screens report freshness and failure the
  * same way instead of each silently swallowing errors.
  *
- * Projected content, such as a list's search box, renders in the status bar
- * next to Refresh, so it stays put when nothing matches.
+ * Content marked `hiListStatusActions`, such as a list's search box, renders
+ * in the bar before Refresh. The bar spaces the actions and, on a narrow row,
+ * moves them to a second line, right-aligned. Unmarked content is not shown.
  */
 @Component({
   selector: 'hi-list-status',

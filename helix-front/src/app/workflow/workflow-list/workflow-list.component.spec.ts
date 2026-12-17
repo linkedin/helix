@@ -67,6 +67,22 @@ describe('WorkflowListComponent search box', () => {
     return fixture.nativeElement.querySelectorAll('datatable-body-row').length;
   }
 
+  function firstRow(): string {
+    return fixture.nativeElement
+      .querySelector('datatable-body-row a')
+      .textContent.trim();
+  }
+
+  function click(selector: string, text?: string) {
+    const elements: HTMLElement[] = Array.from(
+      fixture.nativeElement.querySelectorAll(selector),
+    );
+    elements
+      .find((e) => text === undefined || e.textContent.trim() === text)
+      .click();
+    fixture.detectChanges();
+  }
+
   beforeEach(() => {
     TestBed.configureTestingModule({
       imports: [FormsModule, NgxDatatableModule],
@@ -101,11 +117,19 @@ describe('WorkflowListComponent search box', () => {
   });
 
   it('returns to the first page on a new query', () => {
-    fixture.componentInstance.table.onFooterPage({ page: 2 });
-    fixture.detectChanges();
+    click('datatable-pager li.pages a', '2');
     expect(rowCount()).toBe(7);
 
     search('flow');
     expect(rowCount()).toBe(20);
+  });
+
+  it('keeps the sort when a query that matches nothing is cleared', () => {
+    click('.datatable-header-cell-label');
+    expect(firstRow()).toBe('job-b');
+
+    search('missing');
+    search('');
+    expect(firstRow()).toBe('job-b');
   });
 });

@@ -27,7 +27,11 @@
     [emptyText]="emptyText"
     (refresh)="load()"
   >
-    <label class="hi-search">
+    <!-- TODO: the search box stays in the status bar because there is no
+         requirement for a second bar today. If Workflows needs more controls,
+         create a shared toolbar component for parity with Resources,
+         Instances and Partitions, and move the search box into it. -->
+    <label class="hi-search" hiListStatusActions>
       <input
         type="search"
         placeholder="Filter workflows"
@@ -49,9 +53,9 @@
         [rows]="workflowRows"
         [sorts]="sorts"
         [limit]="20"
-        [offset]="pageOffset"
-        (page)="pageOffset = $event.offset"
-        (sort)="pageOffset = 0"
+        [offset]="offset"
+        (page)="offset = $event.offset"
+        (sort)="sorts = $event.sorts; offset = 0"
         [selectCheck]="checkSelectable"
       >
         <ngx-datatable-column

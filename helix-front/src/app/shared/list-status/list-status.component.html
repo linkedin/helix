@@ -56,20 +56,19 @@
     </button>
   </span>
 
-  <span fxFlex="1 1 auto"></span>
-
-  <ng-content></ng-content>
-
-  <button
-    mat-icon-button
-    class="refresh-button"
-    (click)="refresh.emit()"
-    [disabled]="loading"
-    matTooltip="Refresh"
-    aria-label="Refresh"
-  >
-    <mat-icon>refresh</mat-icon>
-  </button>
+  <span class="list-status-actions">
+    <ng-content select="[hiListStatusActions]"></ng-content>
+    <button
+      mat-icon-button
+      class="refresh-button"
+      (click)="refresh.emit()"
+      [disabled]="loading"
+      matTooltip="Refresh"
+      aria-label="Refresh"
+    >
+      <mat-icon>refresh</mat-icon>
+    </button>
+  </span>
 </section>
 
 <section

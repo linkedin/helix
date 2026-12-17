@@ -17,9 +17,59 @@
  * under the License.
  */
 
+import 'zone.js';
+import 'zone.js/dist/zone-testing';
+
+import { Component, NO_ERRORS_SCHEMA } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
 import { describe, expect, it } from '@jest/globals';
 
 import { ListStatusComponent, singular } from './list-status.component';
+
+@Component({
+  template: `
+    <hi-list-status
+      [loading]="loading"
+      [error]="error"
+      [count]="count"
+      [updated]="updated"
+    >
+      <button hiListStatusActions id="action">Action</button>
+      <span id="unmarked">Unmarked</span>
+    </hi-list-status>
+  `,
+})
+class HostComponent {
+  loading = false;
+  error = '';
+  count: number | null = null;
+  updated: number | null = null;
+}
+
+describe('ListStatusComponent actions', () => {
+  it.each([
+    ['loading', { loading: true }],
+    ['failed', { error: 'boom' }],
+    ['empty', { count: 0, updated: 1 }],
+    ['loaded', { count: 3, updated: 1 }],
+  ])('renders only marked actions, before Refresh, when %s', (_, state) => {
+    TestBed.configureTestingModule({
+      declarations: [HostComponent, ListStatusComponent],
+      schemas: [NO_ERRORS_SCHEMA],
+    });
+    const fixture = TestBed.createComponent(HostComponent);
+    Object.assign(fixture.componentInstance, state);
+    fixture.detectChanges();
+
+    const root: HTMLElement = fixture.nativeElement;
+    const actions = root.querySelector('.list-status .list-status-actions');
+    expect(actions.firstElementChild.id).toBe('action');
+    expect(actions.lastElementChild.classList.contains('refresh-button')).toBe(
+      true,
+    );
+    expect(root.querySelector('#unmarked')).toBeNull();
+  });
+});
 
 describe('ListStatusComponent', () => {
   function make(): ListStatusComponent {
