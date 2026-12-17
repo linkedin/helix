@@ -74,8 +74,8 @@ flowchart LR
 2. **`inspect`** prints the starting stats with no simulation.
 3. **`run`** loads the folder and a scenario, then runs each variant on its own copy with the chosen
    engine until the exit criteria decide.
-4. **`report`** renders Markdown, HTML (or xlsx) from the raw results; it can re-render without
-   re-running.
+4. **`report`** renders Markdown, HTML (or xlsx) and `summary.json` from the raw results; it can
+   re-render without re-running.
 
 ## Architecture
 
@@ -95,7 +95,7 @@ All code is in module `helix-sim`, package `org.apache.helix.sim`. It depends on
 | `engine.local` | A real local cluster | `LocalCluster`, `LocalClusterEngine`, `ControllerMain`, `SimulatedStateModelFactory` |
 | `run` | Rounds, variants, exit criteria, verdicts, the scale-down search | `Runner`, `ExitCriteria`, `Condition`, `Verdict`, `RunOutput`, `ScaleDownSearch` |
 | `stats` | Per-round stats, computed with WAGED's own model | `StatsCollector`, `NodeStats`, `Floor` |
-| `report` | One report model, two renderers | `ReportBuilder`, `ReportContent`, `MarkdownReport`, `HtmlReport`, `RunData` |
+| `report` | One report model, two renderers; a summary in plain words on top | `ReportBuilder`, `SummaryBuilder`, `Plain`, `ReportContent`, `MarkdownReport`, `HtmlReport`, `RunData` |
 
 Two rules shape the whole design:
 
@@ -347,10 +347,14 @@ A run folder holds:
 | `run.json` | Scenario, variants, settings, verdicts, start and end stats, search results, tool and source Helix versions, cluster and scenario hashes, seed |
 | `rounds.jsonl` | One record per variant and round (or probe): events, passes, failures, every stat |
 | `nodes_<variant>_<round>.csv` | Per-instance load and utilization at the start and the end |
-| `report.md`, `report.html` | Verdicts, setup and fidelity notes, event timeline, per-round table, final state, variant comparison, reproducibility |
+| `report.md`, `report.html` | A summary (answer, six key numbers, variants compared, caveats), then details: event by event, timeline, per-round tables, scale-down probes, final state, variant comparison, cluster at the start, setup and fidelity notes, reproducibility, glossary |
+| `summary.json` | The report's summary as data, with the raw stats behind each key number |
+| `left_on_evacuating_<variant>.csv` | Scale-down only: every replica still on the instances being removed when the first failing removal stopped |
 
 `ReportBuilder` builds one `ReportContent` model, and both renderers read it, so Markdown and HTML always
-show the same numbers. The HTML is one self-contained file: inline SVG charts, no scripts, nothing
+show the same numbers. `SummaryBuilder` fills the summary from templates per kind of run (events, replay,
+comparison, scale-down), so every sentence comes from the raw numbers; `Plain` holds the plain labels of
+the stats and turns WAGED failures into the reason in plain words. The HTML is one self-contained file: inline SVG charts, no scripts, nothing
 loaded from the network. `report RUN_DIR` re-renders from the raw files (`RunData`), and
 `skill/scripts/render_xlsx.py` writes a colour-coded `report.xlsx`.
 

@@ -239,5 +239,10 @@ public class Scenario {
     /** Rounds with a per-node CSV: start, end, all or none. */
     public List<String> perNode = new ArrayList<>(java.util.Arrays.asList("start", "end"));
     public int top = 10;
+    /**
+     * The busiest node's utilization limit in percent: the summary marks the busiest node against it.
+     * Null for none: the summary then reports the busiest node without a status.
+     */
+    public Double capacityLimit;
   }
 }

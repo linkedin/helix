@@ -25,6 +25,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+
+import org.apache.helix.sim.run.RunOutput;
+import org.apache.helix.sim.util.Json;
 
 /** Renders the requested report formats for a run folder. */
 public final class Reports {
@@ -45,9 +49,25 @@ public final class Reports {
   }
 
   public static List<Path> render(Path runDir, List<String> formats) throws IOException {
+    return render(runDir, formats, null);
+  }
+
+  /**
+   * Renders the reports, and always writes summary.json (the report's summary as data) and the CSV files
+   * the report refers to.
+   *
+   * @param capacityLimit the busiest node's utilization limit in percent, overriding the scenario's
+   *          report.capacityLimit; null for the scenario's
+   */
+  public static List<Path> render(Path runDir, List<String> formats, Double capacityLimit) throws IOException {
     checkFormats(formats);
     RunData data = new RunData(runDir);
-    ReportContent content = ReportBuilder.build(data);
+    ReportContent content = ReportBuilder.build(data, capacityLimit);
+    Double limit = capacityLimit != null ? capacityLimit : ReportBuilder.capacityLimit(data);
+    Map<String, Object> summary = SummaryBuilder.toJson(content, data, limit);
+    for (Map.Entry<String, String> file : content.files.entrySet()) {
+      Files.write(runDir.resolve(file.getKey()), file.getValue().getBytes(StandardCharsets.UTF_8));
+    }
     List<Path> written = new ArrayList<>();
     for (String format : formats) {
       switch (format.trim().toLowerCase()) {
@@ -71,6 +91,12 @@ public final class Reports {
           throw new IllegalArgumentException("Unknown report format '" + format + "'; use md, html or xlsx");
       }
     }
+    @SuppressWarnings("unchecked")
+    List<String> files = (List<String>) summary.get("files");
+    for (Path file : written) {
+      files.add(file.getFileName().toString());
+    }
+    Json.write(runDir.resolve(RunOutput.SUMMARY_JSON), summary);
     return written;
   }
 }

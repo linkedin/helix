@@ -110,8 +110,10 @@ public class TestScenarioRun {
     Assert.assertFalse(html.contains("<script"), "HTML report must not run scripts");
     Assert.assertFalse(html.matches("(?s).*(src|href)=\"https?://.*"), "HTML report must not load anything");
     String md = new String(Files.readAllBytes(runDir.resolve("report.md")), StandardCharsets.UTF_8);
-    Assert.assertTrue(md.contains("## Verdict"));
-    Assert.assertTrue(md.contains("## Rounds: prod"));
+    Assert.assertTrue(md.contains("## Key numbers") || md.contains("## Compared"), md);
+    Assert.assertTrue(md.contains("### Pass or fail per alternative"), md);
+    Assert.assertTrue(md.contains("### Round by round: prod"), md);
+    Assert.assertTrue(Files.exists(runDir.resolve(RunOutput.SUMMARY_JSON)), text);
     RunData data = new RunData(runDir);
     Assert.assertEquals(data.variants().size(), 2);
     Assert.assertEquals(data.focusKey(), "CU");
@@ -478,7 +480,8 @@ public class TestScenarioRun {
   @Test
   public void testRunOutputRemovesAnEarlierRunsFiles() throws Exception {
     Path dir = Files.createTempDirectory("helix-sim-reuse");
-    for (String name : new String[]{"nodes_old_7.csv", "run.json", "report.md", "rounds.jsonl", "notes.txt"}) {
+    for (String name : new String[]{"nodes_old_7.csv", "run.json", "report.md", "rounds.jsonl", "notes.txt",
+        "summary.json", "left_on_evacuating_old.csv"}) {
       Files.write(dir.resolve(name), "old".getBytes(StandardCharsets.UTF_8));
     }
     new RunOutput(dir);

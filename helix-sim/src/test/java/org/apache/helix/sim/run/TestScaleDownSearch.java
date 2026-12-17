@@ -1013,12 +1013,16 @@ public class TestScaleDownSearch {
     Assert.assertEquals(code, 1, text);
     Assert.assertTrue(text.contains("[mz-balanced-zone-loss] FAIL"), text);
     String md = new String(Files.readAllBytes(runDir.resolve("report.md")), StandardCharsets.UTF_8);
-    Assert.assertTrue(md.contains("## Scale-down search"), md);
+    Assert.assertTrue(md.contains("### Every removal count tried"), md);
     Assert.assertTrue(md.contains("Probes for mz-balanced"), md);
-    Assert.assertTrue(md.contains("Serving instances per zone"), md);
-    Assert.assertFalse(md.contains("## Rounds:"), "a search has probes, not rounds");
+    Assert.assertTrue(md.contains("Serving nodes per zone"), md);
+    Assert.assertFalse(md.contains("Round by round:"), "a search has probes, not rounds");
+    // The summary leads with the first variant's answer, in plain words, and compares the others.
+    Assert.assertTrue(md.contains("**Answer: 3 nodes.** You can remove 3 of"), md);
+    Assert.assertTrue(md.contains("| mz-balanced-zone-loss | mz-balanced | survive losing the largest zone for good | none |"),
+        md);
     String html = new String(Files.readAllBytes(runDir.resolve("report.html")), StandardCharsets.UTF_8);
-    Assert.assertTrue(html.contains("instances removed"), "charts are plotted against instances removed");
+    Assert.assertTrue(html.contains("nodes removed"), "charts are plotted against nodes removed");
     RunData data = new RunData(runDir);
     Set<Object> answers = new HashSet<>();
     for (Map<String, Object> variant : data.variants()) {
