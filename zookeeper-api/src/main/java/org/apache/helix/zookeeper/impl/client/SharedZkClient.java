@@ -146,6 +146,11 @@ public class SharedZkClient implements RealmAwareZkClient {
   }
 
   @Override
+  public boolean hasDataListener(String path, IZkDataListener listener) {
+    return _innerSharedZkClient.hasDataListener(path, listener);
+  }
+
+  @Override
   public void subscribeStateChanges(IZkStateListener listener) {
     _innerSharedZkClient.subscribeStateChanges(listener);
   }

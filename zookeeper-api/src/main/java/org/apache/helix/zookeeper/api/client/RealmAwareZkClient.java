@@ -128,6 +128,16 @@ public interface RealmAwareZkClient {
 
   void unsubscribeDataChanges(String path, IZkDataListener listener);
 
+  /**
+   * Returns true if the listener is subscribed to data changes on the path. See
+   * {@link org.apache.helix.zookeeper.zkclient.ZkClient#hasDataListener}.
+   * The default throws, so implementations outside Helix keep compiling.
+   */
+  default boolean hasDataListener(String path, IZkDataListener listener) {
+    throw new UnsupportedOperationException(
+        "hasDataListener is not supported by " + getClass().getName());
+  }
+
   void unsubscribeAll();
 
   // data access

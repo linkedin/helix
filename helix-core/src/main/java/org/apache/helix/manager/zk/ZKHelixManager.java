@@ -23,12 +23,14 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.Timer;
+import java.util.TimerTask;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -116,6 +118,7 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
   private static final int FLAPPING_TIME_WINDOW = 300000; // Default to 300 sec
   public static final int DEFAULT_MAX_DISCONNECT_THRESHOLD = 600; // Default to be a large number
   private static final int DEFAULT_WAIT_CONNECTED_TIMEOUT = 10 * 1000;  // wait until connected for up to 10 seconds.
+  private static final long UNWATCHED_CHILD_AUDIT_INTERVAL_MS = 5 * 60 * 1000L;
 
   protected final String _zkAddress;
   private final String _clusterName;
@@ -216,6 +219,46 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
         LOG.info("Stop StatusDumpTask");
         _timer.cancel();
         _timer = null;
+      }
+    }
+  }
+
+  /**
+   * Publishes the UnwatchedChildGauge of every callback monitor while this controller leads.
+   */
+  private class UnwatchedChildAuditTask extends HelixTimerTask {
+    @Override
+    public synchronized void start() {
+      if (_timer == null) {
+        LOG.info("Start UnwatchedChildAuditTask, period: {} ms", UNWATCHED_CHILD_AUDIT_INTERVAL_MS);
+        Timer timer = new Timer("UnwatchedChildAuditTimerTask", true);
+        timer.schedule(new TimerTask() {
+          @Override
+          public void run() {
+            try {
+              Map<ChangeType, Long> counts = auditUnwatchedChildren();
+              synchronized (UnwatchedChildAuditTask.this) {
+                // Skip if stop() ran meanwhile, so a standby does not keep the leader's counts.
+                if (_timer == timer) {
+                  updateUnwatchedChildGauges(counts);
+                }
+              }
+            } catch (Throwable t) {
+              LOG.warn("Failed to audit unwatched children of cluster: {}", _clusterName, t);
+            }
+          }
+        }, UNWATCHED_CHILD_AUDIT_INTERVAL_MS, UNWATCHED_CHILD_AUDIT_INTERVAL_MS);
+        _timer = timer;
+      }
+    }
+
+    @Override
+    public synchronized void stop() {
+      if (_timer != null) {
+        LOG.info("Stop UnwatchedChildAuditTask");
+        _timer.cancel();
+        _timer = null;
+        updateUnwatchedChildGauges(Collections.emptyMap());
       }
     }
   }
@@ -333,6 +376,7 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
       _stateMachineEngine = null;
       _participantHealthInfoCollector = null;
       _controllerTimerTasks.add(new StatusDumpTask(this));
+      _controllerTimerTasks.add(new UnwatchedChildAuditTask());
       break;
     case CONTROLLER_PARTICIPANT:
       _stateMachineEngine = new HelixStateMachineEngine(this);
@@ -341,6 +385,7 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
       _timerTasks
           .add(new ParticipantHealthReportTask(_participantHealthInfoCollector, _reportLatency));
       _controllerTimerTasks.add(new StatusDumpTask(this));
+      _controllerTimerTasks.add(new UnwatchedChildAuditTask());
       break;
     case ADMINISTRATOR:
     case SPECTATOR:
@@ -1471,6 +1516,26 @@ public class ZKHelixManager implements HelixManager, IZkStateListener {
           LOG.info("reset handler: " + handler.getPath() + ", " + handler.getListener());
         }
       }
+    }
+  }
+
+  // Sums CallbackHandler#auditUnwatchedChildren per change type. Costs one getChildren per handler
+  // that watches child data.
+  Map<ChangeType, Long> auditUnwatchedChildren() {
+    List<CallbackHandler> handlers;
+    synchronized (this) {
+      handlers = new ArrayList<>(_handlers);
+    }
+    Map<ChangeType, Long> counts = new HashMap<>();
+    for (CallbackHandler handler : handlers) {
+      counts.merge(handler.getChangeType(), (long) handler.auditUnwatchedChildren(), Long::sum);
+    }
+    return counts;
+  }
+
+  void updateUnwatchedChildGauges(Map<ChangeType, Long> counts) {
+    for (Map.Entry<ChangeType, HelixCallbackMonitor> entry : _callbackMonitors.entrySet()) {
+      entry.getValue().updateUnwatchedChildGauge(counts.getOrDefault(entry.getKey(), 0L));
     }
   }
 
