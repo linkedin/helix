@@ -31,6 +31,7 @@ import com.codahale.metrics.SlidingTimeWindowArrayReservoir;
 import org.apache.helix.monitoring.mbeans.dynamicMBeans.DynamicMBeanProvider;
 import org.apache.helix.monitoring.mbeans.dynamicMBeans.DynamicMetric;
 import org.apache.helix.monitoring.mbeans.dynamicMBeans.HistogramDynamicMetric;
+import org.apache.helix.monitoring.mbeans.dynamicMBeans.SimpleDynamicMetric;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,6 +44,8 @@ public class CustomizedViewMonitor extends DynamicMBeanProvider {
   private HistogramDynamicMetric _updateToAggregationLatencyGauge;
   public static final String UPDATE_TO_AGGREGATION_LATENCY_GAUGE =
       "UpdateToAggregationLatencyGauge";
+  private final SimpleDynamicMetric<Long> _staleCustomizedViewEntryGauge;
+  public static final String STALE_CUSTOMIZED_VIEW_ENTRY_GAUGE = "StaleCustomizedViewEntryGauge";
   private static final String TYPE_KEY = "Type";
   private static final String CLUSTER_KEY = "Cluster";
   private static final String CUSTOMIZED_VIEW = "CustomizedView";
@@ -55,12 +58,15 @@ public class CustomizedViewMonitor extends DynamicMBeanProvider {
     _updateToAggregationLatencyGauge =
         new HistogramDynamicMetric(UPDATE_TO_AGGREGATION_LATENCY_GAUGE, new Histogram(
             new SlidingTimeWindowArrayReservoir(getResetIntervalInMs(), TimeUnit.MILLISECONDS)));
+    _staleCustomizedViewEntryGauge =
+        new SimpleDynamicMetric<>(STALE_CUSTOMIZED_VIEW_ENTRY_GAUGE, 0L);
   }
 
   @Override
   public DynamicMBeanProvider register() throws JMException {
     List<DynamicMetric<?, ?>> attributeList = new ArrayList<>();
     attributeList.add(_updateToAggregationLatencyGauge);
+    attributeList.add(_staleCustomizedViewEntryGauge);
     doRegister(attributeList, MBEAN_DESCRIPTION, getMBeanObjectName());
     return this;
   }
@@ -78,5 +84,13 @@ public class CustomizedViewMonitor extends DynamicMBeanProvider {
 
   public void recordUpdateToAggregationLatency(long latency) {
     _updateToAggregationLatencyGauge.updateValue(latency);
+  }
+
+  /**
+   * Sets the number of customized view entries, one per resource partition and live instance, that
+   * have disagreed with the instance's customized state in ZooKeeper for two audits in a row.
+   */
+  public void updateStaleCustomizedViewEntryGauge(long count) {
+    _staleCustomizedViewEntryGauge.updateValue(count);
   }
 }
