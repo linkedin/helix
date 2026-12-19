@@ -91,6 +91,12 @@ public class CallbackEventExecutor {
         _futureCallBackProcessEvent =
             _threadPoolExecutor.submit(new CallbackProcessor(handler, event));
       } else {
+        // The queue keeps only the newest event per type. Keep a pending child change, otherwise
+        // the new children are never subscribed and their later changes are missed.
+        NotificationContext pending = _callBackEventQueue.get(eventType);
+        if (pending != null && pending.getIsChildChange()) {
+          event.setIsChildChange(true);
+        }
         _callBackEventQueue.put(eventType, event);
       }
     }

@@ -123,6 +123,15 @@ public class DedupEventBlockingQueue<T, E> {
   }
 
   /**
+   * Get the pending event of the given type without removing it
+   * @return the pending event of this type, or null if none
+   */
+  public synchronized E get(T type) {
+    Entry<T, E> entry = _eventMap.get(type);
+    return entry == null ? null : entry.getEvent();
+  }
+
+  /**
    * Get the queue size
    * @return integer size of the queue
    */
