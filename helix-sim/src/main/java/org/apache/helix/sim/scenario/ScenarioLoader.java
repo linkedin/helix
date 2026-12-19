@@ -516,10 +516,28 @@ public final class ScenarioLoader {
         case "top":
           report.top = ((Number) value).intValue();
           break;
+        case "capacityLimit":
+          report.capacityLimit = capacityLimit(value);
+          break;
         default:
           throw new IllegalArgumentException("Unknown report field '" + entry.getKey() + "'");
       }
     }
+  }
+
+  /** @return a utilization limit in percent, such as 85 or "85%", above 0 */
+  public static Double capacityLimit(Object value) {
+    String text = String.valueOf(value).trim();
+    double limit;
+    try {
+      limit = Double.parseDouble(text.endsWith("%") ? text.substring(0, text.length() - 1).trim() : text);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("capacityLimit must be a percentage such as 85, not '" + value + "'");
+    }
+    if (!(limit > 0) || Double.isInfinite(limit)) {
+      throw new IllegalArgumentException("capacityLimit must be above 0, not '" + value + "'");
+    }
+    return limit;
   }
 
   static String string(Object value, String defaultValue) {

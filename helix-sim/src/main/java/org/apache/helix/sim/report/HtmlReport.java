@@ -40,22 +40,52 @@ public final class HtmlReport {
     out.append("<title>").append(esc(report.title)).append("</title>");
     out.append("<style>")
         .append("body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:24px auto;")
-        .append("max-width:1200px;color:#222;line-height:1.45}")
-        .append("h1{font-size:24px;margin-bottom:4px}h2{font-size:19px;margin-top:32px;border-bottom:1px solid #ddd;")
-        .append("padding-bottom:4px}.sub{color:#666;margin-bottom:16px}")
+        .append("max-width:1200px;color:#1f2328;line-height:1.45;padding:0 16px}")
+        .append("h1{font-size:24px;margin-bottom:4px}h2{font-size:19px;margin-top:28px;border-bottom:1px solid #ddd;")
+        .append("padding-bottom:4px}.sub{color:#59636e;margin-bottom:16px;font-size:14px}")
         .append("table{border-collapse:collapse;margin:8px 0 16px;font-size:13px}")
         .append("th,td{border:1px solid #ddd;padding:4px 8px;text-align:right;vertical-align:top}")
-        .append("th{background:#f3f5f7}td:first-child,th:first-child{text-align:left}")
+        .append("th{background:#f3f5f7}td:first-child,th:first-child{text-align:left}th[title]{cursor:help}")
         .append(".PASS{background:#c6efce;font-weight:600}.FAIL{background:#ffc7ce;font-weight:600}")
         .append(".ERROR{background:#ffeb9c;font-weight:600}.txt{text-align:left}")
         .append(".chart{margin:8px 0 20px}.legend span{margin-right:14px;font-size:12px}")
+        .append(".badge{display:inline-block;padding:2px 10px;border-radius:12px;font-size:13px;font-weight:600;")
+        .append("margin-left:10px;vertical-align:middle}.badge.ok{background:#dafbe1;color:#116329}")
+        .append(".badge.warn{background:#fff8c5;color:#7d4e00}.badge.bad{background:#ffebe9;color:#a40e26}")
+        .append(".answer{border-left:6px solid #1a7f37;background:#f6fef9;padding:14px 18px;border-radius:6px;")
+        .append("font-size:16px;margin:8px 0 22px}.answer.warn{border-color:#bf8700;background:#fffbea}")
+        .append(".answer.bad{border-color:#cf222e;background:#fff5f5}")
+        .append(".tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}")
+        .append(".tile{border:1px solid #d1d9e0;border-radius:8px;padding:12px 14px;background:#fff}")
+        .append(".tile .label{font-size:13px;color:#59636e}.tile .value{font-size:22px;font-weight:600;margin:4px 0}")
+        .append(".tile .detail{font-size:13px;color:#59636e}.dot{display:inline-block;width:10px;height:10px;")
+        .append("border-radius:50%;margin-right:6px}.dot.ok{background:#1a7f37}.dot.warn{background:#bf8700}")
+        .append(".dot.bad{background:#cf222e}.dot.info{background:#8c959f}")
+        .append("tr.best td{background:#f0fff4;font-weight:600}.muted{color:#59636e;font-size:13px}")
+        .append("details{margin:8px 0;border:1px solid #d1d9e0;border-radius:6px;padding:8px 12px}")
+        .append("details>summary{cursor:pointer;font-weight:600;font-size:16px}")
+        .append("@media print{details{border:none}}")
         .append("</style></head><body>\n");
-    out.append("<h1>").append(esc(report.title)).append("</h1>");
+    out.append("<h1>").append(esc(report.title));
+    ReportContent.Summary summary = report.summary;
+    if (summary != null && summary.badge != null) {
+      out.append("<span class=\"badge ").append(esc(summary.status)).append("\">").append(esc(summary.badge))
+          .append("</span>");
+    }
+    out.append("</h1>");
     if (report.subtitle != null) {
       out.append("<div class=\"sub\">").append(esc(report.subtitle)).append("</div>");
     }
+    if (summary != null) {
+      summary(out, summary);
+      out.append("<h2>Details</h2>\n");
+    }
     for (ReportContent.Section section : report.sections) {
-      out.append("<h2>").append(esc(section.title)).append("</h2>\n");
+      if (summary != null) {
+        out.append("<details><summary>").append(esc(section.title)).append("</summary>\n");
+      } else {
+        out.append("<h2>").append(esc(section.title)).append("</h2>\n");
+      }
       for (Object block : section.blocks) {
         if (block instanceof String) {
           out.append("<p>").append(esc((String) block)).append("</p>\n");
@@ -71,19 +101,62 @@ public final class HtmlReport {
           chart(out, (ReportContent.Chart) block);
         }
       }
+      if (summary != null) {
+        out.append("</details>\n");
+      }
     }
     out.append("</body></html>\n");
     return out.toString();
   }
 
+  private static void summary(StringBuilder out, ReportContent.Summary summary) {
+    out.append("<div class=\"answer ").append(esc(summary.status)).append("\">");
+    for (int i = 0; i < summary.answer.size(); i++) {
+      String sentence = esc(summary.answer.get(i));
+      out.append(i == 0 ? "<b>" + sentence + "</b>" : " " + sentence);
+    }
+    out.append("</div>\n");
+    if (!summary.tiles.isEmpty()) {
+      out.append("<h2>Key numbers</h2><div class=\"tiles\">");
+      for (ReportContent.Tile tile : summary.tiles) {
+        List<String> stats = new java.util.ArrayList<>();
+        tile.stats.forEach((k, v) -> stats.add(k + " = " + ReportContent.number(v)));
+        out.append("<div class=\"tile\"").append(stats.isEmpty() ? "" : " title=\"" + esc(String.join("; ", stats))
+            + "\"").append("><div class=\"label\"><span class=\"dot ").append(esc(tile.status)).append("\"></span>")
+            .append(esc(tile.label)).append("</div><div class=\"value\">").append(esc(tile.value)).append("</div>")
+            .append("<div class=\"detail\">").append(esc(tile.detail)).append("</div></div>");
+      }
+      out.append("</div>\n");
+    }
+    if (summary.compared != null) {
+      out.append("<h2>Compared</h2>");
+      table(out, summary.compared);
+      if (summary.comparedNote != null) {
+        out.append("<div class=\"muted\">").append(esc(summary.comparedNote)).append("</div>\n");
+      }
+    }
+    if (!summary.caveats.isEmpty()) {
+      out.append("<h2>Good to know</h2><ul>");
+      for (String caveat : summary.caveats) {
+        out.append("<li>").append(esc(caveat)).append("</li>");
+      }
+      out.append("</ul>\n");
+    }
+  }
+
   private static void table(StringBuilder out, ReportContent.Table table) {
     out.append("<table><tr>");
-    for (String column : table.header) {
-      out.append("<th>").append(esc(column)).append("</th>");
+    for (int i = 0; i < table.header.size(); i++) {
+      String hint = i < table.hints.size() ? table.hints.get(i) : null;
+      // Headers align with their cells: right over numbers, left over text.
+      String align = i > 0 && !numericColumn(table, i) ? " class=\"txt\"" : "";
+      out.append("<th").append(align).append(hint == null ? "" : " title=\"" + esc(hint) + "\"").append('>')
+          .append(esc(table.header.get(i))).append("</th>");
     }
     out.append("</tr>\n");
-    for (List<String> row : table.rows) {
-      out.append("<tr>");
+    for (int r = 0; r < table.rows.size(); r++) {
+      List<String> row = table.rows.get(r);
+      out.append(r == table.highlight ? "<tr class=\"best\">" : "<tr>");
       for (int i = 0; i < row.size(); i++) {
         String cell = row.get(i);
         String kind = i < table.kinds.size() ? table.kinds.get(i) : null;
@@ -104,6 +177,21 @@ public final class HtmlReport {
       out.append("</tr>\n");
     }
     out.append("</table>\n");
+  }
+
+  private static boolean numericColumn(ReportContent.Table table, int column) {
+    boolean any = false;
+    for (List<String> row : table.rows) {
+      String cell = column < row.size() ? row.get(column) : "";
+      if (cell == null || cell.isEmpty()) {
+        continue;
+      }
+      any = true;
+      if (!cell.replace(",", "").replace("+", "").matches("-?[0-9.]+%?")) {
+        return false;
+      }
+    }
+    return any;
   }
 
   /** Green at or below {@code low}, yellow at {@code mid}, red at or above {@code high}. */

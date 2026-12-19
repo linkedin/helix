@@ -19,7 +19,10 @@ package org.apache.helix.sim.report;
  * under the License.
  */
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** Renders report content as Markdown. Charts are HTML-only and are listed by title. */
 public final class MarkdownReport {
@@ -32,8 +35,14 @@ public final class MarkdownReport {
     if (report.subtitle != null) {
       out.append(report.subtitle).append("\n\n");
     }
+    ReportContent.Summary summary = report.summary;
+    if (summary != null) {
+      summary(out, summary);
+      out.append("## Details\n\n");
+    }
+    String heading = summary != null ? "### " : "## ";
     for (ReportContent.Section section : report.sections) {
-      out.append("## ").append(section.title).append("\n\n");
+      out.append(heading).append(section.title).append("\n\n");
       boolean chartNote = false;
       for (Object block : section.blocks) {
         if (block instanceof String) {
@@ -54,6 +63,42 @@ public final class MarkdownReport {
     return out.toString();
   }
 
+  private static final Map<String, String> DOTS = new HashMap<>();
+
+  static {
+    DOTS.put("ok", "\uD83D\uDFE2");
+    DOTS.put("warn", "\uD83D\uDFE1");
+    DOTS.put("bad", "\uD83D\uDD34");
+    DOTS.put("info", "\u26AA");
+  }
+
+  private static void summary(StringBuilder out, ReportContent.Summary summary) {
+    out.append("> ").append(DOTS.getOrDefault(summary.status, "")).append(" **").append(summary.badge).append(".** ")
+        .append(String.join(" ", summary.answer)).append("\n\n");
+    if (!summary.tiles.isEmpty()) {
+      out.append("## Key numbers\n\n");
+      ReportContent.Table tiles = new ReportContent.Table("", "Key number", "Value", "Detail");
+      for (ReportContent.Tile tile : summary.tiles) {
+        tiles.row(Arrays.asList(DOTS.getOrDefault(tile.status, ""), tile.label, tile.value, tile.detail));
+      }
+      table(out, tiles);
+    }
+    if (summary.compared != null) {
+      out.append("## Compared\n\n");
+      table(out, summary.compared);
+      if (summary.comparedNote != null) {
+        out.append(summary.comparedNote).append("\n\n");
+      }
+    }
+    if (!summary.caveats.isEmpty()) {
+      out.append("## Good to know\n\n");
+      for (String caveat : summary.caveats) {
+        out.append("- ").append(caveat).append('\n');
+      }
+      out.append('\n');
+    }
+  }
+
   private static void table(StringBuilder out, ReportContent.Table table) {
     out.append('|');
     for (String column : table.header) {
@@ -64,10 +109,11 @@ public final class MarkdownReport {
       out.append(i > 0 && numericColumn(table, i) ? "--:|" : "---|");
     }
     out.append('\n');
-    for (List<String> row : table.rows) {
+    for (int r = 0; r < table.rows.size(); r++) {
       out.append('|');
-      for (String cell : row) {
-        out.append(' ').append(escape(cell)).append(" |");
+      for (String cell : table.rows.get(r)) {
+        String text = escape(cell);
+        out.append(' ').append(r == table.highlight && !text.isEmpty() ? "**" + text + "**" : text).append(" |");
       }
       out.append('\n');
     }

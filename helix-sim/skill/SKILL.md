@@ -62,9 +62,19 @@ builds the package on first use and whenever the sources are newer than it, and 
    not production time (each serves the best possible at once). For clusters with more than about 100
    instances prefer the dry run.
    Exit code 0 means every variant passed, 1 a variant failed its criteria, 2 an error.
-5. **Report back:** the verdict per variant, the key stats at the start and end (from the console and
-   `report.md`), and the paths of `report.html` and `report.md`. Offer xlsx
-   (`python3 scripts/render_xlsx.py <run folder>`) or a Google Sheet only if useful.
+5. **Report back from `summary.json`** in the run folder (the console prints its path). It holds the
+   summary at the top of the report: `answer` (sentences made from the numbers), `keyNumbers` (each with
+   the raw `stats` behind it), `compared` (one row per variant) and `goodToKnow` (at most three caveats).
+   - Answer the user's exact question in two to four sentences, quoting only numbers that are in
+     `summary.json`; never compute or round new ones. Then add its `goodToKnow` items that matter for the
+     question, and the paths of `report.html` and `report.md`.
+   - Say "leader (top state)" and "node", as the report does.
+   - Judge the busiest node only against a limit the user gave ("stay under 85% disk"): pass it as
+     `--capacity-limit 85` on `run` (or `report.capacityLimit: 85` in the scenario), and the summary
+     marks the busiest node against it. Without one, report the busiest node as it is. To change the
+     limit afterwards, re-render with `scripts/helix-sim report <run folder> --capacity-limit 85`.
+   - The first variant is the headline answer of a scale-down: put the one the user asked about first.
+   - Offer xlsx (`python3 scripts/render_xlsx.py <run folder>`) or a Google Sheet only if useful.
 
 ### Scale-down questions
 
@@ -111,7 +121,8 @@ take, with the hard constraints that blocked it, such as FAULT_ZONE and NODE_CAP
   step when that matters.
 - If the failure names drain blockers (replicas in ERROR, or whose partition has a replica in ERROR, on an
   instance being evacuated), say that the limit is those replicas, not capacity: list them (the report's
-  table has resource, partition and state) and give the answer again once they are reset or dropped, or
+  per-node table counts them, and `left_on_evacuating_<variant>.csv` in the run folder lists every replica
+  left, with resource, partition and state) and give the answer again once they are reset or dropped, or
   with a removal list that skips those instances. SEMI_AUTO and CUSTOMIZED replicas do not hold up an
   evacuation; `evacuation.operatorPlacedReplicas` says how many the operator must move.
 - Report the hottest instance after the removal and the in-flight peak (an instance holding old and
@@ -194,7 +205,8 @@ exit:
   timeout: 20m                 # wall clock
   maxSimTime: 3d               # virtual time
   failOnRebalanceFailure: true
-report: {formats: [md, html], stats: [skew.top.CU, moves.topState], perNode: [start, end]}
+report: {formats: [md, html], stats: [skew.top.CU, moves.topState], perNode: [start, end],
+         capacityLimit: 85}       # optional: mark the busiest node against 85% (CLI: --capacity-limit)
 ```
 
 Events: `disable`, `enable`, `setOperation {nodes, operation, source}` (source `ADMIN` by default, which

@@ -36,12 +36,22 @@ public class ReportContent {
     public final List<List<String>> rows = new ArrayList<>();
     /** Optional per-column kind used for colouring: skew, util, verdict or null. */
     public final List<String> kinds = new ArrayList<>();
+    /** Optional per-column hover text (HTML), such as the raw stat name behind a plain header. */
+    public final List<String> hints = new ArrayList<>();
+    /** A row to highlight, or -1. */
+    public int highlight = -1;
 
     public Table(String... columns) {
       for (String column : columns) {
         header.add(column);
         kinds.add(null);
+        hints.add(null);
       }
+    }
+
+    public Table hint(int column, String hint) {
+      hints.set(column, hint);
+      return this;
     }
 
     public Table kind(int column, String kind) {
@@ -107,9 +117,48 @@ public class ReportContent {
     public String xLabel = "round";
   }
 
+  /** One key number of the summary: a plain label, the value, a line of context and a status. */
+  public static class Tile {
+    public String label;
+    public String value;
+    public String detail;
+    /** ok, warn, bad or info. */
+    public String status = "info";
+    /** The raw stats behind the tile, for hover text and summary.json. */
+    public Map<String, Object> stats = new LinkedHashMap<>();
+
+    public Tile() {
+    }
+
+    Tile(String label, String value, String detail, String status) {
+      this.label = label;
+      this.value = value;
+      this.detail = detail;
+      this.status = status;
+    }
+  }
+
+  /** The summary at the top of a report, written for people who run a service on Helix. */
+  public static class Summary {
+    /** events, replay, compare or scale-down. */
+    public String type;
+    /** ok, warn or bad. */
+    public String status;
+    public String badge;
+    public List<String> answer = new ArrayList<>();
+    public List<Tile> tiles = new ArrayList<>();
+    public Table compared;
+    public String comparedNote;
+    public List<String> caveats = new ArrayList<>();
+  }
+
   public String title;
   public String subtitle;
+  /** Shown first; the sections follow as details. */
+  public Summary summary;
   public final List<Section> sections = new ArrayList<>();
+  /** Other files the report writes into the run folder: name to content. */
+  public final Map<String, String> files = new LinkedHashMap<>();
 
   public Section section(String title) {
     Section section = new Section(title);

@@ -80,7 +80,9 @@ public final class SimCli {
       "  inspect DIR [--focus-key CU]                         stats of the cluster as it is, no simulation",
       "  run    DIR --scenario FILE|preset:NAME [--mode dry-run|local] [--focus-key KEY] [-o RUN_DIR] [-j N]",
       "         [--until COND] [--fail-if COND] [--max-rounds N] [--timeout 20m] [--variant NAME] [--format md,html]",
-      "  report RUN_DIR [--format md,html]                    re-render reports from the raw results",
+      "         [--capacity-limit 85]                        mark the busiest node against this utilization %",
+      "  report RUN_DIR [--format md,html] [--capacity-limit 85]",
+      "                                                       re-render reports and summary.json from the raw results",
       "  up     DIR [--zk-port 2199] [--compression 3600] [--latency-ms 0]",
       "                                                       start the cluster as a real local Helix cluster",
       "  presets                                              list bundled scenario presets",
@@ -150,8 +152,8 @@ public final class SimCli {
     OPTIONS.put("setup zk-dump", Arrays.asList("dump", "cluster", "captured-at"));
     OPTIONS.put("inspect", Arrays.asList("focus-key", "out"));
     OPTIONS.put("run", Arrays.asList("scenario", "mode", "focus-key", "out", "parallel", "until", "fail-if",
-        "max-rounds", "timeout", "variant", "format", "no-report"));
-    OPTIONS.put("report", Arrays.asList("format"));
+        "max-rounds", "timeout", "variant", "format", "no-report", "capacity-limit"));
+    OPTIONS.put("report", Arrays.asList("format", "capacity-limit"));
     OPTIONS.put("up", Arrays.asList("zk-port", "compression", "latency-ms"));
     OPTIONS.put("presets", Collections.emptyList());
   }
@@ -329,6 +331,9 @@ public final class SimCli {
     if (options.get("format") != null) {
       scenario.report.formats = ClusterConfigOverrides.strings(options.get("format"));
     }
+    if (options.get("capacity-limit") != null) {
+      scenario.report.capacityLimit = ScenarioLoader.capacityLimit(options.get("capacity-limit"));
+    }
     // Checked before the run, not after it.
     Reports.checkFormats(scenario.report.formats);
     if (scenario.search != null) {
@@ -426,6 +431,7 @@ public final class SimCli {
       for (Path file : Reports.render(out, scenario.report.formats)) {
         _out.println("Report: " + file.toAbsolutePath());
       }
+      _out.println("Summary: " + out.resolve(RunOutput.SUMMARY_JSON).toAbsolutePath());
       if (scenario.report.formats.contains("xlsx")) {
         _out.println("xlsx: python3 <skill>/scripts/render_xlsx.py " + out.toAbsolutePath());
       }
@@ -465,6 +471,9 @@ public final class SimCli {
     Map<String, Object> report = new LinkedHashMap<>();
     report.put("formats", scenario.report.formats);
     report.put("stats", scenario.report.stats);
+    if (scenario.report.capacityLimit != null) {
+      report.put("capacityLimit", scenario.report.capacityLimit);
+    }
     map.put("report", report);
     map.put("variants", new ArrayList<>(scenario.variants.keySet()));
     if (scenario.search != null) {
@@ -481,9 +490,12 @@ public final class SimCli {
     Path dir = Paths.get(options.positional.get(0));
     List<String> formats = ClusterConfigOverrides.strings(options.get("format", "md,html"));
     Reports.checkFormats(formats);
-    for (Path file : Reports.render(dir, formats)) {
+    Double limit = options.get("capacity-limit") == null ? null
+        : ScenarioLoader.capacityLimit(options.get("capacity-limit"));
+    for (Path file : Reports.render(dir, formats, limit)) {
       _out.println("Report: " + file.toAbsolutePath());
     }
+    _out.println("Summary: " + dir.resolve(RunOutput.SUMMARY_JSON).toAbsolutePath());
     return 0;
   }
 

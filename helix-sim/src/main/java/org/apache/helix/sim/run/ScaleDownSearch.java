@@ -435,6 +435,15 @@ class ScaleDownSearch {
     if (!"none".equals(_zoneOutage)) {
       summary.put("outageFeasibleIf", _outageFeasibleIf.toString());
       summary.put("outageCriterion", Scenario.SearchSpec.outageCriterion(_outageFeasibleIf));
+      // Without MIN_ACTIVE_REPLICAS, WAGED keeps every replica up through an outage: the report says so.
+      int unset = 0;
+      for (IdealState idealState : state.getWagedIdealStates().values()) {
+        if (idealState.getMinActiveReplicas() < 0) {
+          unset++;
+        }
+      }
+      summary.put("minActiveResources", state.getWagedIdealStates().size());
+      summary.put("minActiveUnset", unset);
     }
     if (zoneLossNote != null) {
       summary.put("note", zoneLossNote);

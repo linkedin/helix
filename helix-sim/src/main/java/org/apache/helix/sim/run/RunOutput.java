@@ -38,6 +38,8 @@ import org.apache.helix.sim.util.Json;
 public class RunOutput {
   public static final String RUN_JSON = "run.json";
   public static final String ROUNDS = "rounds.jsonl";
+  /** The report's summary as data, for tools and the Copilot skill. */
+  public static final String SUMMARY_JSON = "summary.json";
   private final Path _dir;
 
   /**
@@ -68,7 +70,8 @@ public class RunOutput {
   /** @return true for the names of files a run or its reports write */
   static boolean isOutput(String name) {
     return name.equals(ROUNDS) || name.equals(RUN_JSON) || name.matches("nodes_.*\\.csv")
-        || name.equals("report.md") || name.equals("report.html") || name.equals("report.xlsx");
+        || name.equals("report.md") || name.equals("report.html") || name.equals("report.xlsx")
+        || name.equals(SUMMARY_JSON) || name.matches("left_on_evacuating_.*\\.csv");
   }
 
   public Path dir() {
@@ -81,6 +84,11 @@ public class RunOutput {
       writer.write(Json.compact(record));
       writer.newLine();
     }
+  }
+
+  /** @return the CSV with every replica left on the evacuating nodes when a variant's first failing removal stopped */
+  public static String leftOnEvacuatingFile(String variant) {
+    return "left_on_evacuating_" + safe(variant) + ".csv";
   }
 
   public static String nodesFile(String variant, int round) {

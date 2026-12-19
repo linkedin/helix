@@ -314,8 +314,32 @@ zone. `run.json` has the same under `variants[].search`. Searches run in dry-run
 
 Each run folder holds `run.json`, `rounds.jsonl` (one record per variant and round with every stat),
 `nodes_<variant>_<round>.csv` (per-instance loads), `report.md` and `report.html` (self-contained, with
-inline SVG charts and no external resources). `skill/scripts/render_xlsx.py <run folder>` writes a
-colour-coded `report.xlsx`.
+inline SVG charts and no external resources), and `summary.json`. `skill/scripts/render_xlsx.py <run
+folder>` writes a colour-coded `report.xlsx`.
+
+Reports are written for the team that runs the service, not only for Helix developers. Every report
+starts with a summary:
+
+- **The answer** in a few sentences, made from templates per kind of run: events (did any partition lose
+  its leader, what moved, the busiest node), a replay, a comparison of variants (the most even leader
+  load, the least movement, what changes nothing) or a scale-down (how many nodes can go, from which
+  zones, and why one more fails, in plain words).
+- **Key numbers:** six tiles, such as partitions without a leader (top state), data moved, leader balance
+  and the busiest node, each with start, worst and end.
+- **Compared:** one row per variant, with the best (or, for a scale-down, the headline) row highlighted.
+- **Good to know:** at most three caveats picked by rules, such as a fidelity flag of the copy, rounds in
+  maintenance mode, `MIN_ACTIVE_REPLICAS` not set, a different controller version, a generated cluster
+  or a dry run.
+
+Everything else follows under Details (folded in HTML), with plain labels and the stat names as hover
+text and in the glossary. The busiest node is marked good or bad only against a limit the user gives
+(`report.capacityLimit: 85` in the scenario, or `--capacity-limit 85` on `run` and `report`); without one
+it is reported as it is. The first variant of a scale-down is its headline answer. `summary.json` holds
+the same summary as data, with the raw stats behind each key number, for tools and the Copilot skill.
+
+Utilization in the summary is a share of full capacity; a scale-down's reserve is shown on its own. The
+replicas still on the instances being removed when a scale-down probe fails are counted per instance in
+the report and listed in full in `left_on_evacuating_<variant>.csv`.
 
 Capacity-weighted stats cover WAGED resources and use the same WAGED code that resolves weights and
 capacities; replica and leader counts cover every resource. Skew is max/mean of utilization (load ÷
