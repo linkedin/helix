@@ -17,7 +17,7 @@
   ~ under the License.
   -->
 
-<section class="list-status" fxLayout="row" fxLayoutAlign="start center">
+<section class="list-status" fxLayout="row wrap" fxLayoutAlign="start center">
   <mat-spinner *ngIf="loading" diameter="18"></mat-spinner>
 
   <span
@@ -56,18 +56,19 @@
     </button>
   </span>
 
-  <span fxFlex="1 1 auto"></span>
-
-  <button
-    mat-icon-button
-    class="refresh-button"
-    (click)="refresh.emit()"
-    [disabled]="loading"
-    matTooltip="Refresh"
-    aria-label="Refresh"
-  >
-    <mat-icon>refresh</mat-icon>
-  </button>
+  <span class="list-status-actions">
+    <ng-content select="[hiListStatusActions]"></ng-content>
+    <button
+      mat-icon-button
+      class="refresh-button"
+      (click)="refresh.emit()"
+      [disabled]="loading"
+      matTooltip="Refresh"
+      aria-label="Refresh"
+    >
+      <mat-icon>refresh</mat-icon>
+    </button>
+  </span>
 </section>
 
 <section

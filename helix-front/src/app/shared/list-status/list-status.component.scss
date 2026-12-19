@@ -27,6 +27,11 @@
   .status-message {
     display: inline-flex;
     align-items: center;
+    // the message takes the row and wraps its own text; the actions only move
+    // to a second line when the row is narrower than this basis plus them
+    flex: 1 1 12rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
 
     mat-icon {
       font-size: 18px;
@@ -43,6 +48,13 @@
 
   mat-spinner {
     margin-right: 8px;
+  }
+
+  .list-status-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
   }
 
   .refresh-button {
