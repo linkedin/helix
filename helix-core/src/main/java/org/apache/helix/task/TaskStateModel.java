@@ -87,7 +87,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info("Task {} completed with result {}.", taskPartition, r);
 
@@ -164,7 +164,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     if (r.getStatus() != TaskResult.Status.FATAL_FAILED && r.getStatus() != TaskResult.Status.CANCELED) {
       throw new IllegalStateException(String.format(
@@ -200,7 +200,7 @@ public class TaskStateModel extends StateModel {
       return;
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info(String.format("Task partition %s returned result %s.", taskPartition, r));
     _taskRunner = null;
@@ -240,7 +240,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info(String.format("Task partition %s returned result %s.", taskPartition, r));
     _taskRunner = null;

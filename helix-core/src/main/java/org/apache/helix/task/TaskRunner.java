@@ -43,6 +43,7 @@ public class TaskRunner implements Runnable {
   static final long DEFAULT_FINAL_STATE_RETRY_TIMEOUT_MS = 30 * 60 * 1000L;
   static final long DEFAULT_FINAL_STATE_RETRY_INITIAL_INTERVAL_MS = 1000L;
   static final long DEFAULT_FINAL_STATE_RETRY_MAX_INTERVAL_MS = 15 * 1000L;
+  static final int MAX_WRITE_FALSE_ATTEMPTS = 3;
 
   private enum WriteOutcome {
     WRITTEN,
@@ -59,7 +60,7 @@ public class TaskRunner implements Runnable {
   private final Object _startedSync = new Object();
   // Synchronization object used to signal that the task has finished.
   private final Object _doneSync = new Object();
-  // Synchronization object used to wake a retrying final-state write on reset().
+  // Synchronization object used to wake a retrying final-state write on reset() or controller cancel.
   private final Object _resetSync = new Object();
   private final Task _task;
   private final long _finalStateRetryTimeoutMs;
@@ -75,6 +76,8 @@ public class TaskRunner implements Runnable {
   private volatile boolean _done = false;
   // If true, the participant reset this partition (manager disconnect or new session).
   private volatile boolean _reset = false;
+  // If true, a controller transition is moving this partition out of RUNNING, so do not retry a failed write.
+  private volatile boolean _retryAborted = false;
   private TaskStateModel _stateModel;
 
 
@@ -170,6 +173,19 @@ public class TaskRunner implements Runnable {
   }
 
   /**
+   * Called by controller-driven transitions leaving RUNNING (STOPPED, DROPPED, INIT, TASK_ABORTED).
+   * Cancels the task if still running and wakes any pending final-state retry so waitTillDone()
+   * does not block the state-transition thread.
+   */
+  void cancelForTransition() {
+    synchronized (_resetSync) {
+      _retryAborted = true;
+      _resetSync.notifyAll();
+    }
+    cancel();
+  }
+
+  /**
    * Called when the participant resets this partition. Cancels the task and wakes any pending
    * final-state retry so it stops immediately, since Helix no longer expects this session's state.
    */
@@ -237,6 +253,7 @@ public class TaskRunner implements Runnable {
   private void updateCurrentState(TaskPartitionState state) {
     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(_finalStateRetryTimeoutMs);
     long backoffMs = _finalStateRetryInitialIntervalMs;
+    int writeFalseAttempts = 0;
     for (int attempt = 1; ; attempt++) {
       if (shouldStopRetrying(state)) {
         return;
@@ -268,6 +285,14 @@ public class TaskRunner implements Runnable {
           if (outcome == WriteOutcome.SKIPPED_UNREGISTERED) {
             return;
           }
+          writeFalseAttempts++;
+          if (writeFalseAttempts >= MAX_WRITE_FALSE_ATTEMPTS) {
+            LOG.error(
+                "Giving up writing state {} for instance {}, session id {}, task partition {} "
+                    + "after {} consecutive failed ZK updates; current state remains RUNNING.",
+                state, _instance, _sessionId, _taskPartition, writeFalseAttempts);
+            return;
+          }
           failureReason = "ZK current state update returned false";
         }
       } catch (ZkInterruptedException e) {
@@ -275,11 +300,16 @@ public class TaskRunner implements Runnable {
             _taskPartition);
         return;
       } catch (Exception e) {
+        writeFalseAttempts = 0;
         failureReason = e.getMessage();
         failureCause = e;
       }
 
-      if (shouldStopRetrying(state)) {
+      if (shouldStopRetrying(state) || _retryAborted) {
+        if (_retryAborted) {
+          LOG.warn("Controller transition superseded state {} for task partition {}, stopping retry.",
+              state, _taskPartition);
+        }
         return;
       }
       long remainingNanos = deadline - System.nanoTime();
@@ -297,6 +327,9 @@ public class TaskRunner implements Runnable {
       if (!waitForRetry(sleepMs)) {
         if (_reset) {
           LOG.warn("Task partition {} was reset, not writing state {}.", _taskPartition, state);
+        } else if (_retryAborted) {
+          LOG.warn("Controller transition superseded state {} for task partition {}, stopping retry.",
+              state, _taskPartition);
         } else {
           LOG.warn("Interrupted while retrying state {} for task partition {}.", state,
               _taskPartition);
@@ -347,10 +380,10 @@ public class TaskRunner implements Runnable {
       return false;
     }
     if (waitMs <= 0) {
-      return !_reset;
+      return !_reset && !_retryAborted;
     }
     synchronized (_resetSync) {
-      if (_reset) {
+      if (_reset || _retryAborted) {
         return false;
       }
       try {
@@ -359,7 +392,7 @@ public class TaskRunner implements Runnable {
         Thread.currentThread().interrupt();
         return false;
       }
-      return !_reset;
+      return !_reset && !_retryAborted;
     }
   }
 

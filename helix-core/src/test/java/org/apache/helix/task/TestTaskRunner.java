@@ -27,6 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixDataAccessor;
@@ -129,7 +130,7 @@ public class TestTaskRunner {
   private static class FlakyManager extends MockManager {
     final AtomicInteger _failuresLeft = new AtomicInteger();
     volatile String _liveSessionId;
-    volatile RuntimeException _customException;
+    volatile Supplier<RuntimeException> _customExceptionSupplier;
     volatile CountDownLatch _onFailure;
     volatile HelixDataAccessor _overrideAccessor;
     volatile ZkHelixPropertyStore<ZNRecord> _propertyStore;
@@ -141,8 +142,9 @@ public class TestTaskRunner {
 
     @Override
     public HelixDataAccessor getHelixDataAccessor() {
-      if (_customException != null) {
-        throw _customException;
+      Supplier<RuntimeException> supplier = _customExceptionSupplier;
+      if (supplier != null) {
+        throw supplier.get();
       }
       if (_failuresLeft.getAndDecrement() > 0) {
         CountDownLatch latch = _onFailure;
@@ -414,8 +416,12 @@ public class TestTaskRunner {
 
     TaskRunner taskRunner = createFastRetryTaskRunner(manager,
         constantTask(new TaskResult(TaskResult.Status.COMPLETED, "done")), stateModel, 5_000L);
-    manager._customException = new ZkInterruptedException(new InterruptedException("shutdown"));
+    // Construct ZkInterruptedException inside getHelixDataAccessor() so the interrupt flag is
+    // initially false on this thread and only set when the lookup throws.
+    manager._customExceptionSupplier =
+        () -> new ZkInterruptedException(new InterruptedException("shutdown"));
     try {
+      Assert.assertFalse(Thread.currentThread().isInterrupted());
       taskRunner.run();
       Assert.assertTrue(Thread.currentThread().isInterrupted(),
           "Interrupt flag must remain set after ZkInterruptedException.");
@@ -427,6 +433,102 @@ public class TestTaskRunner {
           "Interrupted write must not fall through and write TASK_ERROR.");
     } finally {
       Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void testStopsRetryingAfterPermanentWriteFailure() {
+    FlakyManager manager = new FlakyManager();
+    AtomicInteger writeAttempts = new AtomicInteger();
+    HelixDataAccessor failingAccessor = new MockAccessor("testCluster") {
+      @Override
+      public <T extends HelixProperty> boolean updateProperty(PropertyKey key, T value) {
+        writeAttempts.incrementAndGet();
+        return false;
+      }
+    };
+    manager._overrideAccessor = failingAccessor;
+    Builder keyBuilder = failingAccessor.keyBuilder();
+    failingAccessor.setProperty(keyBuilder.instanceConfig(manager.getInstanceName()),
+        new InstanceConfig(manager.getInstanceName()));
+    TaskStateModel stateModel = createStateModel(manager);
+
+    TaskRunner taskRunner = createFastRetryTaskRunner(manager,
+        constantTask(new TaskResult(TaskResult.Status.COMPLETED, "done")), stateModel, 60_000L);
+    long start = System.nanoTime();
+    taskRunner.run();
+
+    Assert.assertEquals(writeAttempts.get(), TaskRunner.MAX_WRITE_FALSE_ATTEMPTS,
+        "Permanent updateProperty=false failures must be capped instead of retrying until deadline.");
+    Assert.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 5_000L);
+    Assert.assertEquals(stateModel.getCurrentState(), TaskPartitionState.RUNNING.name());
+  }
+
+  @Test
+  public void testControllerTransitionAbortsPendingRetry() throws Exception {
+    FlakyManager manager = new FlakyManager();
+    HelixDataAccessor accessor = manager.getHelixDataAccessor();
+    Builder keyBuilder = accessor.keyBuilder();
+    accessor.setProperty(keyBuilder.instanceConfig(manager.getInstanceName()),
+        new InstanceConfig(manager.getInstanceName()));
+
+    JobConfig.Builder jobCfgBuilder = new JobConfig.Builder().setWorkflow("wf").setCommand("cmd")
+        .setTargetResource("targetDb").setTimeoutPerTask(60_000L);
+    accessor.setProperty(keyBuilder.resourceConfig(RESOURCE_NAME),
+        new HelixProperty(jobCfgBuilder.build().getRecord()));
+
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = Mockito.mock(ZkHelixPropertyStore.class);
+    Mockito.when(propertyStore.get(Mockito.anyString(), Mockito.isNull(),
+        Mockito.eq(AccessOption.PERSISTENT)))
+        .thenReturn(new JobContext(new ZNRecord(RESOURCE_NAME)).getRecord());
+    manager._propertyStore = propertyStore;
+
+    CountDownLatch retryEntered = new CountDownLatch(1);
+    CountDownLatch taskCanFinish = new CountDownLatch(1);
+    Map<String, TaskFactory> registry = new HashMap<>();
+    registry.put("cmd", ctx -> new Task() {
+      @Override
+      public TaskResult run() {
+        try {
+          taskCanFinish.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return new TaskResult(TaskResult.Status.COMPLETED, "done");
+      }
+
+      @Override
+      public void cancel() {
+      }
+    });
+
+    ScheduledExecutorService taskExecutor = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService timerExecutor = Executors.newSingleThreadScheduledExecutor();
+    try {
+      TaskStateModel stateModel =
+          new TaskStateModel(manager, registry, taskExecutor, timerExecutor);
+      Message msg = new Message(Message.MessageType.STATE_TRANSITION, "msg1");
+      msg.setResourceName(RESOURCE_NAME);
+      msg.setPartitionName(PARTITION_NAME);
+      msg.setTgtName(manager.getInstanceName());
+      msg.setTgtSessionId(manager.getSessionId());
+
+      stateModel.onBecomeRunningFromInit(msg, new NotificationContext(manager));
+
+      manager._onFailure = retryEntered;
+      manager._failuresLeft.set(Integer.MAX_VALUE);
+      taskCanFinish.countDown();
+      Assert.assertTrue(retryEntered.await(5, TimeUnit.SECONDS));
+
+      long stopStart = System.nanoTime();
+      String info = stateModel.onBecomeStoppedFromRunning(msg, new NotificationContext(manager));
+      Assert.assertEquals(info, "done");
+      Assert.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStart) < 5_000L,
+          "Controller STOPPED transition must wake a pending retry and not block in waitTillDone().");
+    } finally {
+      taskExecutor.shutdownNow();
+      timerExecutor.shutdownNow();
     }
   }
 
