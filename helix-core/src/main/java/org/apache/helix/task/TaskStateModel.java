@@ -40,8 +40,8 @@ public class TaskStateModel extends StateModel {
   private final HelixManager _manager;
   private final ScheduledExecutorService _taskExecutor;
   private final Map<String, TaskFactory> _taskFactoryRegistry;
-  private ScheduledFuture _timeoutTask;
-  private TaskRunner _taskRunner;
+  private volatile ScheduledFuture _timeoutTask;
+  private volatile TaskRunner _taskRunner;
   private final ScheduledExecutorService _timeoutTaskExecutor;
 
   public TaskStateModel(HelixManager manager, Map<String, TaskFactory> taskFactoryRegistry,
@@ -87,7 +87,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info("Task {} completed with result {}.", taskPartition, r);
 
@@ -164,7 +164,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     if (r.getStatus() != TaskResult.Status.FATAL_FAILED && r.getStatus() != TaskResult.Status.CANCELED) {
       throw new IllegalStateException(String.format(
@@ -200,7 +200,7 @@ public class TaskStateModel extends StateModel {
       return;
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info(String.format("Task partition %s returned result %s.", taskPartition, r));
     _taskRunner = null;
@@ -240,7 +240,7 @@ public class TaskStateModel extends StateModel {
           "Invalid state transition. There is no running task for partition %s.", taskPartition));
     }
 
-    _taskRunner.cancel();
+    _taskRunner.cancelForTransition();
     TaskResult r = _taskRunner.waitTillDone();
     LOG.info(String.format("Task partition %s returned result %s.", taskPartition, r));
     _taskRunner = null;
@@ -273,12 +273,14 @@ public class TaskStateModel extends StateModel {
 
   @Override
   public void reset() {
-    if (_taskRunner != null) {
-      _taskRunner.cancel();
+    TaskRunner taskRunner = _taskRunner;
+    if (taskRunner != null) {
+      taskRunner.reset();
       _taskRunner = null;
     }
-    if (_timeoutTask != null) {
-      _timeoutTask.cancel(false);
+    ScheduledFuture timeoutTask = _timeoutTask;
+    if (timeoutTask != null) {
+      timeoutTask.cancel(false);
       _timeoutTask = null;
     }
   }
@@ -337,8 +339,9 @@ public class TaskStateModel extends StateModel {
     _timeoutTask = _timeoutTaskExecutor.schedule(new TimerTask() {
       @Override
       public void run() {
-        if (_taskRunner != null) {
-          _taskRunner.timeout();
+        TaskRunner taskRunner = _taskRunner;
+        if (taskRunner != null) {
+          taskRunner.timeout();
         }
       }
     }, cfg.getTimeoutPerTask(), TimeUnit.MILLISECONDS);
