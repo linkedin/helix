@@ -42,6 +42,7 @@ import com.google.common.util.concurrent.MoreExecutors;
 import org.apache.helix.HelixConstants;
 import org.apache.helix.HelixRebalanceException;
 import org.apache.helix.NotificationContext;
+import org.apache.helix.TestHelper;
 import org.apache.helix.common.ZkTestBase;
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
@@ -446,32 +447,29 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
   public void testRelocationGuardsTwoPassAndScaleBound() throws Exception {
     Partition p0 = new Partition(RES + "_0");
     Partition p1 = new Partition(RES + "_1");
-    List<InstanceConfig> emptyNodes = hostList("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-dead");
+    // Partition 1 lost its z4 copy and the only free host, z1-sp, is in its other zone. Moving
+    // partition 0's copy off z3-n1 would make room, but a live copy never moves, in any scope.
+    List<InstanceConfig> trapNodes = hostList("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-dead");
     ResourceAssignment prior = assign("z2-n1:MASTER,z3-n1:SLAVE", "z1-n1:MASTER,z4-dead:SLAVE");
     Set<String> fourLive = setOf("z1-n1", "z1-sp", "z2-n1", "z3-n1");
-    ResourceControllerDataProvider emptyCapData = buildClusterData(emptyNodes, 2, 2, 1, true, fourLive, 1);
-    emptyCapData.getIdealState(RES).setStateModelDefRef("MasterSlave");
-    emptyCapData.getClusterConfig().setInstanceCapacityKeys(Collections.emptyList());
-    emptyCapData.getClusterConfig().setDefaultInstanceCapacityMap(Collections.emptyMap());
-    emptyCapData.getClusterConfig().setDefaultPartitionWeightMap(Collections.emptyMap());
-    emptyNodes.forEach(ic -> ic.setInstanceCapacityMap(Collections.emptyMap()));
-    ResourceAssignment vacated = calculateEmergency(emptyCapData, fourLive, prior, null);
-    Assert.assertEquals(vacated.getReplicaMap(p0).get("z2-n1"), "MASTER");
-    Assert.assertEquals(vacated.getReplicaMap(p0).get("z1-sp"), "SLAVE");
-    Assert.assertEquals(vacated.getReplicaMap(p1).get("z3-n1"), "SLAVE");
-
-    List<InstanceConfig> weighted = hostList("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-dead");
-    CurrentStateOutput pendingCs = new CurrentStateOutput();
-    Message dropMsg = new Message(Message.MessageType.STATE_TRANSITION, "msg-drop");
-    dropMsg.setFromState("OFFLINE");
-    dropMsg.setToState("DROPPED");
-    pendingCs.setPendingMessage(RES, p1, "z1-sp", dropMsg);
-    Assert.assertEquals(
-        msEmerg(weighted, 1, fourLive, fourLive, prior, pendingCs).getReplicaMap(p0).get("z3-n1"), "SLAVE");
-    Assert.assertEquals(
-        msEmerg(weighted, 1, setOf("z1-n1", "z2-n1", "z3-n1"), fourLive, prior, null).getReplicaMap(p0).get("z3-n1"),
-        "SLAVE");
-    Assert.assertEquals(msEmerg(weighted, 2, fourLive, fourLive, prior, null).getReplicaMap(p0).get("z3-n1"), "SLAVE");
+    ResourceControllerDataProvider slotOnly = buildClusterData(trapNodes, 2, 2, 1, true, fourLive, 1);
+    slotOnly.getIdealState(RES).setStateModelDefRef("MasterSlave");
+    slotOnly.getClusterConfig().setInstanceCapacityKeys(Collections.emptyList());
+    slotOnly.getClusterConfig().setDefaultInstanceCapacityMap(Collections.emptyMap());
+    slotOnly.getClusterConfig().setDefaultPartitionWeightMap(Collections.emptyMap());
+    trapNodes.forEach(ic -> ic.setInstanceCapacityMap(Collections.emptyMap()));
+    Map<String, Map<String, String>> unmoved =
+        assign("z2-n1:MASTER,z3-n1:SLAVE", "z1-n1:MASTER").getRecord().getMapFields();
+    Assert.assertEquals(calculateEmergency(slotOnly, fourLive, prior, null).getRecord().getMapFields(), unmoved);
+    Assert.assertEquals(calc(slotOnly, fourLive, prior, prior).getRecord().getMapFields(), unmoved);
+    ResourceControllerDataProvider baselineData = clusterData(trapNodes.subList(0, 4), 2, 2, 1);
+    baselineData.getIdealState(RES).setStateModelDefRef("MasterSlave");
+    Assert.assertEquals(calc(baselineData, null, prior, null).getRecord().getMapFields(), unmoved);
+    // Partition 0's z3-n1 copy is only planned in this run, so it can still make room.
+    ResourceAssignment hopped =
+        calc(slotOnly, fourLive, prior, assign("z2-n1:MASTER", "z1-n1:MASTER,z4-dead:SLAVE"));
+    Assert.assertEquals(hopped.getReplicaMap(p0), ImmutableMap.of("z2-n1", "MASTER", "z1-sp", "SLAVE"));
+    Assert.assertEquals(hopped.getReplicaMap(p1), ImmutableMap.of("z1-n1", "MASTER", "z3-n1", "SLAVE"));
 
     Set<String> fiveLive = setOf("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z3-n1");
     ResourceAssignment twoPassOut = calculateEmergency(buildClusterData(
@@ -479,14 +477,6 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
         fiveLive, assign("z1-n1:ONLINE,z2-n1:ONLINE,z4-dead:ONLINE", "z2-n2:ONLINE,z3-n1:ONLINE,z5-dead:ONLINE"), null);
     Assert.assertEquals(twoPassOut.getReplicaMap(p1).get("z1-sp"), "ONLINE");
     Assert.assertEquals(twoPassOut.getReplicaMap(p1).get("z3-n1"), "ONLINE");
-
-    ResourceAssignment afterEmergency = calculateEmergency(buildClusterData(
-        hostList("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z3-off", "z4-n1", "z5-dead"), 2, 3, 2, true,
-        setOf("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z4-n1"), 1),
-        setOf("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z3-off", "z4-n1"),
-        assign("z2-n1:ONLINE,z3-off:ONLINE,z4-n1:ONLINE", "z1-n1:ONLINE,z2-n2:ONLINE,z5-dead:ONLINE"), null);
-    Assert.assertEquals(afterEmergency.getReplicaMap(p0).get("z3-off"), "ONLINE");
-    Assert.assertFalse(afterEmergency.getReplicaMap(p1).containsKey("z3-off"));
 
     Set<String> overwriteLive = setOf("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-n1");
     ResourceControllerDataProvider overwriteData = buildClusterData(
@@ -501,7 +491,7 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
         Collections.emptyMap()).get(RES);
     Assert.assertTrue(overwriteOut == null || !overwriteOut.getReplicaMap(p0).containsKey("z1-sp"));
 
-    assertDeterministicTwoHopMoveZone();
+    assertZoneEditMovesNoLiveCopy();
     List<InstanceConfig> cliqueNodes = IntStream.range(0, 600).mapToObj(i -> buildNodeConfig(
         String.format("zone%02d-n%03d", (i % 20) + 1, i), String.format("zone%02d", (i % 20) + 1), 1,
         i < 100 ? "tagFull" : "tagSpare")).collect(Collectors.toList());
@@ -514,7 +504,7 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
         100);
   }
 
-  private static void assertDeterministicTwoHopMoveZone() throws Exception {
+  private static void assertZoneEditMovesNoLiveCopy() throws Exception {
     for (boolean threeLevel : new boolean[]{false, true}) {
       Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> pref = ImmutableMap.of(
           ClusterConfig.GlobalRebalancePreferenceKey.EVENNESS, 1,
@@ -572,9 +562,12 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
           }
           cur = next;
         }
+        // n1 joins zone01, which partition 0 already uses, so that copy is dropped. A third copy
+        // would need a live copy of partition 1 to move, so partition 0 stays at two.
         for (int i = 0; i < 2; i++) {
           Assert.assertEquals(cur.getCurrentStateMap(RES, new Partition(RES + "_" + i)).entrySet().stream()
-              .filter(e -> "ONLINE".equals(e.getValue())).map(e -> after.get(e.getKey())).distinct().count(), 3L);
+              .filter(e -> "ONLINE".equals(e.getValue())).map(e -> after.get(e.getKey())).distinct().count(),
+              i == 0 ? 2L : 3L);
         }
       } finally { reb.close(); }
     }
@@ -613,7 +606,14 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
         participants.remove(peer).syncStop();
         InstanceConfig droppedCfg = accessor.getProperty(accessor.keyBuilder().instanceConfig(peer));
         _gSetupTool.getClusterManagementTool().dropInstance(cluster, droppedCfg);
-        Assert.assertNotNull(waitForConvergedOnline(accessor, participants.keySet()));
+        // Only moving the other partition's live copy onto z1-sp would free a host outside z1, so
+        // z1Part stays on its z1 copy and nothing else moves.
+        Map<String, Map<String, String>> expected = onlineStates(pinned);
+        expected.put(z1Part, Collections.singletonMap("z1-n1", "ONLINE"));
+        Assert.assertTrue(TestHelper.verify(() -> expected.equals(onlineStates(
+            accessor.getProperty(accessor.keyBuilder().externalView(RES)))), 15_000L));
+        Thread.sleep(2_000L);
+        Assert.assertEquals(onlineStates(accessor.getProperty(accessor.keyBuilder().externalView(RES))), expected);
         Assert.assertNull(accessor.getProperty(accessor.keyBuilder().maintenance()));
         Assert.assertEquals(violations.get(), 0);
       } finally {
@@ -665,6 +665,14 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
     return null;
   }
 
+  private static Map<String, Map<String, String>> onlineStates(ExternalView view) {
+    Map<String, Map<String, String>> online = new HashMap<>();
+    view.getRecord().getMapFields().forEach((partition, states) -> online.put(partition, states.entrySet()
+        .stream().filter(e -> "ONLINE".equals(e.getValue()))
+        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue))));
+    return online;
+  }
+
   private static Set<String> setOf(String... xs) { return new HashSet<>(Arrays.asList(xs)); }
 
   private static List<InstanceConfig> hostList(String... names) {
@@ -678,13 +686,6 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
         Arrays.stream(partSpecs[i].split(",")).collect(Collectors.toMap(
             s -> s.substring(0, s.indexOf(':')), s -> s.substring(s.indexOf(':') + 1)))));
     return ra;
-  }
-
-  private static ResourceAssignment msEmerg(List<InstanceConfig> nodes, int minActive, Set<String> liveSubset,
-      Set<String> active, ResourceAssignment prior, CurrentStateOutput cs) throws HelixRebalanceException {
-    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 2, minActive, true, liveSubset, 1);
-    dp.getIdealState(RES).setStateModelDefRef("MasterSlave");
-    return calculateEmergency(dp, active, prior, cs);
   }
 
   private static ResourceAssignment calculateEmergency(ResourceControllerDataProvider dp, Set<String> active,

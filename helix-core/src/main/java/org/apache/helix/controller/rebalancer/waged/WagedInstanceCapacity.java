@@ -49,8 +49,8 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
   private final Map<String, Map<String, Set<String>>> _allocatedPartitionsMap;
   // When best-effort placement is enabled alongside a positive cluster-level or resource-level
   // MAX_PARTITIONS_PER_INSTANCE, enforce that partition-slot cap before admitting new bootstrap
-  // transitions so a host vacating a replica during a 1-hop swap does not transiently exceed its
-  // slot cap and trip auto-maintenance mode.
+  // transitions so a host still dropping a replica the plan moved away does not transiently exceed
+  // its slot cap and trip auto-maintenance mode.
   private final boolean _bestEffortEnabled;
   private final int _maxPartitionsPerInstance;
   private final Map<String, Integer> _resourceMaxPartitionsMap;
@@ -264,7 +264,7 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
                   >= resourceMaxPartitions)) {
         // Defer new bootstrap transitions while a vacated replica is still dropping from this host
         // (whether capped via ClusterConfig or IdealState MAX_PARTITIONS_PER_INSTANCE), preventing
-        // transient slot over-subscription during a 1-hop swap.
+        // transient slot over-subscription.
         LOG.info("Instance: {} reached maxPartitionsPerInstance (cluster={}, resource={}), "
             + "deferring {}/{}", instance, _maxPartitionsPerInstance, resourceMaxPartitions,
             resName, partitionName);

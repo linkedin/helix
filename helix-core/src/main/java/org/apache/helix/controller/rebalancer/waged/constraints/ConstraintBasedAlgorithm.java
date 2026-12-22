@@ -49,7 +49,6 @@ import org.apache.helix.controller.rebalancer.waged.model.AssignableReplica;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterContext;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterModel;
 import org.apache.helix.controller.rebalancer.waged.model.OptimalAssignment;
-import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -609,22 +608,13 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   /**
    * Attempts a bounded single-hop swap when {@code replica} has no direct candidate node.
    * Example: P1 (already in zone01) loses its zone04 copy while the only free slot in the cluster
-   * is zone01-spare; P0 holds zone03-n1 (SLAVE) and zone02-n1 (MASTER). Releasing P0's SLAVE from
-   * zone03-n1 onto zone01-spare frees zone03-n1 so P1 can be placed without violating fault zones.
+   * is zone01-spare, and P0's copy on zone03-n1 was placed earlier in this run. Moving that copy
+   * onto zone01-spare frees zone03-n1 so P1 can be placed without violating fault zones.
    *
-   * <p>Move cost prefers zero live disruption:
-   * - cost 0: victim was placed on {@code sourceHost} earlier in this same run (0 live moves)
-   * - cost 1: victim is a live non-top-state replica (e.g. SLAVE / STANDBY)
-   * - cost 2: victim is a live top-state replica (e.g. MASTER / LEADER)
-   *
-   * <p>Safety invariants on live moves ({@code moveCost > 0}):
-   * 1. Disallowed in {@code DELAYED_REBALANCE_OVERWRITES} (temporary min-active top-up only adds).
-   * 2. In {@code EMERGENCY} / {@code PARTIAL}, both {@code sourceHost} and {@code targetNode} must
-   *    be enabled-live so a delayed-offline or disabled host is never evicted or targeted.
-   * 3. Requires at least {@code max(1, minActiveReplicas)} other enabled-live copies of the victim.
-   * 4. Skips target nodes that still hold any replica in BEST_POSSIBLE, non-DROPPED CURRENTSTATE,
-   *    or pending transitions that is absent from the node's current model assignment, preventing
-   *    2-node add-before-drop bootstrap deadlocks across multi-step state-model drops.
+   * <p>Only a victim placed on {@code sourceHost} earlier in this same run, and not on that host in
+   * BEST_POSSIBLE, may move. It holds no data yet, so the hop never moves a live replica, in any
+   * scope. Outside GLOBAL_BASELINE, a victim on an enabled-live host only moves to another
+   * enabled-live node, so it is never parked on a delayed-offline or disabled host.
    */
   private boolean tryRelocateBlockingReplica(AssignableReplica replica, List<AssignableNode> nodes,
       ClusterModel clusterModel, Set<String> busyInstances, Set<String> placedOnHostThisRun,
@@ -642,14 +632,6 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     int evaluationLimit = Math.min(MAX_RELOCATION_EVALUATIONS, relocationBudget.get());
     int evaluations = 0;
     int resourceMaxPerInstance = replica.getResourceMaxPartitionsPerInstance();
-    Map<String, Map<String, Integer>> enabledLiveCopiesByPartition = null;
-    Map<String, Map<String, Set<String>>> heldPartitionsByLogicalId = null;
-
-    AssignableNode bestSourceHost = null;
-    AssignableNode bestTargetNode = null;
-    AssignableReplica bestVictim = null;
-    int bestCost = Integer.MAX_VALUE;
-    double bestCombinedScore = Double.NEGATIVE_INFINITY;
 
     for (AssignableNode sourceHost : sortedNodes) {
       int hostResourceCount =
@@ -665,14 +647,7 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       victims.sort(AssignableReplica::compareTo);
 
       for (AssignableReplica victim : victims) {
-        int moveCost =
-            computeVictimMoveCost(sourceHost, victim, clusterContext, placedOnHostThisRun);
-        if (moveCost > 0
-            && (scope == ClusterModel.RebalanceScopeType.DELAYED_REBALANCE_OVERWRITES
-                || (preserveLive && !isHostEnabledAndLive))) {
-          // Never perform a live move in the temporary overwrite scope, and never evict a replica
-          // from a delayed-offline or disabled sourceHost (which would copy its data onto a spare
-          // while parking the incoming replica on a non-serving host).
+        if (!isPlacedThisRun(sourceHost, victim, clusterContext, placedOnHostThisRun)) {
           continue;
         }
         String victimTag =
@@ -683,148 +658,36 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
                 hostResourceCount)) {
           continue;
         }
-        if (moveCost > 0) {
-          if (preserveLive) {
-            if (enabledLiveCopiesByPartition == null) {
-              enabledLiveCopiesByPartition =
-                  buildEnabledLiveCopyCounts(sortedNodes, clusterContext);
-            }
-            int totalLiveCopies = enabledLiveCopiesByPartition
-                .getOrDefault(victim.getResourceName(), Collections.emptyMap())
-                .getOrDefault(victim.getPartitionName(), 0);
-            int otherLiveCopies = totalLiveCopies - (isHostEnabledAndLive ? 1 : 0);
-            if (otherLiveCopies < Math.max(1, victim.getResourceMinActiveReplicas())) {
-              continue;
-            }
-          }
-          if (heldPartitionsByLogicalId == null) {
-            heldPartitionsByLogicalId = buildHeldPartitionsByLogicalId(clusterContext);
-          }
-        }
         if (evaluations >= evaluationLimit) {
           break;
         }
         evaluations++;
 
-        SwapProbe probe = probeSingleHopSwap(clusterModel, sourceHost, victim, replica, sortedNodes,
-            busyInstances, moveCost, requireLiveTarget,
-            moveCost > 0 ? heldPartitionsByLogicalId : Collections.emptyMap());
-        if (probe == null) {
-          continue;
-        }
-        if (probe.moveCost < bestCost
-            || (probe.moveCost == bestCost && probe.combinedScore > bestCombinedScore)) {
-          bestCost = probe.moveCost;
-          bestCombinedScore = probe.combinedScore;
-          bestSourceHost = sourceHost;
-          bestVictim = victim;
-          bestTargetNode = probe.targetNode;
-          if (bestCost == 0) {
-            break;
-          }
-        }
-      }
-      if (bestCost == 0 || evaluations >= evaluationLimit) {
-        break;
-      }
-    }
-
-    if (bestSourceHost == null) {
-      relocationBudget.addAndGet(-evaluations);
-      return false;
-    }
-
-    clusterModel.release(bestSourceHost, bestVictim);
-    clusterModel.assign(bestTargetNode, bestVictim);
-    clusterModel.assign(bestSourceHost, replica);
-    if (placedOnHostThisRun.remove(bestSourceHost.getInstanceName() + ":" + bestVictim)) {
-      placedOnHostThisRun.add(bestTargetNode.getInstanceName() + ":" + bestVictim);
-    }
-    placedOnHostThisRun.add(bestSourceHost.getInstanceName() + ":" + replica);
-    return true;
-  }
-
-  private static int computeVictimMoveCost(AssignableNode sourceHost, AssignableReplica victim,
-      ClusterContext clusterContext, Set<String> placedOnHostThisRun) {
-    String hostVictimKey = sourceHost.getInstanceName() + ":" + victim;
-    boolean wasPreviouslyAssignedOnHost = clusterContext
-        .getBestPossibleAssignmentStateMap(victim.getResourceName(), victim.getPartitionName())
-        .containsKey(sourceHost.getLogicalId());
-    return (placedOnHostThisRun.contains(hostVictimKey) && !wasPreviouslyAssignedOnHost)
-        ? 0
-        : (victim.isReplicaTopState() ? 2 : 1);
-  }
-
-  /**
-   * Pre-indexes enabled-live replica counts per (resourceName, partitionName) once per relocation
-   * call so the per-victim MIN_ACTIVE check runs in O(1) instead of scanning all nodes repeatedly.
-   */
-  private static Map<String, Map<String, Integer>> buildEnabledLiveCopyCounts(
-      List<AssignableNode> nodes, ClusterContext clusterContext) {
-    Map<String, Map<String, Integer>> countsByResource = new HashMap<>();
-    for (AssignableNode node : nodes) {
-      if (!clusterContext.isEnabledLiveLogicalId(node.getLogicalId())) {
-        continue;
-      }
-      for (AssignableReplica assigned : node.getAssignedReplicas()) {
-        countsByResource.computeIfAbsent(assigned.getResourceName(), key -> new HashMap<>())
-            .merge(assigned.getPartitionName(), 1, Integer::sum);
-      }
-    }
-    return countsByResource;
-  }
-
-  /**
-   * Unions physically held participant replicas (non-DROPPED current state + pending transitions)
-   * with the prior assignment per logicalId so multi-hop drops (ONLINE -> OFFLINE -> DROPPED) stay
-   * visible across back-to-back rebalance passes until DROPPED completes.
-   */
-  private static Map<String, Map<String, Set<String>>> buildHeldPartitionsByLogicalId(
-      ClusterContext clusterContext) {
-    Map<String, Map<String, Set<String>>> heldByLogicalId = new HashMap<>();
-    clusterContext.getCurrentStatePartitionsByLogicalId().forEach((logicalId, byResource) -> {
-      Map<String, Set<String>> destByResource =
-          heldByLogicalId.computeIfAbsent(logicalId, key -> new HashMap<>());
-      byResource.forEach((resourceName, partitions) -> destByResource
-          .computeIfAbsent(resourceName, key -> new HashSet<>()).addAll(partitions));
-    });
-    for (Map.Entry<String, ResourceAssignment> resEntry : clusterContext.getBestPossibleAssignment()
-        .entrySet()) {
-      String resourceName = resEntry.getKey();
-      ResourceAssignment assignment = resEntry.getValue();
-      for (Partition partition : assignment.getMappedPartitions()) {
-        String partitionName = partition.getPartitionName();
-        for (String logicalId : assignment.getReplicaMap(partition).keySet()) {
-          heldByLogicalId.computeIfAbsent(logicalId, key -> new HashMap<>())
-              .computeIfAbsent(resourceName, key -> new HashSet<>()).add(partitionName);
-        }
-      }
-    }
-    return heldByLogicalId;
-  }
-
-  /**
-   * Returns true if {@code candidateNode} still holds any replica in
-   * {@code heldPartitionsByLogicalId} that is absent from its current {@link ClusterModel}
-   * assignment (regardless of remaining host headroom), avoiding 2-node add-before-drop swap
-   * cycles while a replica is still departing.
-   */
-  private static boolean hasDepartingReplica(AssignableNode candidateNode,
-      Map<String, Map<String, Set<String>>> heldPartitionsByLogicalId) {
-    Map<String, Set<String>> heldByResource =
-        heldPartitionsByLogicalId.get(candidateNode.getLogicalId());
-    if (heldByResource == null) {
-      return false;
-    }
-    for (Map.Entry<String, Set<String>> entry : heldByResource.entrySet()) {
-      Set<String> currentlyAssigned = candidateNode.getAssignedPartitionsByResource(entry.getKey());
-      for (String partitionName : entry.getValue()) {
-        if (!currentlyAssigned.contains(partitionName)) {
+        AssignableNode targetNode = probeSingleHopSwap(clusterModel, sourceHost, victim, replica,
+            sortedNodes, busyInstances, requireLiveTarget);
+        if (targetNode != null) {
+          clusterModel.release(sourceHost, victim);
+          clusterModel.assign(targetNode, victim);
+          clusterModel.assign(sourceHost, replica);
+          placedOnHostThisRun.remove(sourceHost.getInstanceName() + ":" + victim);
+          placedOnHostThisRun.add(targetNode.getInstanceName() + ":" + victim);
+          placedOnHostThisRun.add(sourceHost.getInstanceName() + ":" + replica);
           return true;
         }
       }
+      if (evaluations >= evaluationLimit) {
+        break;
+      }
     }
+    relocationBudget.addAndGet(-evaluations);
     return false;
+  }
+
+  private static boolean isPlacedThisRun(AssignableNode host, AssignableReplica replica,
+      ClusterContext clusterContext, Set<String> placedOnHostThisRun) {
+    return placedOnHostThisRun.contains(host.getInstanceName() + ":" + replica)
+        && !clusterContext.getBestPossibleAssignmentStateMap(replica.getResourceName(),
+            replica.getPartitionName()).containsKey(host.getLogicalId());
   }
 
   /**
@@ -855,42 +718,22 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   }
 
   /**
-   * Speculatively releases {@code victim} from {@code sourceHost}, checks whether {@code incoming}
-   * passes all hard constraints on {@code sourceHost} and whether {@code victim} has a valid
-   * destination node, then always restores {@code victim} onto {@code sourceHost} before returning.
+   * Speculatively releases {@code victim} from {@code sourceHost} and, if {@code incoming} then
+   * passes all hard constraints on {@code sourceHost}, returns the best valid destination for
+   * {@code victim} (null if none). Always restores {@code victim} onto {@code sourceHost}.
    */
-  private SwapProbe probeSingleHopSwap(ClusterModel clusterModel, AssignableNode sourceHost,
+  private AssignableNode probeSingleHopSwap(ClusterModel clusterModel, AssignableNode sourceHost,
       AssignableReplica victim, AssignableReplica incoming, List<AssignableNode> sortedNodes,
-      Set<String> busyInstances, int moveCost, boolean requireLiveTarget,
-      Map<String, Map<String, Set<String>>> heldPartitionsByLogicalId) {
+      Set<String> busyInstances, boolean requireLiveTarget) {
     ClusterContext clusterContext = clusterModel.getContext();
-    AssignableNode targetNode = null;
-    double combinedScore = Double.NEGATIVE_INFINITY;
     clusterModel.release(sourceHost, victim);
     try {
-      if (isValidOnNode(sourceHost, incoming, clusterContext)) {
-        targetNode = selectBestCandidateSequential(victim, sortedNodes, clusterContext,
-            busyInstances, sourceHost, requireLiveTarget, heldPartitionsByLogicalId);
-        if (targetNode != null) {
-          combinedScore = getAssignmentNormalizedScore(targetNode, victim, clusterContext)
-              + getAssignmentNormalizedScore(sourceHost, incoming, clusterContext);
-        }
-      }
+      return isValidOnNode(sourceHost, incoming, clusterContext)
+          ? selectBestCandidateSequential(victim, sortedNodes, clusterContext, busyInstances,
+              sourceHost, requireLiveTarget)
+          : null;
     } finally {
       clusterModel.assign(sourceHost, victim);
-    }
-    return targetNode == null ? null : new SwapProbe(targetNode, moveCost, combinedScore);
-  }
-
-  private static final class SwapProbe {
-    final AssignableNode targetNode;
-    final int moveCost;
-    final double combinedScore;
-
-    SwapProbe(AssignableNode targetNode, int moveCost, double combinedScore) {
-      this.targetNode = targetNode;
-      this.moveCost = moveCost;
-      this.combinedScore = combinedScore;
     }
   }
 
@@ -935,13 +778,11 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
    */
   private AssignableNode selectBestCandidateSequential(AssignableReplica replica,
       List<AssignableNode> nodes, ClusterContext clusterContext, Set<String> busyInstances,
-      AssignableNode excludedHost, boolean requireLiveTarget,
-      Map<String, Map<String, Set<String>>> heldPartitionsByLogicalId) {
+      AssignableNode excludedHost, boolean requireLiveTarget) {
     List<AssignableNode> candidates = new ArrayList<>();
     for (AssignableNode node : nodes) {
       if (node != excludedHost
           && (!requireLiveTarget || clusterContext.isEnabledLiveLogicalId(node.getLogicalId()))
-          && !hasDepartingReplica(node, heldPartitionsByLogicalId)
           && isValidOnNode(node, replica, clusterContext)) {
         candidates.add(node);
       }
