@@ -731,35 +731,22 @@ public class BestPossibleStateCalcStage extends AbstractBaseStage {
           && cache.getClusterConfig().isWagedBestEffortPlacementEnabled()
           && WagedValidationUtil.isWagedEnabled(idealState);
       Map<String, List<String>> preferenceLists = idealState.getPreferenceLists();
-      if (preferenceLists == null || preferenceLists.isEmpty()) {
-        // When best-effort WAGED cannot place any replica of a brand-new resource (0 current-state
-        // copies), accept the empty preference lists instead of failing pipeline validation; if
-        // current-state copies do exist, defer to checkEmptyPreferenceListAllowed so existing
-        // sole-copy safety checks still apply.
-        return (bestEffortWaged && !hasCurrentStateForResource(resource, currentStateOutput))
-            || checkEmptyPreferenceListAllowed(idealState, resource, currentStateOutput, cache);
-      }
-      int emptyListCount = 0;
-      for (List<String> preferenceList : preferenceLists.values()) {
-        if (preferenceList.isEmpty()) {
-          emptyListCount++;
+      if (preferenceLists == null || preferenceLists.values().stream().allMatch(List::isEmpty)) {
+        if (bestEffortWaged) {
+          // An empty plan is safe if no configured partition has a copy to lose. CURRENTSTATE
+          // alone can still name removed partitions, which must be allowed to drop.
+          String name = idealState.getResourceName();
+          IdealState desired = cache.getIdealState(name);
+          if (desired != null && desired.getPartitionSet().stream().allMatch(partition ->
+              currentStateOutput.getCurrentStateMap(name, new Partition(partition)).isEmpty())) {
+            return true;
+          }
         }
+        return checkEmptyPreferenceListAllowed(idealState, resource, currentStateOutput, cache);
       }
-      if (emptyListCount == preferenceLists.values().size()) {
-        // All per-partition lists are empty — treat the same as map-level empty.
-        return (bestEffortWaged && !hasCurrentStateForResource(resource, currentStateOutput))
-            || checkEmptyPreferenceListAllowed(idealState, resource, currentStateOutput, cache);
-      }
-      // Some but not all per-partition lists are empty. This is expected when
-      // maxPartitionsPerInstance or WAGED best-effort placement is enabled and capacity/zones/tags
-      // are exhausted for some partitions.
-      if (emptyListCount > 0
-          && (idealState.getMaxPartitionsPerInstance() != Integer.MAX_VALUE || bestEffortWaged)) {
-        return true;
-      }
-      // maxPartitionsPerInstance is not configured: partial empty lists indicate an inconsistent
-      // rebalance result, reject.
-      return emptyListCount == 0;
+      // Only best effort and a finite slot cap allow a partially empty assignment.
+      return bestEffortWaged || idealState.getMaxPartitionsPerInstance() != Integer.MAX_VALUE
+          || preferenceLists.values().stream().noneMatch(List::isEmpty);
     } else {
       // For non FULL_AUTO RebalanceMode, rebalancing is not controlled by Helix
       return true;

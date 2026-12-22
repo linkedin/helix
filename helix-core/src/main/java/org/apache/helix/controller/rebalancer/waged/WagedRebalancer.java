@@ -26,12 +26,11 @@ import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -663,12 +662,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     long heldEvacuatingCopies = 0;
     if (clusterData.getClusterConfig() != null
         && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
-      // Runs even on fallback assignments so a partition with 0 placed replicas in newIdealStates
-      // keeps any healthy current-state sole copy instead of receiving DROPPED.
-      retainSoleCopiesForUnplacedPartitions(clusterData, resourceMap, currentStateOutput,
+      heldEvacuatingCopies = retainCurrentReplicas(clusterData, resourceMap, currentStateOutput,
           newIdealStates, usedFallback);
-      heldEvacuatingCopies = keepEvacuatingCopiesWhileShort(clusterData, resourceMap,
-          currentStateOutput, newIdealStates);
     }
     if (monitor != null) {
       monitor.setWagedEvacuatingReplicasHeldGauge(heldEvacuatingCopies);
@@ -700,117 +695,73 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   }
 
   /**
-   * Gives every partition an explicit preference list. A partition best-effort placement could not
-   * place anywhere, for example because its host lost the resource's tag, keeps its healthy current
-   * holders, except those on SWAP_IN or UNKNOWN instances, so its last copy is never dropped.
+   * The state mapper treats the list size as the replica count. Keep existing copies when
+   * placement found no host, and keep a draining copy while its replacement has no slot.
+   * Only change the lists passed to the mapper, not the saved assignment.
    */
-  private void retainSoleCopiesForUnplacedPartitions(ResourceControllerDataProvider clusterData,
+  private long retainCurrentReplicas(ResourceControllerDataProvider clusterData,
       Map<String, Resource> resourceMap, CurrentStateOutput currentStateOutput,
       Map<String, IdealState> newIdealStates, boolean usedFallback) {
-    Map<String, InstanceConfig> instanceConfigMap = clusterData.getInstanceConfigMap();
-    Set<String> retainedPartitions = new LinkedHashSet<>();
-
-    int liveCount = clusterData.getEnabledLiveInstances().size();
-    // On fallback, a resource with no last good assignment stays out of the result, as it does
-    // without best-effort placement.
-    List<String> resourceNames =
-        new ArrayList<>(usedFallback ? newIdealStates.keySet() : resourceMap.keySet());
-    Collections.sort(resourceNames);
-    for (String resourceName : resourceNames) {
-      Resource resource = resourceMap.get(resourceName);
-      if (resource == null) {
+    Set<String> serving = clusterData.getEnabledLiveInstances();
+    Set<String> evacuating = clusterData.getEvacuatingInstances();
+    Map<String, Integer> zoneCountByTag = new HashMap<>();
+    Set<String> retainedPartitions = new TreeSet<>();
+    long held = 0;
+    for (String resourceName : resourceMap.keySet()) {
+      IdealState desired = clusterData.getIdealState(resourceName);
+      IdealState idealState = newIdealStates.get(resourceName);
+      if (desired == null || (usedFallback && idealState == null)) {
         continue;
       }
-      IdealState idealState = newIdealStates.get(resourceName);
       if (idealState == null) {
-        // When every replica of a resource is unplaceable, PARTIAL omits that resource from
-        // newBestPossibleAssignment; synthesize its IdealState shell here so sole-copy retention
-        // still protects any healthy current-state holders.
-        IdealState currentIdealState = clusterData.getIdealState(resourceName);
-        if (currentIdealState == null) {
-          continue;
-        }
+        // Partial rebalance can omit a resource when none of its replicas fit.
         idealState = new IdealState(resourceName);
-        idealState.getRecord().setSimpleFields(currentIdealState.getRecord().getSimpleFields());
+        idealState.getRecord().setSimpleFields(desired.getRecord().getSimpleFields());
         applyUserDefinedPreferenceList(clusterData.getResourceConfig(resourceName), idealState);
         newIdealStates.put(resourceName, idealState);
       }
-      boolean wantsActiveReplicas = idealState.getReplicaCount(liveCount) > 0;
-      Map<String, Integer> statePriorityMap =
-          clusterData.getStateModelDef(idealState.getStateModelDefRef()).getStatePriorityMap();
-      List<Partition> partitions = new ArrayList<>(resource.getPartitions());
-      partitions.sort(Comparator.comparing(Partition::getPartitionName));
-      for (Partition partition : partitions) {
-        List<String> preferenceList = idealState.getPreferenceList(partition.getPartitionName());
-        if (preferenceList != null && !preferenceList.isEmpty()) {
+
+      // CURRENTSTATE and an older plan can still name deleted partitions. Leave their lists
+      // absent so the normal mapper drops them. Only a configured partition can be unplaced.
+      Map<String, List<String>> lists = idealState.getPreferenceLists();
+      Set<String> partitions = desired.getPartitionSet();
+      lists.keySet().retainAll(partitions);
+      int replicas = desired.getReplicaCount(serving.size());
+      boolean draining = !evacuating.isEmpty() && !ResourceConfig.ResourceConfigConstants
+          .ANY_LIVEINSTANCE.name().equalsIgnoreCase(desired.getReplicas());
+      // Do not block a drain forever waiting for more zones than the resource can use.
+      String tag = desired.getInstanceGroupTag();
+      int target = draining ? Math.min(replicas, zoneCountByTag.computeIfAbsent(
+          tag == null ? "" : tag, t -> countFaultZones(clusterData, t))) : 0;
+      Map<String, Integer> priorities =
+          clusterData.getStateModelDef(desired.getStateModelDefRef()).getStatePriorityMap();
+      for (String partition : partitions) {
+        List<String> placed = lists.computeIfAbsent(partition, key -> Collections.emptyList());
+        // A disabled host in the delay window stays in the list but cannot serve.
+        long missing = draining ? target - placed.stream().filter(serving::contains).count() : 0;
+        if (replicas <= 0 || (!placed.isEmpty() && missing <= 0)) {
           continue;
         }
-        List<String> retainedHolders = !wantsActiveReplicas ? Collections.emptyList()
-            : findRetainableSoleCopyHolders(resourceName, partition, currentStateOutput,
-                instanceConfigMap, statePriorityMap);
-        if (!retainedHolders.isEmpty()) {
-          retainedPartitions.add(resourceName + "/" + partition.getPartitionName());
+        List<String> holders = currentHolders(resourceName, new Partition(partition),
+            currentStateOutput, clusterData.getInstanceConfigMap(), priorities);
+        if (holders.isEmpty()) {
+          continue;
         }
-        idealState.setPreferenceList(partition.getPartitionName(), retainedHolders);
+        if (placed.isEmpty()) {
+          retainedPartitions.add(resourceName + "/" + partition);
+          lists.put(partition, holders);
+        } else {
+          List<String> kept = new ArrayList<>(placed);
+          holders.stream().filter(evacuating::contains).filter(host -> !placed.contains(host))
+              .limit(missing).forEach(kept::add);
+          lists.put(partition, kept);
+        }
+        if (draining) {
+          held += lists.get(partition).stream().filter(evacuating::contains).count();
+        }
       }
     }
     logRetainedSoleCopies(clusterData.getClusterName(), retainedPartitions);
-  }
-
-  /**
-   * Make before break for drains. Best-effort placement succeeds with a short preference list when
-   * no host can take an evacuating instance's copy, and the mapping would then drop that copy at
-   * once. While fewer listed hosts serve a partition than the copies the cluster can place, a live
-   * EVACUATE instance still holding it stays in the list, so its copy goes only after a replacement
-   * is placed and up, as when a host was free. Only enabled live hosts count as serving: a host
-   * disabled inside the delay window stays in the list but serves nothing. The bound is the replica
-   * count capped by the fault zones of the enabled live instances that can host the resource: when
-   * the cluster can never hold every replica, holding the copy would block the drain for good. A
-   * resource on every live instance is skipped: its copy on the evacuating host is meant to go.
-   * @return the evacuating copies left in the lists, held here or kept as a partition's last copy
-   */
-  private long keepEvacuatingCopiesWhileShort(ResourceControllerDataProvider clusterData,
-      Map<String, Resource> resourceMap, CurrentStateOutput currentStateOutput,
-      Map<String, IdealState> newIdealStates) {
-    Set<String> evacuating = clusterData.getEvacuatingInstances();
-    if (evacuating.isEmpty()) {
-      return 0;
-    }
-    Set<String> serving = clusterData.getEnabledLiveInstances();
-    Map<String, Integer> zoneCountByTag = new HashMap<>();
-    long held = 0;
-    for (Map.Entry<String, IdealState> entry : newIdealStates.entrySet()) {
-      IdealState idealState = entry.getValue();
-      Resource resource = resourceMap.get(entry.getKey());
-      if (resource == null || ResourceConfig.ResourceConfigConstants.ANY_LIVEINSTANCE.name()
-          .equalsIgnoreCase(idealState.getReplicas())) {
-        continue;
-      }
-      String tag = idealState.getInstanceGroupTag();
-      int placeable = Math.min(idealState.getReplicaCount(serving.size()), zoneCountByTag
-          .computeIfAbsent(tag == null ? "" : tag, t -> countFaultZones(clusterData, t)));
-      for (Partition partition : resource.getPartitions()) {
-        List<String> preferenceList = idealState.getPreferenceList(partition.getPartitionName());
-        List<String> kept =
-            preferenceList == null ? new ArrayList<>() : new ArrayList<>(preferenceList);
-        int placed = kept.size();
-        long servingCopies = kept.stream().filter(serving::contains).count();
-        for (Map.Entry<String, String> holder : new TreeMap<>(
-            currentStateOutput.getCurrentStateMap(entry.getKey(), partition)).entrySet()) {
-          if (servingCopies < placeable && evacuating.contains(holder.getKey())
-              && !kept.contains(holder.getKey())
-              && !HelixDefinedState.ERROR.name().equals(holder.getValue())
-              && !HelixDefinedState.DROPPED.name().equals(holder.getValue())) {
-            kept.add(holder.getKey());
-            servingCopies++;
-          }
-        }
-        if (kept.size() > placed) {
-          idealState.setPreferenceList(partition.getPartitionName(), kept);
-        }
-        held += kept.stream().filter(evacuating::contains).count();
-      }
-    }
     return held;
   }
 
@@ -842,8 +793,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       return;
     }
     if (!retainedPartitions.equals(_lastLoggedRetainedPartitions)) {
-      _lastLoggedRetainedPartitions =
-          Collections.unmodifiableSet(new LinkedHashSet<>(retainedPartitions));
+      _lastLoggedRetainedPartitions = Collections.unmodifiableSet(retainedPartitions);
       List<String> sample = retainedPartitions.stream().limit(10).collect(Collectors.toList());
       LOG.warn("Best-effort WAGED placed 0 replicas for {} partition(s) in cluster {} (retaining "
               + "current-state sole copies; do not disable WAGED_BEST_EFFORT_PLACEMENT_ENABLED "
@@ -855,7 +805,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     }
   }
 
-  private static List<String> findRetainableSoleCopyHolders(String resourceName,
+  private static List<String> currentHolders(String resourceName,
       Partition partition, CurrentStateOutput currentStateOutput,
       Map<String, InstanceConfig> instanceConfigMap, Map<String, Integer> statePriorityMap) {
     return currentStateOutput.getCurrentStateMap(resourceName, partition).entrySet().stream()

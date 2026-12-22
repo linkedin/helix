@@ -179,17 +179,24 @@ public class TestWagedBestEffortPlacement {
     stageData.setIdealStates(Collections.singletonList(buildIdealState(RES, 2, 1, 1, 0, null)));
     stageData.getClusterConfig().setGlobalRebalanceAsyncMode(false);
     CurrentStateOutput emptyCs = new CurrentStateOutput();
-    WagedRebalancer stageRebalancer = newSyncRebalancer(stageData);
+    Assert.assertFalse(runStage(stageData, attachCapacity(stageData, emptyCs), emptyCs)
+        .getPreferenceLists(RES).isEmpty());
+  }
+
+  private static BestPossibleStateOutput runStage(ResourceControllerDataProvider dp,
+      Map<String, Resource> resources, CurrentStateOutput cs) throws Exception {
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
     try {
       ClusterEvent event = new ClusterEvent("TestCluster", ClusterEventType.Unknown);
-      event.addAttribute(AttributeName.ControllerDataProvider.name(), stageData);
-      event.addAttribute(AttributeName.RESOURCES_TO_REBALANCE.name(), attachCapacity(stageData, emptyCs));
-      event.addAttribute(AttributeName.CURRENT_STATE_EXCLUDING_UNKNOWN.name(), emptyCs);
-      event.addAttribute(AttributeName.STATEFUL_REBALANCER.name(), stageRebalancer);
+      event.addAttribute(AttributeName.ControllerDataProvider.name(), dp);
+      event.addAttribute(AttributeName.RESOURCES_TO_REBALANCE.name(), resources);
+      event.addAttribute(AttributeName.CURRENT_STATE_EXCLUDING_UNKNOWN.name(), cs);
+      event.addAttribute(AttributeName.STATEFUL_REBALANCER.name(), rebalancer);
       new BestPossibleStateCalcStage().process(event);
-      Assert.assertFalse(event.<BestPossibleStateOutput>getAttribute(AttributeName.BEST_POSSIBLE_STATE.name())
-          .getPreferenceLists(RES).isEmpty());
-    } finally { stageRebalancer.close(); }
+      return event.getAttribute(AttributeName.BEST_POSSIBLE_STATE.name());
+    } finally {
+      rebalancer.close();
+    }
   }
 
   @Test
@@ -318,6 +325,38 @@ public class TestWagedBestEffortPlacement {
     } finally {
       rebalancer.close();
     }
+  }
+
+  @Test
+  public void testRemovedPartitionsAndResourcesAreDropped() throws Exception {
+    // CURRENTSTATE still brings the removed partitions into the pipeline. Neither an
+    // evacuating holder nor a regular holder should keep them alive.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{1, 1, 1});
+    nodes.get(1).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 1, 1, true, null, 0);
+    dp.getClusterConfig().setGlobalRebalanceAsyncMode(false);
+    CurrentStateOutput cs = new CurrentStateOutput();
+    Partition kept = new Partition(RES + "_0");
+    Partition removed = new Partition(RES + "_1");
+    Partition other = new Partition(RES + "_2");
+    cs.setCurrentState(RES, kept, "zone01-node1", "ONLINE");
+    cs.setCurrentState(RES, removed, "zone02-node1", "ONLINE");
+    cs.setCurrentState(RES, other, "zone03-node1", "ONLINE");
+    Map<String, Resource> resources = attachCapacity(dp, cs);
+    resources.get(RES).addPartition(removed.getPartitionName());
+    resources.get(RES).addPartition(other.getPartitionName());
+    Map<Partition, Map<String, String>> states = runStage(dp, resources, cs).getResourceMap(RES);
+    Assert.assertEquals(states.get(kept).get("zone01-node1"), "ONLINE");
+    Assert.assertEquals(states.get(removed).get("zone02-node1"), "DROPPED");
+    Assert.assertEquals(states.get(other).get("zone03-node1"), "DROPPED");
+
+    dp.setIdealStates(Collections.singletonList(buildIdealState(RES, 0, 1, 1, 1, null)));
+    states = runStage(dp, resources, cs).getResourceMap(RES);
+    Assert.assertEquals(states.get(kept), Collections.singletonMap("zone01-node1", "DROPPED"));
+
+    dp.setIdealStates(Collections.emptyList());
+    states = runStage(dp, resources, cs).getResourceMap(RES);
+    Assert.assertEquals(states.get(kept).get("zone01-node1"), "DROPPED");
   }
 
   private static IdealState compute(WagedRebalancer rebalancer, ResourceControllerDataProvider dp,
