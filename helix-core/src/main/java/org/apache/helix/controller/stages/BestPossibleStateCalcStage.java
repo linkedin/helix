@@ -318,9 +318,9 @@ public class BestPossibleStateCalcStage extends AbstractBaseStage {
       if (allowMissingWagedResource
           && !bestPossibleStateOutput.getResourceStatesMap().containsKey(resourceName)
           && WagedValidationUtil.isWagedEnabled(cache.getIdealState(resourceName))) {
-        // Instance tag isolation leaves a skipped resource that was never assigned out of the
-        // output. It has no replica to hand over, and must not abort the pipeline for every
-        // other clique.
+        // Instance tag isolation or best-effort placement can leave a WAGED resource out of the
+        // output. There is nothing to hand over for it, and it must not abort the pipeline for
+        // every other resource.
         return;
       }
       bestPossibleStateOutput.getResourceStatesMap().get(resourceName).getStateMap()

@@ -356,10 +356,7 @@ public class ClusterContext {
   }
 
   public int getEstimatedMaxPartitionByResource(String resourceName) {
-    // In PARTIAL scope under best-effort mode, a resource that had 0 placed replicas in Baseline
-    // has its replica set trimmed empty by retainExistingReplicas and is absent from
-    // _estimatedMaxPartitionByResource; fall back to 1 instead of throwing NullPointerException
-    // if a replica of another resource speculatively probes a host holding a current-state copy.
+    // Best effort may trim a resource's replicas to none, so a lookup must never throw there.
     return _bestEffortPlacementEnabled
         ? _estimatedMaxPartitionByResource.getOrDefault(resourceName, 1)
         : _estimatedMaxPartitionByResource.get(resourceName);

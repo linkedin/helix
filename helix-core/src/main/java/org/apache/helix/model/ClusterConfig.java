@@ -219,16 +219,14 @@ public class ClusterConfig extends HelixProperty {
     WAGED_INSTANCE_TAG_ISOLATION_ENABLED,
 
     /**
-     * When enabled, WAGED places as many replicas as constraints allow instead of failing on a
-     * deficit or missing candidate node, orders equal-weight replicas by partition ordinal, breaks
-     * equal scores by fault-zone candidate count, and retains healthy sole copies for unplaced
-     * partitions. Unplaced sole copies are not reserved in WAGED's placement model, so WAGED may
-     * still target their host while {@code WagedInstanceCapacity} defers new bootstraps there
-     * (needs configured capacity keys until the {@code MAX_PARTITIONS_PER_INSTANCE} bootstrap slot
-     * gate is deployed). Persisted BEST_POSSIBLE metadata stays empty for unplaced partitions, so
-     * never disable this flag or run mixed controller versions while any partition has 0 valid
-     * placements. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}. Default is
-     * false.
+     * When enabled, WAGED places every replica that fits instead of failing the whole rebalance on
+     * a capacity deficit or a replica with no candidate node. A partition it cannot place anywhere
+     * keeps its healthy current copies, and while a partition is short a live EVACUATE instance
+     * keeps its copy until a replacement is up. Copies kept this way are not reserved in WAGED's
+     * model, so only capacity keys stop a new replica from bootstrapping on their host. The
+     * persisted BEST_POSSIBLE stays empty for an unplaced partition, so do not disable this flag
+     * or run older controllers while any partition is unplaced. Takes precedence over
+     * {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}. Default is false.
      */
     WAGED_BEST_EFFORT_PLACEMENT_ENABLED,
 
@@ -1445,11 +1443,8 @@ public class ClusterConfig extends HelixProperty {
   }
 
   /**
-   * Enable or disable WAGED best-effort placement mode. Never disable this flag or run mixed
-   * controller versions while any partition has 0 valid placements and is held via sole-copy
-   * retention, as persisted BEST_POSSIBLE metadata remains empty for unplaced partitions.
-   * Unplaced sole copies are not reserved in WAGED's placement model, so WAGED may keep targeting
-   * their host while {@code WagedInstanceCapacity} blocks new bootstraps when capacity is full.
+   * Enable or disable WAGED best-effort placement.
+   * See {@link ClusterConfigProperty#WAGED_BEST_EFFORT_PLACEMENT_ENABLED}.
    */
   public void setWagedBestEffortPlacementEnabled(boolean enabled) {
     _record.setBooleanField(

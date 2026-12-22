@@ -49,10 +49,10 @@ public class PartitionMovementConstraint extends AbstractPartitionMovementConstr
       return calculateAssignmentScore(logicalId, state, baselineAssignment);
     }
     double score = calculateAssignmentScore(logicalId, state, bestPossibleAssignment);
-    // When best-effort placement shrunk BestPossible below Baseline (e.g. a multi-host outage past
-    // the rebalance delay), score a returning Baseline-only home at 0.5x weight: positive enough to
-    // reclaim its own prior host even when EVENNESS is 0, yet strictly below 1.0 so it never ties
-    // or evicts a live replacement copy that already joined BestPossible on a spare host.
+    // Best-effort placement can shrink BestPossible below Baseline, for example after an outage
+    // past the rebalance delay. Score a Baseline-only home at half weight, so a returning replica
+    // can reclaim its old host even when EVENNESS is 0, but never outscores a replacement already
+    // in BestPossible in the same state.
     if (score == MIN_SCORE && clusterContext.isBestEffortPlacementEnabled()
         && bestPossibleAssignment.size() < baselineAssignment.size()) {
       return 0.5 * calculateAssignmentScore(logicalId, state, baselineAssignment);

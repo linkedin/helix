@@ -700,26 +700,19 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   }
 
   /**
-   * Ensures every active partition has an explicit preference list in {@code newIdealStates}, and
-   * when best-effort placement could place 0 replicas of a partition anywhere (e.g. its active host
-   * had capacity cut to 0 or lost its group tag with no alternative host), unconditionally retains
-   * existing non-ERROR/non-DROPPED current-state holders so the sole surviving copy is never sent
-   * DROPPED. {@code WagedInstanceCapacity} charges existing current-state copies against configured
-   * capacity keys before {@code DelayedAutoRebalancer} evaluates upward transitions, deferring any
-   * newly assigned bootstrap on a full host (needs capacity keys until the
-   * {@code MAX_PARTITIONS_PER_INSTANCE} slot gate is deployed; WAGED's placement model does not
-   * reserve the unplaced sole copy's slot). Persisted BEST_POSSIBLE stays empty for unplaced
-   * partitions, so all controllers must support this flag and it must stay enabled while any
-   * partition has 0 valid placements.
+   * Gives every partition an explicit preference list. A partition best-effort placement could not
+   * place anywhere, for example because its host lost the resource's tag, keeps its healthy current
+   * holders, except those on SWAP_IN or UNKNOWN instances, so its last copy is never dropped.
    */
   private void retainSoleCopiesForUnplacedPartitions(ResourceControllerDataProvider clusterData,
       Map<String, Resource> resourceMap, CurrentStateOutput currentStateOutput,
       Map<String, IdealState> newIdealStates, boolean usedFallback) {
-    ClusterConfig clusterConfig = clusterData.getClusterConfig();
     Map<String, InstanceConfig> instanceConfigMap = clusterData.getInstanceConfigMap();
     Set<String> retainedPartitions = new LinkedHashSet<>();
 
     int liveCount = clusterData.getEnabledLiveInstances().size();
+    // On fallback, a resource with no last good assignment stays out of the result, as it does
+    // without best-effort placement.
     List<String> resourceNames =
         new ArrayList<>(usedFallback ? newIdealStates.keySet() : resourceMap.keySet());
     Collections.sort(resourceNames);
@@ -742,8 +735,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
         applyUserDefinedPreferenceList(clusterData.getResourceConfig(resourceName), idealState);
         newIdealStates.put(resourceName, idealState);
       }
-      boolean wantsActiveReplicas =
-          !"0".equals(idealState.getReplicas()) && idealState.getReplicaCount(liveCount) > 0;
+      boolean wantsActiveReplicas = idealState.getReplicaCount(liveCount) > 0;
       Map<String, Integer> statePriorityMap =
           clusterData.getStateModelDef(idealState.getStateModelDefRef()).getStatePriorityMap();
       List<Partition> partitions = new ArrayList<>(resource.getPartitions());
@@ -762,8 +754,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
         idealState.setPreferenceList(partition.getPartitionName(), retainedHolders);
       }
     }
-    logRetainedSoleCopies(clusterConfig == null ? "" : clusterConfig.getClusterName(),
-        retainedPartitions);
+    logRetainedSoleCopies(clusterData.getClusterName(), retainedPartitions);
   }
 
   /**

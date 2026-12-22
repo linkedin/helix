@@ -67,11 +67,11 @@ public class ClusterConfigTrimmer extends HelixPropertyTrimmer<ClusterConfig> {
                   ClusterConfigProperty.TOPOLOGY_AWARE_ENABLED.name(),
                   ClusterConfigProperty.MAX_PARTITIONS_PER_INSTANCE.name(),
                   ClusterConfigProperty.TOP_STATE_SCORING_ALPHA.name(),
-                  // Flipping instance tag isolation changes how WAGED reacts to an unplaceable
-                  // group, so the change has to be visible to the change detector. The partial and
-                  // emergency calculations read the flag on every pipeline, but without this entry
-                  // the baseline would not be recalculated until some unrelated config change
-                  // happened to trigger the next global rebalance.
+                  // Flipping instance tag isolation or best-effort placement changes how WAGED
+                  // reacts to an unplaceable replica, so the change has to be visible to the change
+                  // detector. The partial and emergency calculations read the flag on every
+                  // pipeline, but without this entry the baseline would not be recalculated until
+                  // some unrelated config change happened to trigger the next global rebalance.
                   ClusterConfigProperty.WAGED_INSTANCE_TAG_ISOLATION_ENABLED.name(),
                   ClusterConfigProperty.WAGED_BEST_EFFORT_PLACEMENT_ENABLED.name()),
           FieldType.LIST_FIELD, ImmutableSet
