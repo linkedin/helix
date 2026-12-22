@@ -270,6 +270,32 @@ public class TestWagedBestEffortPlacement {
   }
 
   @Test
+  public void testDrainFinishesWhenItsZoneHasAReplacement() throws Exception {
+    // The third zone has no room. Once the replacement in zone01 is up, keeping both
+    // zone01 copies would block the drain without protecting another zone.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{2, 1, 1});
+    nodes.get(0).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+    nodes.get(3).setInstanceCapacityMap(Collections.singletonMap(KEY, 0));
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 3, 2, true, null, 0);
+    CurrentStateOutput cs = new CurrentStateOutput();
+    Partition p = new Partition(RES + "_0");
+    cs.setCurrentState(RES, p, "zone01-node1", "ONLINE");
+    cs.setCurrentState(RES, p, "zone02-node1", "ONLINE");
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
+    try {
+      IdealState out = compute(rebalancer, dp, cs);
+      Assert.assertEquals(out.getInstanceStateMap(p.getPartitionName()).get("zone01-node1"),
+          "ONLINE");
+      cs.setCurrentState(RES, p, "zone01-node2", "ONLINE");
+      out = compute(rebalancer, dp, cs);
+      Assert.assertEquals(out.getInstanceStateMap(p.getPartitionName()).get("zone01-node1"),
+          "DROPPED");
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
   public void testEvacuatingCopyHeldPastADisabledHost() throws Exception {
     // zone03-node1 is disabled inside the delay window: it stays in the list but serves nothing,
     // and its zone is not counted. So only zone02-node1 serves while the full zone01-node2 cannot

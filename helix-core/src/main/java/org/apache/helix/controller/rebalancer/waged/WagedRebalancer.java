@@ -704,7 +704,9 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       Map<String, IdealState> newIdealStates, boolean usedFallback) {
     Set<String> serving = clusterData.getEnabledLiveInstances();
     Set<String> evacuating = clusterData.getEvacuatingInstances();
-    Map<String, Integer> zoneCountByTag = new HashMap<>();
+    Map<String, String> zones =
+        evacuating.isEmpty() ? Collections.emptyMap() : liveZones(clusterData);
+    Map<String, Long> zoneCountByTag = new HashMap<>();
     Set<String> retainedPartitions = new TreeSet<>();
     long held = 0;
     for (String resourceName : resourceMap.keySet()) {
@@ -730,16 +732,26 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       boolean draining = !evacuating.isEmpty() && !ResourceConfig.ResourceConfigConstants
           .ANY_LIVEINSTANCE.name().equalsIgnoreCase(desired.getReplicas());
       // Do not block a drain forever waiting for more zones than the resource can use.
-      String tag = desired.getInstanceGroupTag();
-      int target = draining ? Math.min(replicas, zoneCountByTag.computeIfAbsent(
-          tag == null ? "" : tag, t -> countFaultZones(clusterData, t))) : 0;
+      long target = 0;
+      if (draining) {
+        long eligibleZones = zoneCountByTag.computeIfAbsent(desired.getInstanceGroupTag(), tag -> {
+          Set<String> eligible = tag == null || tag.isEmpty()
+              ? serving : clusterData.getEnabledLiveInstancesWithTag(tag);
+          return eligible.stream().filter(zones::containsKey).map(zones::get).distinct().count();
+        });
+        target = Math.min(replicas, eligibleZones);
+      }
       Map<String, Integer> priorities =
           clusterData.getStateModelDef(desired.getStateModelDefRef()).getStatePriorityMap();
       for (String partition : partitions) {
         List<String> placed = lists.computeIfAbsent(partition, key -> Collections.emptyList());
+        if (replicas <= 0 || (!placed.isEmpty() && !draining)) {
+          continue;
+        }
         // A disabled host in the delay window stays in the list but cannot serve.
-        long missing = draining ? target - placed.stream().filter(serving::contains).count() : 0;
-        if (replicas <= 0 || (!placed.isEmpty() && missing <= 0)) {
+        Set<String> covered = placed.stream().filter(serving::contains).filter(zones::containsKey)
+            .map(zones::get).collect(Collectors.toSet());
+        if (!placed.isEmpty() && covered.size() >= target) {
           continue;
         }
         List<String> holders = currentHolders(resourceName, new Partition(partition),
@@ -751,9 +763,18 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
           retainedPartitions.add(resourceName + "/" + partition);
           lists.put(partition, holders);
         } else {
+          // Leave a same-zone handoff to the normal mapper. It waits for the replacement
+          // to serve, then drops the old copy even if another zone is still short.
           List<String> kept = new ArrayList<>(placed);
-          holders.stream().filter(evacuating::contains).filter(host -> !placed.contains(host))
-              .limit(missing).forEach(kept::add);
+          for (String host : holders) {
+            if (covered.size() >= target) {
+              break;
+            }
+            if (evacuating.contains(host) && !placed.contains(host)
+                && covered.add(zones.get(host))) {
+              kept.add(host);
+            }
+          }
           lists.put(partition, kept);
         }
         if (draining) {
@@ -765,19 +786,21 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     return held;
   }
 
-  // The fault zones, as WAGED computes them, of the enabled live instances with the tag, if any.
-  private static int countFaultZones(ResourceControllerDataProvider clusterData, String tag) {
-    Set<String> zones = new HashSet<>();
-    for (String instance : tag.isEmpty() ? clusterData.getEnabledLiveInstances()
-        : clusterData.getEnabledLiveInstancesWithTag(tag)) {
+  private static Map<String, String> liveZones(ResourceControllerDataProvider clusterData) {
+    Map<String, String> zones = new HashMap<>();
+    for (String instance : clusterData.getLiveInstances().keySet()) {
+      InstanceConfig config = clusterData.getInstanceConfigMap().get(instance);
+      if (config == null) {
+        continue;
+      }
       try {
-        zones.add(AssignableNode.computeFaultZone(clusterData.getClusterConfig(),
-            clusterData.getInstanceConfigMap().get(instance)));
+        zones.put(instance,
+            AssignableNode.computeFaultZone(clusterData.getClusterConfig(), config));
       } catch (IllegalArgumentException e) {
-        // WAGED leaves an instance with a bad topology out of placement too.
+        LOG.warn("Ignoring invalid topology for {} when counting WAGED fault zones.", instance, e);
       }
     }
-    return zones.size();
+    return zones;
   }
 
   protected boolean shouldLogRetainedSoleCopies() {
