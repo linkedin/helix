@@ -58,8 +58,8 @@ class StuckPlanReseeder {
   private final HelixManager _manager;
   private final IntConsumer _resetReporter;
   private final Consumer<Boolean> _heldOffReporter;
-  // Partitions (resource/partition) reset while the enabled-live hosts and the saved baseline
-  // stayed as they were after it, so a plan stuck again without a change is not reset twice.
+  // Partitions (resource/partition) reset since the enabled-live hosts or the saved baseline last
+  // changed, so a plan stuck again with no change in between is not reset twice.
   private volatile Set<String> _reseeded = Collections.emptySet();
   private volatile Set<String> _reseedHosts = Collections.emptySet();
   private volatile int _reseedBaselineVersion = -1;
@@ -109,7 +109,7 @@ class StuckPlanReseeder {
     }
     Scan scan = new Scan(clusterData, resourceMap, currentStateOutput, settled);
     if (!scan.run(idealStates) || scan._stuck.isEmpty()
-        || !write(scan, clusterData.getClusterName(), baselineVersion, bestPossibleVersion)) {
+        || !write(scan, baselineVersion, bestPossibleVersion)) {
       return;
     }
     remember(scan._stuck, settled);
@@ -165,22 +165,15 @@ class StuckPlanReseeder {
   // A stuck resource's partitions that already sit where their plan says get their BASELINE reset
   // too, so no stale baseline pulls them away once a host frees up. A controller that lost
   // leadership while computing must not write its view.
-  private boolean write(Scan scan, String clusterName, int baselineVersion,
-      int bestPossibleVersion) {
+  private boolean write(Scan scan, int baselineVersion, int bestPossibleVersion) {
     Map<String, Map<Partition, Map<String, String>>> baseline = new HashMap<>();
     scan._stuck.forEach((resource, partitions) -> {
       baseline.put(resource,
           new HashMap<>(scan._aligned.getOrDefault(resource, Collections.emptyMap())));
       baseline.get(resource).putAll(partitions);
     });
-    try {
-      return (_manager == null || _manager.isLeader()) && _store.overwritePartitionsIfUnchanged(
-          baseline, scan._stuck, baselineVersion, bestPossibleVersion);
-    } catch (Exception e) {
-      LOG.error("Failed to reset the stuck WAGED plan of {} in cluster {}.", scan._stuck.keySet(),
-          clusterName, e);
-      return false;
-    }
+    return (_manager == null || _manager.isLeader()) && _store.overwritePartitionsIfUnchanged(
+        baseline, scan._stuck, baselineVersion, bestPossibleVersion);
   }
 
   private void remember(Map<String, Map<Partition, Map<String, String>>> stuck,
@@ -249,9 +242,9 @@ class StuckPlanReseeder {
           .allMatch(p -> idealState.getPartitionSet().contains(p.getPartitionName()))) {
         return false;
       }
-      return idealState.getPartitionSet().stream().allMatch(partitionName -> scanPartition(
-          idealState, new Partition(partitionName), stateModel.getInitialState(), plan,
-          current.getOrDefault(new Partition(partitionName), Collections.emptyMap())));
+      return idealState.getPartitionSet().stream().map(Partition::new).allMatch(partition ->
+          scanPartition(idealState, partition, stateModel.getInitialState(), plan,
+              current.getOrDefault(partition, Collections.emptyMap())));
     }
 
     private boolean scanPartition(IdealState idealState, Partition partition, String initialState,
@@ -278,8 +271,9 @@ class StuckPlanReseeder {
         }
         return true;
       }
-      // The targets must come from the saved plan, and the mapping only tries the first missing
-      // hosts in preference order, one more than the replicas it is short of.
+      // The targets must come from the saved plan. The mapping only tries the first missing hosts
+      // in preference order, one more than the replicas it is short of. A throttle can lower that
+      // to none, so the default is used here: a move a throttle holds never looks stuck.
       int tried = preferred.size() + StateTransitionThrottleConfig.DEFAULT_NUM_TRANSIT_REPLICAS
           - holders.size();
       if (tried <= 0 || !new HashSet<>(preferred).equals(planned) || canTakeAny(resource,
@@ -302,9 +296,9 @@ class StuckPlanReseeder {
           && baseline.getReplicaMap(partition).size() == planned.size();
     }
 
-    // The mapping's own gate, slot cap included, on what each host can still take given what it
-    // holds now rather than the map this pipeline already charged. Only a host that refuses
-    // matters, so the capacity an admit takes is never given back.
+    // The mapping's own gate, slot cap included, on what each host holds now rather than on what
+    // this pipeline already charged. A host that admits ends the scan, so the capacity it takes
+    // never needs giving back.
     private boolean canTakeAny(String resource, String partitionName, List<String> hosts) {
       if (_capacity == null) {
         _weights = new WagedResourceWeightsProvider(_clusterData);

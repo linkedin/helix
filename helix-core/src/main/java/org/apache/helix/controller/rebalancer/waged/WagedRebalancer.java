@@ -726,7 +726,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
         _stuckPlanReseeder.reseed(clusterData, resourceMap, newIdealStates, currentStateOutput,
             baselineVersion, bestPossibleVersion);
       } catch (RuntimeException e) {
-        LOG.error("Failed to check for a stuck WAGED plan in cluster {}.",
+        LOG.error("Failed to check or reset a stuck WAGED plan in cluster {}.",
             clusterData.getClusterName(), e);
       }
     }

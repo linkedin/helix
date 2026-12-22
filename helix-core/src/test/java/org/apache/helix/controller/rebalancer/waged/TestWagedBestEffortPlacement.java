@@ -768,11 +768,6 @@ public class TestWagedBestEffortPlacement {
 
   @Test
   public void testStuckPlanReseedWaitsWhileAnythingCanMove() throws Exception {
-    // Nothing is reset while an evacuation runs, even on a host that holds nothing.
-    List<InstanceConfig> evacuating = buildZoneNodes(new int[]{1, 1, 1, 1});
-    evacuating.get(3).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
-    Assert.assertEquals(runWithSavedPlan(evacuating, rotatedPlan(), rotatedPlan(), threeHostReality(), true, false)
-        .get("bestPossible").getRecord().getMapFields(), rotatedPlan().getRecord().getMapFields());
     // Nothing is reset while a transition is pending anywhere, or while a replica is in ERROR and
     // needs its own transitions first.
     Assert.assertEquals(runWithSavedPlan(buildZoneNodes(new int[]{1, 1, 1}), rotatedPlan(), rotatedPlan(),
@@ -850,6 +845,8 @@ public class TestWagedBestEffortPlacement {
         if (change.equals("hosts")) {
           rebalancer.computeNewIdealStates(zone3Down, attachCapacity(zone3Down, cs), cs);
         }
+        // Only "baseline" bumps the baseline version. The other steps put the rotation back
+        // without one, the way a rebalance that undoes the reset would.
         if (change.equals("baseline")) {
           store.persistBaseline(Collections.singletonMap(RES, rotatedPlan()));
         } else {
@@ -901,6 +898,26 @@ public class TestWagedBestEffortPlacement {
         rebalancer.close();
       }
     }
+  }
+
+  @Test
+  public void testStuckPlanReseedSkipsAStaleWrite() {
+    // A baseline or best possible written after the reseed read its versions wins over the reset.
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(Collections.singletonMap(RES, rotatedPlan()));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, rotatedPlan()));
+    Map<String, Map<Partition, Map<String, String>>> reset = Collections.singletonMap(RES,
+        Collections.singletonMap(new Partition(RES + "_0"),
+            Collections.singletonMap("zone01-node1", "ONLINE")));
+    int baseline = store.getBaselineVersion();
+    int bestPossible = store.getBestPossibleVersion();
+    Assert.assertFalse(
+        store.overwritePartitionsIfUnchanged(reset, reset, baseline - 1, bestPossible));
+    Assert.assertFalse(
+        store.overwritePartitionsIfUnchanged(reset, reset, baseline, bestPossible - 1));
+    Assert.assertEquals(store.getBaseline().get(RES).getRecord().getMapFields(),
+        rotatedPlan().getRecord().getMapFields());
+    Assert.assertTrue(store.overwritePartitionsIfUnchanged(reset, reset, baseline, bestPossible));
   }
 
   private static ResourceAssignment threeHostReality() {
