@@ -103,11 +103,11 @@ import org.slf4j.LoggerFactory;
  * request, since each one's transition is validated against the other's current operation.
  *
  * <p>The exception is a swap: EVACUATE can enable each instance's swap-in in the same commit, so
- * the drain never starts without the capacity that replaces it. The swap-in's ENABLE is judged
- * against the EVACUATE it comes with, set by ADMIN, which clears the UNKNOWN a new instance joins
- * with, and takes no marker. The guardrail is given the instances that drain; the caller adds their
- * swap-ins. A pair is written together or not at all: the half that fails reports why, and the
- * other half reports {@link Status#SWAP_PAIR_NOT_APPLIED}.
+ * the drain never starts without the capacity that replaces it. The swap-in must still be UNKNOWN,
+ * as a new instance joins. Its ENABLE is judged against the EVACUATE it comes with, set by ADMIN,
+ * which clears that UNKNOWN, and takes no marker. The guardrail is given the instances that drain;
+ * the caller adds their swap-ins. A pair is written together or not at all: the half that fails
+ * reports why, and the other half reports {@link Status#SWAP_PAIR_NOT_APPLIED}.
  *
  * <p>Concurrent requests are not serialized, on purpose. The commit checks only the instances in
  * the request and the cluster config, so two requests sent at once can both count the same free
@@ -584,8 +584,17 @@ public class InstanceOperationMaintenanceHandler {
           if (!holds) {
             drained.setInstanceOperation(operation);
           }
-          rejected = invalidChange(clusterId, clusterConfig, swapIn, swapInConfig,
-              enable.getOperation(), Collections.singletonMap(instance, drained));
+          InstanceConfig.InstanceOperation joined = swapInConfig.getInstanceOperation();
+          boolean isNew = joined.getOperation() == InstanceConstants.InstanceOperation.UNKNOWN;
+          // Only a new instance, still UNKNOWN as it joined, is enabled; ADMIN would also clear an
+          // operator's hold. A swap-in this pair already enabled is held, so a resend is applied.
+          rejected = swapInHolds || isNew
+              ? invalidChange(clusterId, clusterConfig, swapIn, swapInConfig,
+                  enable.getOperation(), Collections.singletonMap(instance, drained))
+              : new Outcome(Status.INVALID_TRANSITION, "Cannot enable it as a swap-in from its "
+                  + "current operation " + joined.getOperation() + ", " + setBy(joined) + ". A "
+                  + "swap-in must still be UNKNOWN, as it joined. An operator must resolve this "
+                  + "before the pair is resent.");
           if (rejected == null && !swapInHolds) {
             rejected =
                 sharesLogicalId(changingByLogicalId, swapInConfig.getLogicalId(logicalIdKey));

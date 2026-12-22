@@ -680,8 +680,9 @@ public class InstancesAccessor extends AbstractHelixResource {
    *
    * <p>{@code swapInInstances} replaces instances: with EVACUATE, it maps an instance in
    * {@code instances} to the swap-in enabled in the same commit, so the drain never runs without
-   * the swap-in's capacity and the guardrail counts it. The two are written together or not at
-   * all: the half that fails reports why, and the other reports SWAP_PAIR_NOT_APPLIED.
+   * the swap-in's capacity and the guardrail counts it. A swap-in must still be UNKNOWN, as it
+   * joined. The two are written together or not at all: the half that fails reports why, and the
+   * other reports SWAP_PAIR_NOT_APPLIED.
    * <pre>{@code
    * { "instances": ["h1"], "instanceOperation": "EVACUATE", "expiresAtMillis": 1776385800000,
    *   "swapInInstances": { "h1": "h1-new" } }

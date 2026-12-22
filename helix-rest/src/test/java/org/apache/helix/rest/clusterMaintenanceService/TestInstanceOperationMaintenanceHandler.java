@@ -636,13 +636,17 @@ public class TestInstanceOperationMaintenanceHandler {
     shareLogicalId(0, 1);
     setCap(1, -1);
     int before = version(instance(0));
-    // A swap-in that cannot be enabled holds back its instance before it takes cap room.
-    writeOperation(1, InstanceOperation.SWAP_IN, InstanceOperationSource.USER);
+    // Only a swap-in still UNKNOWN, as it joined, is enabled. One that is not holds back its
+    // instance before that takes cap room.
+    writeOperation(1, InstanceOperation.DISABLE, InstanceOperationSource.USER);
     Map<String, Outcome> outcomes = handler(SAFE).apply(CLUSTER,
         Arrays.asList(instance(0), instance(2)), operation(InstanceOperation.EVACUATE), _expiresAt,
         Collections.singletonMap(instance(0), instance(1)));
     assertStatuses(outcomes, Status.SWAP_PAIR_NOT_APPLIED, Status.INVALID_TRANSITION,
         Status.APPLIED);
+    Assert.assertEquals(outcomes.get(instance(1)).getMessage(), "Cannot enable it as a swap-in "
+        + "from its current operation DISABLE, set by USER. A swap-in must still be UNKNOWN, as it "
+        + "joined. An operator must resolve this before the pair is resent.");
     Assert.assertEquals(outcomes.get(instance(0)).getMessage(), "Not written, since its swap-in "
         + instance(1) + " was not: " + outcomes.get(instance(1)).getMessage());
     // A swap-in that has not joined yet does not make its instance look missing.
