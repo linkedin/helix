@@ -72,7 +72,9 @@ import org.slf4j.LoggerFactory;
  * blamed on this operation. Because the what-if runs the real {@code ReadOnlyWagedRebalancer}, the diff
  * already reflects WAGED's own hard constraints (capacity, replica-count, fault-zone); the rule adds no
  * separate capacity math of its own. A batch ({@link GuardrailContext#getInstanceNames()}) is judged
- * in one what-if with every target drained, so a set that only fails together is still blocked.
+ * in one what-if with every target drained, so a set that only fails together is still blocked. A
+ * swap-in enabled in the same write ({@link GuardrailContext#getSwapInInstanceNames()}) joins the
+ * pool in the candidate run, so a drain that fits only on its swap-in passes.
  * <p>
  * <b>Behavior.</b> Opt-in via
  * {@link ClusterConfig#setInstanceOperationRebalanceGuardrailEnabled(boolean)}, disabled by default;
@@ -163,8 +165,28 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       }
     }
 
-    // From here: each candidate is currently assignable and proposed non-assignable, so the batch
-    // drains their capacity from the pool and forces their replicas elsewhere. Simulate the fit.
+    // A swap-in enabled in the same write brings its capacity into the pool, so the candidate run
+    // can place the drained replicas there. It is enabled by ADMIN, as the write path does, which
+    // clears whatever kept it out of the pool. Only an ENABLE instance is active in the what-if,
+    // so a DISABLE swap-in still adds capacity.
+    List<String> swapIns = new ArrayList<>();
+    for (String swapIn : context.getSwapInInstanceNames()) {
+      InstanceConfig currentConfig = dataAccessor.getProperty(keyBuilder.instanceConfig(swapIn));
+      if (currentConfig == null || currentConfig.getInstanceEnabled()
+          || candidateConfigs.containsKey(swapIn)) {
+        continue;
+      }
+      InstanceConfig candidateConfig = new InstanceConfig(new ZNRecord(currentConfig.getRecord()));
+      candidateConfig.setInstanceOperation(new InstanceConfig.InstanceOperation.Builder()
+          .setOperation(InstanceConstants.InstanceOperation.ENABLE)
+          .setSource(InstanceConstants.InstanceOperationSource.ADMIN).build());
+      currentConfigs.put(swapIn, currentConfig);
+      candidateConfigs.put(swapIn, candidateConfig);
+      swapIns.add(swapIn);
+    }
+
+    // From here: the targets drain their capacity from the pool, and their swap-ins add theirs.
+    // Simulate the fit.
     List<IdealState> wagedIdealStates =
         WagedRebalanceFeasibilityWhatIf.collectWagedIdealStates(dataAccessor);
     if (wagedIdealStates.isEmpty()) {
@@ -172,8 +194,10 @@ public class InstanceOperationRebalanceFeasibilityGuardrailRule implements Guard
       return ValidationResult.feasible();
     }
 
+    String mutation = "operation " + proposedOp
+        + (swapIns.isEmpty() ? "" : " with swap-in " + String.join(", ", swapIns) + " enabled");
     return WagedRebalanceFeasibilityWhatIf.evaluate(context, clusterConfig, liveInstances,
-        currentConfigs, candidateConfigs, wagedIdealStates, "operation " + proposedOp,
+        currentConfigs, candidateConfigs, wagedIdealStates, mutation,
         "Free up assignable capacity, or add instances to the assignable pool", RULE_ID, true);
   }
 
