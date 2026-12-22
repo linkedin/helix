@@ -61,6 +61,7 @@ import org.apache.helix.model.Partition;
 import org.apache.helix.model.Resource;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.model.ResourceConfig;
+import org.apache.helix.monitoring.mbeans.ClusterStatusMonitor;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
@@ -189,6 +190,150 @@ public class TestWagedBestEffortPlacement {
       Assert.assertFalse(event.<BestPossibleStateOutput>getAttribute(AttributeName.BEST_POSSIBLE_STATE.name())
           .getPreferenceLists(RES).isEmpty());
     } finally { stageRebalancer.close(); }
+  }
+
+  @Test
+  public void testEvacuatingCopyKeptUntilReplaced() throws Exception {
+    // Zero spare: the other hosts are full, and the empty zone01-node3 is in a zone that holds
+    // both partitions, like a swap's new host. Draining zone02-node2 and zone03-node1 leaves both
+    // partitions short with zones to spare, so both copies stay ONLINE until replacements on the
+    // new zone04 and zone05 hosts are ONLINE. A resource on every live instance is never held.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{3, 2, 2, 1, 1});
+    Set<String> live = nodes.subList(0, 7).stream().map(InstanceConfig::getInstanceName)
+        .collect(Collectors.toSet());
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true, live, 0);
+    CurrentStateOutput cs = new CurrentStateOutput();
+    for (int zone = 1; zone <= 3; zone++) {
+      for (int node = 1; node <= 2; node++) {
+        cs.setCurrentState(RES, new Partition(RES + "_" + (node - 1)),
+            String.format("zone%02d-node%d", zone, node), "ONLINE");
+      }
+    }
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("TestCluster");
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
+    rebalancer.setClusterStatusMonitor(monitor);
+    try {
+      compute(rebalancer, dp, cs);
+      nodes.get(4).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+      nodes.get(5).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+      dp.setInstanceConfigMap(dp.getInstanceConfigMap());
+      Assert.assertEquals(evacueeStates(compute(rebalancer, dp, cs)),
+          Arrays.asList("ONLINE", "ONLINE"));
+      Assert.assertEquals(monitor.getWagedEvacuatingReplicasHeldGauge(), 2L);
+      dp.setIdealStates(
+          Collections.singletonList(anyLiveInstance(buildIdealState(RES, 2, 3, 2, 1, null))));
+      compute(rebalancer, dp, cs);
+      Assert.assertEquals(monitor.getWagedEvacuatingReplicasHeldGauge(), 0L);
+      dp.setIdealStates(Collections.singletonList(buildIdealState(RES, 2, 3, 2, 1, null)));
+      ResourceControllerDataProvider grown = buildClusterData(nodes, 2, 3, 2, true, null, 0);
+      IdealState out = compute(rebalancer, grown, cs);
+      Assert.assertEquals(evacueeStates(out), Arrays.asList("ONLINE", "ONLINE"));
+      Assert.assertEquals(monitor.getWagedEvacuatingReplicasHeldGauge(), 0L);
+      out.getPreferenceLists().forEach((partition, hosts) -> hosts.forEach(
+          host -> cs.setCurrentState(RES, new Partition(partition), host, "ONLINE")));
+      Assert.assertEquals(evacueeStates(compute(rebalancer, grown, cs)),
+          Arrays.asList("DROPPED", "DROPPED"));
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
+  public void testEvacuatingCopyNotHeldWithoutFaultZones() throws Exception {
+    // Of the tagA hosts only zone01 and zone02 stay once zone03 drains, and untagged zone04 cannot
+    // host the resource, so a third copy can never be placed and holding zone03's would block the
+    // drain for good.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{1, 1, 1, 1});
+    nodes.subList(0, 3).forEach(node -> node.addTag("tagA"));
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 3, 2, true, null, 0);
+    dp.setIdealStates(Collections.singletonList(buildIdealState(RES, 1, 3, 2, 1, "tagA")));
+    CurrentStateOutput cs = new CurrentStateOutput();
+    nodes.subList(0, 3).forEach(node ->
+        cs.setCurrentState(RES, new Partition(RES + "_0"), node.getInstanceName(), "ONLINE"));
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
+    try {
+      compute(rebalancer, dp, cs);
+      nodes.get(2).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+      dp.setInstanceConfigMap(dp.getInstanceConfigMap());
+      Assert.assertEquals(compute(rebalancer, dp, cs).getInstanceStateMap(RES + "_0")
+          .get("zone03-node1"), "DROPPED");
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
+  public void testEvacuatingCopyHeldPastADisabledHost() throws Exception {
+    // zone03-node1 is disabled inside the delay window: it stays in the list but serves nothing,
+    // and its zone is not counted. So only zone02-node1 serves while the full zone01-node2 cannot
+    // take the drained zone01-node1's copy, which must stay ONLINE.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{2, 1, 1});
+    nodes.get(1).setInstanceCapacityMap(Collections.singletonMap(KEY, 0));
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 3, 1, true, null, 0);
+    dp.getClusterConfig().setDelayRebalaceEnabled(true);
+    dp.getClusterConfig().setRebalanceDelayTime(3600 * 1000L);
+    Partition p0 = new Partition(RES + "_0");
+    CurrentStateOutput cs = new CurrentStateOutput();
+    for (String host : Arrays.asList("zone01-node1", "zone02-node1", "zone03-node1")) {
+      cs.setCurrentState(RES, p0, host, "ONLINE");
+    }
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("TestCluster");
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
+    rebalancer.setClusterStatusMonitor(monitor);
+    try {
+      compute(rebalancer, dp, cs);
+      nodes.get(0).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+      nodes.get(3).setInstanceOperation(InstanceConstants.InstanceOperation.DISABLE);
+      dp.setInstanceConfigMap(dp.getInstanceConfigMap());
+      cs.setCurrentState(RES, p0, "zone03-node1", "OFFLINE");
+      Assert.assertEquals(
+          compute(rebalancer, dp, cs).getInstanceStateMap(p0.getPartitionName()).get("zone01-node1"),
+          "ONLINE");
+      Assert.assertEquals(monitor.getWagedEvacuatingReplicasHeldGauge(), 1L);
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
+  public void testEvacuatingSoleCopyCounted() throws Exception {
+    // The drained zone01-node1 holds the only copy and no host can take it, so sole-copy
+    // retention keeps it. The gauge must count it like any other held copy.
+    List<InstanceConfig> nodes = buildZoneNodes(new int[]{1, 1});
+    nodes.get(1).setInstanceCapacityMap(Collections.singletonMap(KEY, 0));
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 1, 1, true, null, 0);
+    CurrentStateOutput cs = new CurrentStateOutput();
+    cs.setCurrentState(RES, new Partition(RES + "_0"), "zone01-node1", "ONLINE");
+    ClusterStatusMonitor monitor = new ClusterStatusMonitor("TestCluster");
+    WagedRebalancer rebalancer = newSyncRebalancer(dp);
+    rebalancer.setClusterStatusMonitor(monitor);
+    try {
+      compute(rebalancer, dp, cs);
+      nodes.get(0).setInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE);
+      dp.setInstanceConfigMap(dp.getInstanceConfigMap());
+      Assert.assertEquals(
+          compute(rebalancer, dp, cs).getInstanceStateMap(RES + "_0").get("zone01-node1"),
+          "ONLINE");
+      Assert.assertEquals(monitor.getWagedEvacuatingReplicasHeldGauge(), 1L);
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  private static IdealState compute(WagedRebalancer rebalancer, ResourceControllerDataProvider dp,
+      CurrentStateOutput cs) throws HelixRebalanceException {
+    return rebalancer.computeNewIdealStates(dp, attachCapacity(dp, cs), cs).get(RES);
+  }
+
+  // The states of the copies on the drained zone03-node1 and zone02-node2.
+  private static List<String> evacueeStates(IdealState out) {
+    return Arrays.asList(out.getInstanceStateMap(RES + "_0").get("zone03-node1"),
+        out.getInstanceStateMap(RES + "_1").get("zone02-node2"));
+  }
+
+  private static IdealState anyLiveInstance(IdealState idealState) {
+    idealState.setReplicas(ResourceConfig.ResourceConfigConstants.ANY_LIVEINSTANCE.name());
+    return idealState;
   }
 
   private static void assertZoneEditTieBreakOutcome() throws Exception {
@@ -338,6 +483,8 @@ public class TestWagedBestEffortPlacement {
       int minActive, boolean bestEffort, Set<String> liveSubset, int evennessWeight) {
     ResourceControllerDataProvider dp = new ResourceControllerDataProvider("TestCluster") {
       @Override public Map<String, Message> getMessages(String instance) { return Collections.emptyMap(); }
+
+      @Override public Map<String, Long> getInstanceOfflineTimeMap() { return Collections.emptyMap(); }
 
       @Override
       public Set<HelixConstants.ChangeType> getRefreshedChangeTypes() {

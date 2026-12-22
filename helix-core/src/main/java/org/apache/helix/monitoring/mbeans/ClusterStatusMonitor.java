@@ -159,6 +159,9 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   private Set<String> _wagedIsolationSkipped = Collections.emptySet();
   private volatile long _wagedIsolationSkippedResources = 0L;
   private volatile long _wagedIsolationShareBlocks = 0L;
+  // Evacuating replicas best-effort WAGED holds because no replacement could be placed yet. Set on
+  // every WAGED run.
+  private volatile long _wagedEvacuatingReplicasHeld = 0L;
 
   // Cluster-wide estimated max capacity utilization for WAGED resources (see
   // ClusterStatusMonitorMBean#getEstimatedMaxClusterCapacityUsageGauge). Refreshed every pipeline
@@ -1216,6 +1219,7 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
       _wagedInternalFailure = false;
       _wagedBaselineComputeFailing = false;
       _wagedRebalanceOverwriteFailing = false;
+      _wagedEvacuatingReplicasHeld = 0L;
       resetWagedInstanceTagIsolation();
       // Zero the DEFAULT controller-event pipeline backlog gauge on leadership change, for the
       // same reason as the counters above: the ClusterStatusMonitor instance is reused across
@@ -1853,6 +1857,10 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
     _wagedFallbackInUse = inUse;
   }
 
+  public void setWagedEvacuatingReplicasHeldGauge(long held) {
+    _wagedEvacuatingReplicasHeld = held;
+  }
+
   public void reportContinuousResourceRebalanceFailureCount(long newValue) {
     _continuousResourceRebalanceFailureCount.set(newValue);
   }
@@ -1986,6 +1994,11 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   @Override
   public long getWagedInstanceTagIsolationShareBlocksGauge() {
     return _wagedIsolationShareBlocks;
+  }
+
+  @Override
+  public long getWagedEvacuatingReplicasHeldGauge() {
+    return _wagedEvacuatingReplicasHeld;
   }
 
   @Override

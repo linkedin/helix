@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -659,12 +660,18 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     }
     _lastRun = usedFallback ? new LastRun(failure) : LastRun.CLEAN;
 
+    long heldEvacuatingCopies = 0;
     if (clusterData.getClusterConfig() != null
         && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
       // Runs even on fallback assignments so a partition with 0 placed replicas in newIdealStates
       // keeps any healthy current-state sole copy instead of receiving DROPPED.
       retainSoleCopiesForUnplacedPartitions(clusterData, resourceMap, currentStateOutput,
           newIdealStates, usedFallback);
+      heldEvacuatingCopies = keepEvacuatingCopiesWhileShort(clusterData, resourceMap,
+          currentStateOutput, newIdealStates);
+    }
+    if (monitor != null) {
+      monitor.setWagedEvacuatingReplicasHeldGauge(heldEvacuatingCopies);
     }
 
     // Construct the new best possible states according to the current state and target assignment.
@@ -757,6 +764,78 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     }
     logRetainedSoleCopies(clusterConfig == null ? "" : clusterConfig.getClusterName(),
         retainedPartitions);
+  }
+
+  /**
+   * Make before break for drains. Best-effort placement succeeds with a short preference list when
+   * no host can take an evacuating instance's copy, and the mapping would then drop that copy at
+   * once. While fewer listed hosts serve a partition than the copies the cluster can place, a live
+   * EVACUATE instance still holding it stays in the list, so its copy goes only after a replacement
+   * is placed and up, as when a host was free. Only enabled live hosts count as serving: a host
+   * disabled inside the delay window stays in the list but serves nothing. The bound is the replica
+   * count capped by the fault zones of the enabled live instances that can host the resource: when
+   * the cluster can never hold every replica, holding the copy would block the drain for good. A
+   * resource on every live instance is skipped: its copy on the evacuating host is meant to go.
+   * @return the evacuating copies left in the lists, held here or kept as a partition's last copy
+   */
+  private long keepEvacuatingCopiesWhileShort(ResourceControllerDataProvider clusterData,
+      Map<String, Resource> resourceMap, CurrentStateOutput currentStateOutput,
+      Map<String, IdealState> newIdealStates) {
+    Set<String> evacuating = clusterData.getEvacuatingInstances();
+    if (evacuating.isEmpty()) {
+      return 0;
+    }
+    Set<String> serving = clusterData.getEnabledLiveInstances();
+    Map<String, Integer> zoneCountByTag = new HashMap<>();
+    long held = 0;
+    for (Map.Entry<String, IdealState> entry : newIdealStates.entrySet()) {
+      IdealState idealState = entry.getValue();
+      Resource resource = resourceMap.get(entry.getKey());
+      if (resource == null || ResourceConfig.ResourceConfigConstants.ANY_LIVEINSTANCE.name()
+          .equalsIgnoreCase(idealState.getReplicas())) {
+        continue;
+      }
+      String tag = idealState.getInstanceGroupTag();
+      int placeable = Math.min(idealState.getReplicaCount(serving.size()), zoneCountByTag
+          .computeIfAbsent(tag == null ? "" : tag, t -> countFaultZones(clusterData, t)));
+      for (Partition partition : resource.getPartitions()) {
+        List<String> preferenceList = idealState.getPreferenceList(partition.getPartitionName());
+        List<String> kept =
+            preferenceList == null ? new ArrayList<>() : new ArrayList<>(preferenceList);
+        int placed = kept.size();
+        long servingCopies = kept.stream().filter(serving::contains).count();
+        for (Map.Entry<String, String> holder : new TreeMap<>(
+            currentStateOutput.getCurrentStateMap(entry.getKey(), partition)).entrySet()) {
+          if (servingCopies < placeable && evacuating.contains(holder.getKey())
+              && !kept.contains(holder.getKey())
+              && !HelixDefinedState.ERROR.name().equals(holder.getValue())
+              && !HelixDefinedState.DROPPED.name().equals(holder.getValue())) {
+            kept.add(holder.getKey());
+            servingCopies++;
+          }
+        }
+        if (kept.size() > placed) {
+          idealState.setPreferenceList(partition.getPartitionName(), kept);
+        }
+        held += kept.stream().filter(evacuating::contains).count();
+      }
+    }
+    return held;
+  }
+
+  // The fault zones, as WAGED computes them, of the enabled live instances with the tag, if any.
+  private static int countFaultZones(ResourceControllerDataProvider clusterData, String tag) {
+    Set<String> zones = new HashSet<>();
+    for (String instance : tag.isEmpty() ? clusterData.getEnabledLiveInstances()
+        : clusterData.getEnabledLiveInstancesWithTag(tag)) {
+      try {
+        zones.add(AssignableNode.computeFaultZone(clusterData.getClusterConfig(),
+            clusterData.getInstanceConfigMap().get(instance)));
+      } catch (IllegalArgumentException e) {
+        // WAGED leaves an instance with a bad topology out of placement too.
+      }
+    }
+    return zones.size();
   }
 
   protected boolean shouldLogRetainedSoleCopies() {
