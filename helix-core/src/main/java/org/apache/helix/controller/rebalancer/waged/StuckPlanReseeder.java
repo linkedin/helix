@@ -25,6 +25,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 
 import org.apache.helix.HelixDefinedState;
@@ -52,22 +56,40 @@ class StuckPlanReseeder {
   private final AssignmentMetadataStore _store;
   private final GlobalRebalanceRunner _globalRebalanceRunner;
   private final HelixManager _manager;
+  private final IntConsumer _resetReporter;
+  private final Consumer<Boolean> _heldOffReporter;
   // Partitions (resource/partition) reset while the enabled-live hosts and the saved baseline
   // stayed as they were after it, so a plan stuck again without a change is not reset twice.
   private volatile Set<String> _reseeded = Collections.emptySet();
   private volatile Set<String> _reseedHosts = Collections.emptySet();
   private volatile int _reseedBaselineVersion = -1;
+  // The instances, by operation, that held the reset off in the last run, so the WARN is logged
+  // only when they change.
+  private volatile Map<String, Set<String>> _heldOffBy = Collections.emptyMap();
 
+  /**
+   * @param resetReporter   takes the number of partitions each reset rewrote
+   * @param heldOffReporter takes, every run, whether an instance operation holds the reset off
+   */
   StuckPlanReseeder(AssignmentMetadataStore store, GlobalRebalanceRunner globalRebalanceRunner,
-      HelixManager manager) {
+      HelixManager manager, IntConsumer resetReporter, Consumer<Boolean> heldOffReporter) {
     _store = store;
     _globalRebalanceRunner = globalRebalanceRunner;
     _manager = manager;
+    _resetReporter = resetReporter;
+    _heldOffReporter = heldOffReporter;
   }
 
-  // A new leadership term may reset every partition once more.
+  // A new leadership term may reset every partition once more, and logs what holds it off again.
   void forgetResets() {
     _reseeded = Collections.emptySet();
+    _heldOffBy = Collections.emptyMap();
+  }
+
+  // The reset is turned off, so nothing holds it off.
+  void release() {
+    _heldOffBy = Collections.emptyMap();
+    _heldOffReporter.accept(false);
   }
 
   /**
@@ -80,7 +102,9 @@ class StuckPlanReseeder {
     // Enabled-live excludes DISABLE, EVACUATE, SWAP_IN and UNKNOWN hosts.
     Set<String> settled = clusterData.getEnabledLiveInstances();
     forgetResetsAfterChange(settled, baselineVersion);
-    if (!isQuiet(clusterData, currentStateOutput)) {
+    // Every run, so the held-off gauge and log stay current.
+    boolean heldOff = reportHeldOff(clusterData);
+    if (heldOff || !isQuiet(currentStateOutput)) {
       return;
     }
     Scan scan = new Scan(clusterData, resourceMap, currentStateOutput, settled);
@@ -89,6 +113,7 @@ class StuckPlanReseeder {
       return;
     }
     remember(scan._stuck, settled);
+    _resetReporter.accept(scan._stuck.values().stream().mapToInt(Map::size).sum());
     LOG.warn("Reset BEST_POSSIBLE of {} in cluster {}, and BASELINE where it differed, to the "
             + "current state: no transition can carry out their plan and nothing else in the "
             + "cluster can move.",
@@ -109,14 +134,32 @@ class StuckPlanReseeder {
 
   // Nothing in flight could still carry out a plan, and no baseline being computed would
   // overwrite the reset when it lands.
-  private boolean isQuiet(ResourceControllerDataProvider clusterData,
-      CurrentStateOutput currentStateOutput) {
+  private boolean isQuiet(CurrentStateOutput currentStateOutput) {
     return !_globalRebalanceRunner.isBaselineInFlight()
-        && clusterData.getSwapOutToSwapInInstancePairs().isEmpty()
-        && clusterData.getEvacuatingInstances().isEmpty()
-        && clusterData.getUnknownInstances().isEmpty()
         && currentStateOutput.getPendingMessages().values().stream()
         .allMatch(byPartition -> byPartition.values().stream().allMatch(Map::isEmpty));
+  }
+
+  // A swap, an evacuation or an UNKNOWN instance can last for hours and holds the reset off for
+  // the whole cluster until an operator or a dropped node ends it, so it is reported. A pending
+  // message or a baseline in flight passes on its own and is not.
+  private boolean reportHeldOff(ResourceControllerDataProvider clusterData) {
+    Map<String, Set<String>> heldOffBy = new TreeMap<>();
+    heldOffBy.put("SWAP_OUT",
+        new TreeSet<>(clusterData.getSwapOutToSwapInInstancePairs().keySet()));
+    heldOffBy.put("EVACUATE", new TreeSet<>(clusterData.getEvacuatingInstances()));
+    heldOffBy.put("UNKNOWN", new TreeSet<>(clusterData.getUnknownInstances()));
+    heldOffBy.values().removeIf(Set::isEmpty);
+    if (heldOffBy.isEmpty() && !_heldOffBy.isEmpty()) {
+      LOG.info("Stuck WAGED plan reset in cluster {} is no longer held off.",
+          clusterData.getClusterName());
+    } else if (!heldOffBy.isEmpty() && !heldOffBy.equals(_heldOffBy)) {
+      LOG.warn("Stuck WAGED plan reset in cluster {} is held off until these instances finish "
+          + "their operation or leave: {}", clusterData.getClusterName(), heldOffBy);
+    }
+    _heldOffBy = heldOffBy;
+    _heldOffReporter.accept(!heldOffBy.isEmpty());
+    return !heldOffBy.isEmpty();
   }
 
   // A stuck resource's partitions that already sit where their plan says get their BASELINE reset

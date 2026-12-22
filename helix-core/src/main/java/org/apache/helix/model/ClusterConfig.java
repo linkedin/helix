@@ -242,7 +242,9 @@ public class ClusterConfig extends HelixProperty {
      * moves no data and needs no controller leader switch. A throttle or a free host never
      * triggers it. A partition is reset once until a host joins or leaves, the baseline is
      * recalculated, or the controller leader changes, so a rebalance that undoes the reset cannot
-     * turn it into a loop. Default is false.
+     * turn it into a loop. WagedStuckPlanReseedPartitionCounter counts the partitions reset, and
+     * WagedStuckPlanReseedHeldOffGauge reads 1 while a swap, an evacuation or an UNKNOWN instance
+     * holds the reset off. Default is false.
      */
     WAGED_STUCK_PLAN_RESEED_ENABLED,
 

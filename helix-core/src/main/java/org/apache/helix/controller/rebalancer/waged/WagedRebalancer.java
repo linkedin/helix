@@ -247,8 +247,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     _globalRebalanceRunner = new GlobalRebalanceRunner(_assignmentManager, assignmentMetadataStore, metricCollector,
         _writeLatency, this::reportBaselineAsyncFailure, this::reportBaselineComputeStatus,
         isAsyncGlobalRebalanceEnabled);
-    _stuckPlanReseeder =
-        new StuckPlanReseeder(assignmentMetadataStore, _globalRebalanceRunner, manager);
+    _stuckPlanReseeder = new StuckPlanReseeder(assignmentMetadataStore, _globalRebalanceRunner,
+        manager, this::reportStuckPlanReseed, this::reportStuckPlanReseedHeldOff);
   }
 
   /**
@@ -465,6 +465,22 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     ClusterStatusMonitor monitor = _clusterStatusMonitor;
     if (monitor != null) {
       monitor.updateWagedRebalanceOverwriteFailing(!clean);
+    }
+  }
+
+  // Adds the partitions a stuck-plan reset rewrote to WagedStuckPlanReseedPartitionCounter.
+  void reportStuckPlanReseed(int partitions) {
+    ClusterStatusMonitor monitor = _clusterStatusMonitor;
+    if (monitor != null) {
+      monitor.countWagedStuckPlanReseedPartitions(partitions);
+    }
+  }
+
+  // Drives WagedStuckPlanReseedHeldOffGauge.
+  void reportStuckPlanReseedHeldOff(boolean heldOff) {
+    ClusterStatusMonitor monitor = _clusterStatusMonitor;
+    if (monitor != null) {
+      monitor.updateWagedStuckPlanReseedHeldOff(heldOff);
     }
   }
 
@@ -702,9 +718,10 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     });
     LOG.info("Finish computing new ideal states for resources: {}",
         resourceMap.keySet().toString());
-    if (!usedFallback && _assignmentMetadataStore != null && shouldReseedStuckPlans()
-        && clusterData.getClusterConfig() != null
-        && clusterData.getClusterConfig().isWagedStuckPlanReseedEnabled()) {
+    if (clusterData.getClusterConfig() == null
+        || !clusterData.getClusterConfig().isWagedStuckPlanReseedEnabled()) {
+      _stuckPlanReseeder.release();
+    } else if (!usedFallback && _assignmentMetadataStore != null && shouldReseedStuckPlans()) {
       try {
         _stuckPlanReseeder.reseed(clusterData, resourceMap, newIdealStates, currentStateOutput,
             baselineVersion, bestPossibleVersion);

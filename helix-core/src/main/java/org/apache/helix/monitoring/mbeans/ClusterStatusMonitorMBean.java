@@ -218,6 +218,29 @@ public interface ClusterStatusMonitorMBean extends SensorNameProvider {
   long getWagedRebalanceOverwriteFailingGauge();
 
   /**
+   * Partitions whose saved WAGED BEST_POSSIBLE the stuck-plan reset (ClusterConfig
+   * WAGED_STUCK_PLAN_RESEED_ENABLED) set back to the current state, summed over every reset since
+   * this controller became leader. Counted by partition rather than by reset so the value shows
+   * how much plan was thrown away; each reset's WARN log names the resources. Any increase means
+   * plans were stuck with nothing able to move, typically a full cluster.
+   * @return the number of partitions the stuck-plan reset rewrote.
+   */
+  long getWagedStuckPlanReseedPartitionCounter();
+
+  /**
+   * 1 while the stuck-plan reset is on but a swap, an EVACUATE instance or an UNKNOWN instance
+   * holds it off for the whole cluster, 0 once none is left or the reset is turned off. It does
+   * not mean any plan is stuck, only that none could be reset now. These can last for hours, for
+   * example a swap or an evacuation that cannot finish, or a dead node not yet dropped. Pending
+   * messages and a baseline in flight also hold it off but pass on their own, so they do not
+   * count. A WARN log names the instances each time they change. Holds its last value while WAGED
+   * serves a fallback assignment or is not running (maintenance mode). Alert on
+   * {@code == 1 for Xh}.
+   * @return 1 if an instance operation holds the stuck-plan reset off; 0 otherwise.
+   */
+  long getWagedStuckPlanReseedHeldOffGauge();
+
+  /**
    * Reversible gauge: the distinct resources WAGED instance tag isolation is skipping in any
    * rebalance scope, the ones carried forward after a collision included. Each scope owns its
    * report, so a healthy scope never clears another one's, and a resource a baseline skipped counts

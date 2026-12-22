@@ -865,6 +865,44 @@ public class TestWagedBestEffortPlacement {
     }
   }
 
+  @Test
+  public void testStuckPlanReseedMetrics() throws Exception {
+    // An EVACUATE or UNKNOWN host, even a down one holding nothing, holds every reset off. The gauge
+    // reads 1 until the host is gone or the reset is turned off, and the counter adds the
+    // partitions each reset rewrites.
+    for (InstanceConstants.InstanceOperation operation : new InstanceConstants.InstanceOperation[]{
+        InstanceConstants.InstanceOperation.EVACUATE, InstanceConstants.InstanceOperation.UNKNOWN}) {
+      List<InstanceConfig> nodes = buildZoneNodes(new int[]{1, 1, 1, 1});
+      nodes.get(3).setInstanceOperation(operation);
+      Set<String> live = setOf("zone01-node1", "zone02-node1", "zone03-node1");
+      ResourceControllerDataProvider held = reseedClusterData(nodes, threeHostReality(), true, false, live);
+      ResourceControllerDataProvider off = reseedClusterData(nodes, threeHostReality(), false, false, live);
+      ResourceControllerDataProvider clear =
+          reseedClusterData(nodes.subList(0, 3), threeHostReality(), true, false, null);
+      CurrentStateOutput cs = currentStateOf(threeHostReality());
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      WagedRebalancer rebalancer = newReseedRebalancer(store, held);
+      ClusterStatusMonitor monitor = new ClusterStatusMonitor("TestCluster");
+      rebalancer.setClusterStatusMonitor(monitor);
+      try {
+        for (ResourceControllerDataProvider dp : Arrays.asList(held, clear, held, off)) {
+          // A first pass settles the baseline, then the rotated plans go back in.
+          rebalancer.computeNewIdealStates(dp, attachCapacity(dp, cs), cs);
+          store.persistBaseline(Collections.singletonMap(RES, rotatedPlan()));
+          store.persistBestPossibleAssignment(Collections.singletonMap(RES, rotatedPlan()));
+          long resets = monitor.getWagedStuckPlanReseedPartitionCounter();
+          rebalancer.computeNewIdealStates(dp, attachCapacity(dp, cs), cs);
+          Assert.assertEquals(monitor.getWagedStuckPlanReseedHeldOffGauge(), dp == held ? 1L : 0L,
+              operation.name());
+          Assert.assertEquals(monitor.getWagedStuckPlanReseedPartitionCounter() - resets,
+              dp == clear ? 3L : 0L, operation.name());
+        }
+      } finally {
+        rebalancer.close();
+      }
+    }
+  }
+
   private static ResourceAssignment threeHostReality() {
     return assign("zone01-node1:ONLINE", "zone02-node1:ONLINE", "zone03-node1:ONLINE");
   }
