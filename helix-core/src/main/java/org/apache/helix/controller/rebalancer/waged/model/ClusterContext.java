@@ -263,17 +263,8 @@ public class ClusterContext {
     return _bestEffortPlacementEnabled;
   }
 
-  /**
-   * Records the logical IDs of currently enabled and live instances so single-hop relocation in
-   * non-baseline scopes never moves a replica onto a disabled or delayed-offline node.
-   */
   void setEnabledLiveLogicalIds(Set<String> enabledLiveLogicalIds) {
-    _enabledLiveLogicalIds = enabledLiveLogicalIds == null ? null
-        : Collections.unmodifiableSet(new HashSet<>(enabledLiveLogicalIds));
-  }
-
-  public boolean hasEnabledLiveLogicalIds() {
-    return _enabledLiveLogicalIds != null;
+    _enabledLiveLogicalIds = enabledLiveLogicalIds;
   }
 
   public boolean isEnabledLiveLogicalId(String id) {
@@ -285,12 +276,14 @@ public class ClusterContext {
   }
 
   /**
-   * @return true if the instance, by name and not by logical ID, holds the partition in a live
-   *         CURRENTSTATE that is not DROPPED or ERROR. Always false outside best-effort mode.
+   * @return true if the node's instance, by name and not by logical ID, holds the replica's
+   *         partition in a live CURRENTSTATE that is not DROPPED or ERROR. Always false outside
+   *         best-effort mode.
    */
-  public boolean holdsLiveData(String instanceName, String resourceName, String partitionName) {
-    return _liveDataByInstance.getOrDefault(instanceName, Collections.emptyMap())
-        .getOrDefault(resourceName, Collections.emptySet()).contains(partitionName);
+  public boolean holdsLiveData(AssignableNode node, AssignableReplica replica) {
+    return _liveDataByInstance.getOrDefault(node.getInstanceName(), Collections.emptyMap())
+        .getOrDefault(replica.getResourceName(), Collections.emptySet())
+        .contains(replica.getPartitionName());
   }
 
   /**

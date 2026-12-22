@@ -223,10 +223,11 @@ public class ClusterConfig extends HelixProperty {
      * a capacity deficit or a replica with no candidate node. A partition it cannot place anywhere
      * keeps its healthy current copies, and while a partition is short a live EVACUATE instance
      * keeps its copy until a replacement is up. Copies kept this way are not reserved in WAGED's
-     * model, so only capacity keys stop a new replica from bootstrapping on their host. The
-     * persisted BEST_POSSIBLE stays empty for an unplaced partition, so do not disable this flag
-     * or run older controllers while any partition is unplaced. Takes precedence over
-     * {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}. Default is false.
+     * model, so only capacity keys and {@code MAX_PARTITIONS_PER_INSTANCE} stop a new replica from
+     * bootstrapping on their host. The persisted BEST_POSSIBLE stays empty for an unplaced
+     * partition, so do not disable this flag or run older controllers while any partition is
+     * unplaced. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}. Default is
+     * false.
      */
     WAGED_BEST_EFFORT_PLACEMENT_ENABLED,
 

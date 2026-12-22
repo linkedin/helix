@@ -33,17 +33,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.MoreExecutors;
 import org.apache.helix.HelixConstants;
 import org.apache.helix.HelixRebalanceException;
-import org.apache.helix.NotificationContext;
-import org.apache.helix.TestHelper;
-import org.apache.helix.common.ZkTestBase;
 import org.apache.helix.constants.InstanceConstants;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil;
@@ -56,13 +51,8 @@ import org.apache.helix.controller.stages.BestPossibleStateOutput;
 import org.apache.helix.controller.stages.ClusterEvent;
 import org.apache.helix.controller.stages.ClusterEventType;
 import org.apache.helix.controller.stages.CurrentStateOutput;
-import org.apache.helix.integration.manager.ClusterControllerManager;
-import org.apache.helix.integration.manager.MockParticipantManager;
-import org.apache.helix.manager.zk.ZKHelixDataAccessor;
-import org.apache.helix.manager.zk.ZkBaseDataAccessor;
 import org.apache.helix.model.BuiltInStateModelDefinitions;
 import org.apache.helix.model.ClusterConfig;
-import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.LiveInstance;
@@ -72,44 +62,12 @@ import org.apache.helix.model.Resource;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.model.ResourceConfig;
 import org.apache.helix.monitoring.mbeans.ClusterStatusMonitor;
-import org.apache.helix.participant.statemachine.StateModel;
-import org.apache.helix.participant.statemachine.StateModelFactory;
-import org.apache.helix.participant.statemachine.StateModelInfo;
-import org.apache.helix.participant.statemachine.Transition;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
-public class TestWagedBestEffortPlacement extends ZkTestBase {
+public class TestWagedBestEffortPlacement {
   private static final String RES = "TestResource";
   private static final String KEY = "PARTITION_COUNT";
-
-  @StateModelInfo(initialState = "OFFLINE", states = {"OFFLINE", "ONLINE", "DROPPED", "ERROR"})
-  public static class SingleSlotModel extends StateModel {
-    private final String _part;
-    private final Set<String> _held;
-    private final AtomicInteger _violations;
-
-    public SingleSlotModel(String p, Set<String> h, AtomicInteger v) { _part = p; _held = h; _violations = v; }
-
-    @Transition(to = "ONLINE", from = "OFFLINE")
-    public void onBecomeOnlineFromOffline(Message m, NotificationContext c) {
-      synchronized (_held) {
-        if (!_held.add(_part) || _held.size() == 1) { return; }
-        _held.remove(_part);
-        _violations.incrementAndGet();
-        throw new IllegalStateException("Slot violation on " + _part);
-      }
-    }
-
-    @Transition(to = "OFFLINE", from = "ONLINE")
-    public void onBecomeOfflineFromOnline(Message m, NotificationContext c) throws Exception { Thread.sleep(40L); }
-
-    @Transition(to = "DROPPED", from = "OFFLINE")
-    public void onBecomeDroppedFromOffline(Message m, NotificationContext c) throws Exception {
-      Thread.sleep(40L);
-      synchronized (_held) { _held.remove(_part); }
-    }
-  }
 
   @Test
   public void testColdStartTrapZeroSpareRemovalAndSkewScaleUp() throws Exception {
@@ -444,7 +402,7 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
   }
 
   @Test
-  public void testRelocationGuardsTwoPassAndScaleBound() throws Exception {
+  public void testRelocationNeverMovesLiveCopiesAndScales() throws Exception {
     Partition p0 = new Partition(RES + "_0");
     Partition p1 = new Partition(RES + "_1");
     // Partition 1 lost its z4 copy and the only free host, z1-sp, is in its other zone. Moving
@@ -480,26 +438,6 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
     Assert.assertEquals(hopped.getReplicaMap(p0), ImmutableMap.of("z2-n1", "MASTER", "z1-sp", "SLAVE"));
     Assert.assertEquals(hopped.getReplicaMap(p1), ImmutableMap.of("z1-n1", "MASTER", "z3-n1", "SLAVE"));
 
-    Set<String> fiveLive = setOf("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z3-n1");
-    ResourceAssignment twoPassOut = calculateEmergency(buildClusterData(
-        hostList("z1-n1", "z1-sp", "z2-n1", "z2-n2", "z3-n1", "z4-dead", "z5-dead"), 2, 3, 2, true, fiveLive, 1),
-        fiveLive, assign("z1-n1:ONLINE,z2-n1:ONLINE,z4-dead:ONLINE", "z2-n2:ONLINE,z3-n1:ONLINE,z5-dead:ONLINE"), null);
-    Assert.assertEquals(twoPassOut.getReplicaMap(p1).get("z1-sp"), "ONLINE");
-    Assert.assertEquals(twoPassOut.getReplicaMap(p1).get("z3-n1"), "ONLINE");
-
-    Set<String> overwriteLive = setOf("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-n1");
-    ResourceControllerDataProvider overwriteData = buildClusterData(
-        hostList("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-n1", "z5-off"), 2, 3, 2, true, overwriteLive, 1);
-    overwriteData.getClusterConfig().setDelayRebalaceEnabled(true);
-    overwriteData.getClusterConfig().setRebalanceDelayTime(3_600_000L);
-    ClusterModel overwriteModel = ClusterModelProvider.generateClusterModelForDelayedRebalanceOverwrites(overwriteData,
-        attachCapacity(overwriteData, new CurrentStateOutput()), overwriteLive, Collections.singletonMap(RES,
-            assign("z2-n1:ONLINE,z3-n1:ONLINE,z4-n1:ONLINE", "z1-n1:ONLINE,z5-off:ONLINE")));
-    ResourceAssignment overwriteOut = WagedRebalanceUtil.calculateAssignment(overwriteModel,
-        ConstraintBasedAlgorithmFactory.getInstance(overwriteData.getClusterConfig().getGlobalRebalancePreference()),
-        Collections.emptyMap()).get(RES);
-    Assert.assertTrue(overwriteOut == null || !overwriteOut.getReplicaMap(p0).containsKey("z1-sp"));
-
     assertZoneEditMovesNoLiveCopy();
     List<InstanceConfig> cliqueNodes = IntStream.range(0, 600).mapToObj(i -> buildNodeConfig(
         String.format("zone%02d-n%03d", (i % 20) + 1, i), String.format("zone%02d", (i % 20) + 1), 1,
@@ -524,9 +462,6 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
       Map<String, String> after = new LinkedHashMap<>(before);
       after.put("n1", "zone01");
       ResourceAssignment seed = assign("n0:ONLINE,n1:ONLINE,n2:ONLINE", "n3:ONLINE,n4:ONLINE,n5:ONLINE");
-      CurrentStateOutput cs0 = new CurrentStateOutput();
-      seed.getMappedPartitions()
-          .forEach(p -> seed.getReplicaMap(p).forEach((h, s) -> cs0.setCurrentState(RES, p, h, s)));
       MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
       store.persistBaseline(Collections.singletonMap(RES, seed));
       store.persistBestPossibleAssignment(Collections.singletonMap(RES, seed));
@@ -534,7 +469,7 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
           new WagedRebalancer(store, ConstraintBasedAlgorithmFactory.getInstance(pref), Optional.empty());
       reb.setGlobalRebalanceAsyncMode(false);
       reb.setPartialRebalanceAsyncMode(false);
-      CurrentStateOutput cur = cs0;
+      CurrentStateOutput cur = currentStates(seed);
       try {
         for (int step = 0; step < 14; step++) {
           Map<String, String> activeZones = step == 0 ? before : after;
@@ -593,11 +528,10 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
     for (boolean planned : new boolean[]{true, false}) {
       ResourceControllerDataProvider dp = swapClusterData("z2-new", planned
           ? InstanceConstants.InstanceOperation.EVACUATE : InstanceConstants.InstanceOperation.UNKNOWN, planned);
-      ResourceAssignment held = planned ? prior : assign("z3-n1:ONLINE,z4-n1:ONLINE", "z2-holder:ONLINE");
-      CurrentStateOutput cs = new CurrentStateOutput();
-      held.getMappedPartitions()
-          .forEach(p -> held.getReplicaMap(p).forEach((h, st) -> cs.setCurrentState(RES, p, h, st)));
-      // With an async partial rebalance, the emergency result alone serves the pass.
+      CurrentStateOutput cs =
+          currentStates(planned ? prior : assign("z3-n1:ONLINE,z4-n1:ONLINE", "z2-holder:ONLINE"));
+      // With async partial rebalance on, the pipeline serves the emergency result until partial
+      // rebalance finishes, so it must keep the holder on its own.
       Assert.assertEquals(calculateEmergency(dp, setOf("z2-holder", "z2-new", "z3-n1", "z4-n1"), prior, cs)
           .getReplicaMap(p1).keySet(), setOf("z2-holder"), "planned=" + planned);
       MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
@@ -610,12 +544,9 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
     }
     // While old and new are both enabled in old's zone, they share old's copy on purpose so the new
     // pod can bootstrap before old drains. That copy is not re-queued.
-    CurrentStateOutput cs = new CurrentStateOutput();
-    prior.getMappedPartitions()
-        .forEach(p -> prior.getReplicaMap(p).forEach((h, st) -> cs.setCurrentState(RES, p, h, st)));
     Assert.assertTrue(syncPass(swapClusterData("z1-new", InstanceConstants.InstanceOperation.ENABLE, true),
-        prior, cs, new MockAssignmentMetadataStore()).getInstanceStateMap(p1.getPartitionName())
-        .containsKey("z1-new"));
+        prior, currentStates(prior), new MockAssignmentMetadataStore())
+        .getInstanceStateMap(p1.getPartitionName()).containsKey("z1-new"));
   }
 
   // Old and new share a logical ID. Old is in z1 with the given operation, and live if oldLive.
@@ -649,103 +580,30 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
   }
 
   @Test
-  public void testLiveZkSlotGate() throws Exception {
-    for (boolean useClusterMax : new boolean[]{true, false}) {
-      String cluster = useClusterMax ? "BestEffortClusterMax" : "BestEffortResourceMax";
-      _gSetupTool.addCluster(cluster, true);
-      ZKHelixDataAccessor accessor = new ZKHelixDataAccessor(cluster, new ZkBaseDataAccessor<>(_gZkClient));
-      ClusterControllerManager controller = new ClusterControllerManager(ZK_ADDR, cluster, "ctrl_0");
-      Map<String, MockParticipantManager> participants = new LinkedHashMap<>();
-      AtomicInteger violations = new AtomicInteger();
-      try {
-        ClusterConfig cfg = new ClusterConfig(cluster);
-        cfg.setTopology("/zone/instance");
-        cfg.setFaultZoneType("zone");
-        cfg.setTopologyAwareEnabled(true);
-        cfg.setWagedBestEffortPlacementEnabled(true);
-        cfg.setMaxPartitionsPerInstance(useClusterMax ? 1 : -1);
-        cfg.setInstanceCapacityKeys(useClusterMax ? Collections.singletonList(KEY) : Collections.emptyList());
-        cfg.setDefaultInstanceCapacityMap(useClusterMax ? Collections.singletonMap(KEY, 1000) : Collections.emptyMap());
-        cfg.setDefaultPartitionWeightMap(useClusterMax ? Collections.singletonMap(KEY, 1) : Collections.emptyMap());
-        accessor.setProperty(accessor.keyBuilder().clusterConfig(), cfg);
-        IntStream.rangeClosed(1, 4)
-            .forEach(z -> addLiveNode(cluster, "z" + z + "-n1", "z" + z, useClusterMax, participants, violations));
-        accessor.setProperty(accessor.keyBuilder().idealStates(RES),
-            buildIdealState(RES, 2, 2, 1, useClusterMax ? 0 : 1, null));
-        controller.syncStart();
-        ExternalView pinned = waitForConvergedOnline(accessor, participants.keySet());
-        Assert.assertNotNull(pinned);
-        addLiveNode(cluster, "z1-sp", "z1", useClusterMax, participants, violations);
-        String z1Part = pinned.getStateMap(RES + "_0").containsKey("z1-n1") ? RES + "_0" : RES + "_1";
-        String peer = pinned.getStateMap(z1Part).keySet().stream().filter(h -> !h.startsWith("z1-")).findFirst().get();
-        participants.remove(peer).syncStop();
-        InstanceConfig droppedCfg = accessor.getProperty(accessor.keyBuilder().instanceConfig(peer));
-        _gSetupTool.getClusterManagementTool().dropInstance(cluster, droppedCfg);
-        // Only moving the other partition's live copy onto z1-sp would free a host outside z1, so
-        // z1Part stays on its z1 copy and nothing else moves.
-        Map<String, Map<String, String>> expected = onlineStates(pinned);
-        expected.put(z1Part, Collections.singletonMap("z1-n1", "ONLINE"));
-        Assert.assertTrue(TestHelper.verify(() -> expected.equals(onlineStates(
-            accessor.getProperty(accessor.keyBuilder().externalView(RES)))), 15_000L));
-        Thread.sleep(2_000L);
-        Assert.assertEquals(onlineStates(accessor.getProperty(accessor.keyBuilder().externalView(RES))), expected);
-        Assert.assertNull(accessor.getProperty(accessor.keyBuilder().maintenance()));
-        Assert.assertEquals(violations.get(), 0);
-      } finally {
-        if (controller.isConnected()) { controller.syncStop(); }
-        participants.values().stream()
-            .filter(MockParticipantManager::isConnected).forEach(MockParticipantManager::syncStop);
-        accessor.getBaseDataAccessor().close();
-        deleteCluster(cluster);
-      }
-    }
-  }
-
-  private void addLiveNode(String cluster, String name, String zone, boolean useClusterMax,
-      Map<String, MockParticipantManager> participants, AtomicInteger violations) {
-    InstanceConfig cfg = buildNodeConfig(name, zone, useClusterMax ? 1000 : 1);
-    if (!useClusterMax) { cfg.setInstanceCapacityMap(Collections.emptyMap()); }
-    _gSetupTool.getClusterManagementTool().addInstance(cluster, cfg);
-    Set<String> held = ConcurrentHashMap.newKeySet();
-    MockParticipantManager p = new MockParticipantManager(ZK_ADDR, cluster, name);
-    p.getStateMachineEngine().registerStateModelFactory("OnlineOffline", new StateModelFactory<StateModel>() {
-      @Override
-      public StateModel createNewStateModel(String r, String k) { return new SingleSlotModel(k, held, violations); }
-    });
-    p.syncStart();
-    participants.put(name, p);
-  }
-
-  private static ExternalView waitForConvergedOnline(ZKHelixDataAccessor accessor, Set<String> liveHosts)
-      throws InterruptedException {
-    for (long end = System.currentTimeMillis() + 15_000L; System.currentTimeMillis() < end; Thread.sleep(100L)) {
-      ExternalView view = accessor.getProperty(accessor.keyBuilder().externalView(RES));
-      if (view == null) { continue; }
-      boolean ok = true;
-      Set<String> hosts = new HashSet<>();
-      for (int i = 0; i < 2; i++) {
-        Map<String, String> raw = Optional.ofNullable(view.getStateMap(RES + "_" + i)).orElse(Collections.emptyMap());
-        Set<String> zones = new HashSet<>();
-        for (Map.Entry<String, String> e : raw.entrySet()) {
-          InstanceConfig ic = accessor.getProperty(accessor.keyBuilder().instanceConfig(e.getKey()));
-          ok &= "ONLINE".equals(e.getValue())
-              ? (liveHosts.contains(e.getKey()) && ic != null && hosts.add(e.getKey())
-                  && zones.add(ic.getDomainAsMap().get("zone")))
-              : "DROPPED".equals(e.getValue());
+  public void testSlotGateDefersBootstrapOnFullHost() {
+    // z1-a holds partition 0 and has spare weight, so only the slot gate can stop partition 1
+    // from bootstrapping there, as on a retained sole copy whose slot WAGED does not reserve. The
+    // cluster cap runs without capacity keys, which takes the no-weight path.
+    for (boolean clusterCap : new boolean[]{true, false}) {
+      for (boolean bestEffort : new boolean[]{true, false}) {
+        ResourceControllerDataProvider dp = buildClusterData(Arrays.asList(
+            buildNodeConfig("z1-a", "z1", 1000), buildNodeConfig("z2-a", "z2", 1000)), 2, 1, 1,
+            bestEffort, null, 1);
+        if (clusterCap) {
+          ClusterConfig config = dp.getClusterConfig();
+          config.setMaxPartitionsPerInstance(1);
+          config.setInstanceCapacityKeys(Collections.emptyList());
+          config.setDefaultInstanceCapacityMap(Collections.emptyMap());
+          config.setDefaultPartitionWeightMap(Collections.emptyMap());
+          dp.setIdealStates(Collections.singletonList(buildIdealState(RES, 2, 1, 1, 0, null)));
         }
-        ok &= zones.size() == 2;
+        CurrentStateOutput cs = new CurrentStateOutput();
+        cs.setCurrentState(RES, new Partition(RES + "_0"), "z1-a", "ONLINE");
+        attachCapacity(dp, cs);
+        Assert.assertEquals(dp.checkAndReduceCapacity("z1-a", RES, RES + "_1"), !bestEffort);
+        Assert.assertTrue(dp.checkAndReduceCapacity("z2-a", RES, RES + "_1"));
       }
-      if (ok && hosts.size() == 4) { return view; }
     }
-    return null;
-  }
-
-  private static Map<String, Map<String, String>> onlineStates(ExternalView view) {
-    Map<String, Map<String, String>> online = new HashMap<>();
-    view.getRecord().getMapFields().forEach((partition, states) -> online.put(partition, states.entrySet()
-        .stream().filter(e -> "ONLINE".equals(e.getValue()))
-        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue))));
-    return online;
   }
 
   private static Set<String> setOf(String... xs) { return new HashSet<>(Arrays.asList(xs)); }

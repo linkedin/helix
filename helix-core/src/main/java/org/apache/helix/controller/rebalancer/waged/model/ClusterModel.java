@@ -180,9 +180,9 @@ public class ClusterModel {
   }
 
   /**
-   * Assigns an existing {@link AssignableReplica} reference (e.g. a pre-allocated or previously
-   * placed victim replica during speculative single-hop relocation) to {@code node} and updates
-   * fault-zone occupancy without looking up the replica in {@code _assignableReplicaMap}.
+   * Assigns this replica object to {@code node}, for single-hop relocation. Adds the fault zone
+   * marker only if the zone lacks it, since release keeps it while another node in the zone
+   * holds the partition.
    */
   public void assign(AssignableNode node, AssignableReplica replica) {
     locateAssignableNode(node.getInstanceName());
@@ -196,9 +196,8 @@ public class ClusterModel {
   }
 
   /**
-   * Releases an existing {@link AssignableReplica} reference from {@code node} (used during
-   * speculative single-hop relocation) while preserving the fault zone's partition marker if
-   * another node in the same zone still hosts a copy of that partition.
+   * Releases this replica object from {@code node}, for single-hop relocation and requeue. Keeps
+   * the fault zone marker while another node in the zone still holds the partition.
    */
   public void release(AssignableNode node, AssignableReplica replica) {
     locateAssignableNode(node.getInstanceName());

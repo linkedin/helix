@@ -191,8 +191,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     int unplacedReplicas = 0;
     AssignableReplica firstUnplaced = null;
 
-    // Pass 1: Place every replica that has a direct candidate node first so replicas with a valid
-    // free spot claim it without displacing an existing resident via unnecessary 1-hop relocation.
+    // Pass 1: place every replica that has a direct candidate. The rest wait for pass 2, so a hop
+    // never uses a free slot that a later replica could have taken directly.
     for (AssignableReplicaWithScore replicaWithScore : toBeAssignedReplicas) {
       AssignableReplica replica = replicaWithScore.getAssignableReplica();
       if (isolation.shouldSkip(replica)) {
@@ -252,15 +252,13 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
         if (anyRelocated) {
           // An earlier 1-hop swap may have opened a fault zone or host slot for a later replica;
           // retry direct placement before probing another swap.
-          OptimalAssignment retrySink = new OptimalAssignment();
           Set<HardConstraint.Type> retryBlocking = new HashSet<>();
           Optional<AssignableNode> directRetry = getNodeWithHighestPoints(replica, nodes,
-              clusterModel.getContext(), busyInstances, retrySink, retryBlocking);
-          if (directRetry.isPresent() && !retrySink.hasAnyFailure()) {
+              clusterModel.getContext(), busyInstances, new OptimalAssignment(), retryBlocking);
+          if (directRetry.isPresent()) {
             AssignableNode bestNode = directRetry.get();
             clusterModel.assign(replica.getResourceName(), replica.getPartitionName(),
                 replica.getReplicaState(), bestNode.getInstanceName());
-            isolation.recordPlacement(replica, bestNode);
             placedOnHostThisRun.add(bestNode.getInstanceName() + ":" + replica.toString());
             failedRelocationKeys.clear();
             continue;
@@ -578,10 +576,10 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
           candidateCountByZone.getOrDefault(secondNode.getFaultZone(), 0));
     }
     if (scoreComparison == 0 && bestEffort) {
-      // Then prefer the instance that holds the partition's data. A same-appId replacement in
-      // another fault zone shares the old pod's logical ID, so it ties with a live copy there.
-      scoreComparison = Boolean.compare(holdsLiveData(firstNode, replica, clusterContext),
-          holdsLiveData(secondNode, replica, clusterContext));
+      // Then prefer the instance that holds the partition's data. Movement scores go by logical
+      // ID, so a same-appId replacement scores like the old pod and can tie with a live copy.
+      scoreComparison = Boolean.compare(clusterContext.holdsLiveData(firstNode, replica),
+          clusterContext.holdsLiveData(secondNode, replica));
     }
     if (scoreComparison != 0) {
       return scoreComparison;
@@ -594,12 +592,6 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       return firstIsIdle ? 1 : -1;
     }
     return -firstNode.compareTo(secondNode);
-  }
-
-  private static boolean holdsLiveData(AssignableNode node, AssignableReplica replica,
-      ClusterContext clusterContext) {
-    return clusterContext.holdsLiveData(node.getInstanceName(), replica.getResourceName(),
-        replica.getPartitionName());
   }
 
   private static List<AssignableNode> sortNodesDeterministically(List<AssignableNode> nodes) {
@@ -641,9 +633,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       return false;
     }
 
-    ClusterModel.RebalanceScopeType scope = clusterModel.getRebalanceScopeType();
-    boolean preserveLive = scope != ClusterModel.RebalanceScopeType.GLOBAL_BASELINE
-        && clusterContext.hasEnabledLiveLogicalIds();
+    boolean baseline =
+        clusterModel.getRebalanceScopeType() == ClusterModel.RebalanceScopeType.GLOBAL_BASELINE;
     List<AssignableNode> sortedNodes = sortNodesDeterministically(nodes);
     int evaluationLimit = Math.min(MAX_RELOCATION_EVALUATIONS, relocationBudget.get());
     int evaluations = 0;
@@ -656,9 +647,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
           || !isStaticallyValidOnHost(sourceHost, replica, clusterContext)) {
         continue;
       }
-      boolean isHostEnabledAndLive =
-          clusterContext.isEnabledLiveLogicalId(sourceHost.getLogicalId());
-      boolean requireLiveTarget = preserveLive && isHostEnabledAndLive;
+      boolean requireLiveTarget =
+          !baseline && clusterContext.isEnabledLiveLogicalId(sourceHost.getLogicalId());
       List<AssignableReplica> victims = new ArrayList<>(sourceHost.getAssignedReplicas());
       victims.sort(AssignableReplica::compareTo);
 
@@ -704,8 +694,7 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     return placedOnHostThisRun.contains(host.getInstanceName() + ":" + replica)
         && !clusterContext.getBestPossibleAssignmentStateMap(replica.getResourceName(),
             replica.getPartitionName()).containsKey(host.getLogicalId())
-        && !clusterContext.holdsLiveData(host.getInstanceName(), replica.getResourceName(),
-            replica.getPartitionName());
+        && !clusterContext.holdsLiveData(host, replica);
   }
 
   /**
@@ -755,6 +744,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     }
   }
 
+  // Mirrors NODE_MAX_PARTITION_LIMIT and NODE_CAPACITY on the source with the victim released, so
+  // a swap that cannot fit is skipped before it spends the probe budget.
   private static boolean canSwapOnHost(AssignableNode sourceHost, AssignableReplica victim,
       AssignableReplica incoming, int resourceMaxPerInstance, int hostResourceCount) {
     if (sourceHost.getMaxPartition() >= 0
@@ -790,9 +781,9 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   }
 
   /**
-   * Selects the highest-scoring valid destination node for a vacated {@code replica} sequentially
-   * on the caller thread (avoiding nested ForkJoinPool submissions during speculative probes) while
-   * applying the same fault-zone headroom tie-breaker as {@link #getNodeWithHighestPoints}.
+   * Picks the best valid destination for {@code replica} on the caller thread, so speculative
+   * probes do not nest ForkJoinPool tasks. Uses the same tie-breaks as
+   * {@link #getNodeWithHighestPoints}.
    */
   private AssignableNode selectBestCandidateSequential(AssignableReplica replica,
       List<AssignableNode> nodes, ClusterContext clusterContext, Set<String> busyInstances,

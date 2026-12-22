@@ -30,7 +30,6 @@ import org.apache.helix.HelixException;
 import org.apache.helix.controller.rebalancer.util.WagedValidationUtil;
 import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterConfig;
-import org.apache.helix.model.IdealState;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.Message;
 import org.apache.helix.model.Partition;
@@ -47,10 +46,10 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
   // Available Capacity per Instance
   private final Map<String, Map<String, Integer>> _instanceCapacityMap;
   private final Map<String, Map<String, Set<String>>> _allocatedPartitionsMap;
-  // When best-effort placement is enabled alongside a positive cluster-level or resource-level
-  // MAX_PARTITIONS_PER_INSTANCE, enforce that partition-slot cap before admitting new bootstrap
-  // transitions so a host still dropping a replica the plan moved away does not transiently exceed
-  // its slot cap and trip auto-maintenance mode.
+  // Best-effort only: defer a bootstrap on a host whose MAX_PARTITIONS_PER_INSTANCE slots
+  // (cluster or resource level) are already full in CURRENTSTATE. Without it, a copy still
+  // dropping after a move, or a retained sole copy whose slot WAGED does not reserve, pushes the
+  // host over its cap, and over the cluster cap the controller enters maintenance mode.
   private final boolean _bestEffortEnabled;
   private final int _maxPartitionsPerInstance;
   private final Map<String, Integer> _resourceMaxPartitionsMap;
@@ -69,7 +68,11 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
     _maxPartitionsPerInstance = clusterConfig.getMaxPartitionsPerInstance();
     _bestEffortEnabled = clusterConfig.isWagedBestEffortPlacementEnabled();
     if (_bestEffortEnabled) {
-      refreshResourceMaxPartitions(clusterData);
+      clusterData.getIdealStates().forEach((resource, idealState) -> {
+        if (idealState.getMaxPartitionsPerInstance() > 0) {
+          _resourceMaxPartitionsMap.put(resource, idealState.getMaxPartitionsPerInstance());
+        }
+      });
     }
     for (InstanceConfig instanceConfig : clusterData.getInstanceConfigMap().values()) {
       Map<String, Integer> instanceCapacity = null;
@@ -99,24 +102,8 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
 
   public void process(ResourceControllerDataProvider cache, CurrentStateOutput currentStateOutput,
       Map<String, Resource> resourceMap, WagedResourceWeightsProvider weightProvider) {
-    if (_bestEffortEnabled) {
-      refreshResourceMaxPartitions(cache);
-    }
     processCurrentState(cache, currentStateOutput, resourceMap, weightProvider);
     processPendingMessages(cache, resourceMap, weightProvider);
-  }
-
-  private void refreshResourceMaxPartitions(ResourceControllerDataProvider cache) {
-    if (cache == null || cache.getIdealStates() == null) {
-      return;
-    }
-    for (Map.Entry<String, IdealState> entry : cache.getIdealStates().entrySet()) {
-      IdealState idealState = entry.getValue();
-      if (idealState != null && idealState.getMaxPartitionsPerInstance() > 0
-          && idealState.getMaxPartitionsPerInstance() < Integer.MAX_VALUE) {
-        _resourceMaxPartitionsMap.put(entry.getKey(), idealState.getMaxPartitionsPerInstance());
-      }
-    }
   }
 
   public void processPendingMessages(ResourceControllerDataProvider cache,
@@ -262,10 +249,7 @@ public class WagedInstanceCapacity implements InstanceCapacityDataProvider {
           || (resourceMaxPartitions > 0
               && allocatedByResource.getOrDefault(resName, Collections.emptySet()).size()
                   >= resourceMaxPartitions)) {
-        // Defer new bootstrap transitions while a vacated replica is still dropping from this host
-        // (whether capped via ClusterConfig or IdealState MAX_PARTITIONS_PER_INSTANCE), preventing
-        // transient slot over-subscription.
-        LOG.info("Instance: {} reached maxPartitionsPerInstance (cluster={}, resource={}), "
+        LOG.debug("Instance: {} reached maxPartitionsPerInstance (cluster={}, resource={}), "
             + "deferring {}/{}", instance, _maxPartitionsPerInstance, resourceMaxPartitions,
             resName, partitionName);
         return false;

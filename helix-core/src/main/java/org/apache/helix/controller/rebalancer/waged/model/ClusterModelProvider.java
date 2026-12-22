@@ -167,11 +167,15 @@ public class ClusterModelProvider {
 
   /**
    * Best-effort mode only. Records the partitions each live instance holds in CURRENTSTATE (not
-   * DROPPED or ERROR) by instance name, so a tie between candidate nodes goes to the one holding
-   * the data. Then, where kept replicas of a partition share a fault zone and one of them is on an
-   * instance with the data, re-queues the others. A same-appId replacement in another fault zone
-   * inherits the old pod's replicas through the logical ID, even next to a live copy; this keeps
-   * the live copy and sends the replacement's replica through placement, where FAULT_ZONE applies.
+   * DROPPED or ERROR), by instance name. Placement uses it to break equal scores toward the
+   * instance with the data.
+   *
+   * <p>It also fixes a swap clash. The model keeps replicas by logical ID and never checks kept
+   * replicas against FAULT_ZONE, so a new pod that keeps the old pod's appId but joins another
+   * fault zone inherits the old pod's replicas even where that zone already has a live copy.
+   * Where kept replicas of a partition share a zone and one of them is on an instance with the
+   * data, the others are re-queued, so placement applies FAULT_ZONE to them and the live copy
+   * stays.
    */
   public static void attachCurrentStateHoldings(ClusterModel clusterModel,
       ResourceControllerDataProvider dataProvider, Map<String, Resource> resourceMap,
@@ -198,14 +202,14 @@ public class ClusterModelProvider {
     }
     context.setLiveDataByInstance(liveData);
 
-    // <resource/partition/fault zone, kept replicas there by node>. A logical ID shared by two
-    // assignable nodes is skipped: both hold the same replica, as an old and a new pod do on
-    // purpose while both are enabled during a swap.
-    Map<String, Long> nodesByLogicalId = clusterModel.getAssignableNodes().values().stream()
+    // <resource/partition/fault zone, kept replicas there by node>. Skip a logical ID that two
+    // assignable nodes share: during a swap with both pods enabled they hold the same replica on
+    // purpose, so the new pod can take it over.
+    Map<String, Long> nodeCountByLogicalId = clusterModel.getAssignableNodes().values().stream()
         .collect(Collectors.groupingBy(AssignableNode::getLogicalId, Collectors.counting()));
     Map<String, Map<AssignableNode, AssignableReplica>> keptByZone = new HashMap<>();
     for (AssignableNode node : clusterModel.getAssignableNodes().values()) {
-      if (node.hasFaultZone() && nodesByLogicalId.get(node.getLogicalId()) == 1) {
+      if (node.hasFaultZone() && nodeCountByLogicalId.get(node.getLogicalId()) == 1) {
         for (AssignableReplica replica : node.getAssignedReplicas()) {
           keptByZone.computeIfAbsent(replica.getResourceName() + "/" + replica.getPartitionName()
               + "/" + node.getFaultZone(), key -> new HashMap<>()).put(node, replica);
@@ -213,17 +217,12 @@ public class ClusterModelProvider {
       }
     }
     for (Map<AssignableNode, AssignableReplica> kept : keptByZone.values()) {
-      if (kept.size() > 1 && kept.entrySet().stream().anyMatch(e -> holdsLiveData(context, e))) {
-        kept.entrySet().stream().filter(e -> !holdsLiveData(context, e))
+      if (kept.size() > 1 && kept.entrySet().stream()
+          .anyMatch(e -> context.holdsLiveData(e.getKey(), e.getValue()))) {
+        kept.entrySet().stream().filter(e -> !context.holdsLiveData(e.getKey(), e.getValue()))
             .forEach(e -> clusterModel.requeue(e.getKey(), e.getValue()));
       }
     }
-  }
-
-  private static boolean holdsLiveData(ClusterContext context,
-      Map.Entry<AssignableNode, AssignableReplica> kept) {
-    return context.holdsLiveData(kept.getKey().getInstanceName(),
-        kept.getValue().getResourceName(), kept.getValue().getPartitionName());
   }
 
   /**
@@ -332,8 +331,6 @@ public class ClusterModelProvider {
     // Initial the cluster context with the allocated assignments.
     context.setAssignmentForFaultZoneMap(mapAssignmentToFaultZone(assignableNodes));
     if (context.isBestEffortPlacementEnabled()) {
-      // Record enabled-live logical IDs so single-hop relocation in non-baseline scopes never
-      // moves a replica onto a disabled or delayed-offline node.
       context.setEnabledLiveLogicalIds(dataProvider.getEnabledLiveInstances().stream()
           .map(instanceName -> assignableInstanceConfigMap
               .getOrDefault(instanceName, new InstanceConfig(instanceName))
