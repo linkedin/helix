@@ -103,9 +103,8 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Generate a new Cluster Model object according to the current cluster status for partial
-   * rebalance. The rebalance scope is configured for recovering the missing replicas that are in
-   * the Baseline assignment but not in the current Best possible assignment only.
+   * Partial rebalance recovers missing baseline replicas. In best-effort mode it also tries
+   * configured replicas that the baseline could not place.
    * @param dataProvider           The controller's data cache.
    * @param resourceMap            The full list of the resources to be rebalanced. Note that any
    *                               resources that are not in this list will be removed from the
@@ -297,13 +296,15 @@ public class ClusterModelProvider {
             allocatedReplicas);
         break;
       case PARTIAL:
-        // Filter to remove the replicas that do not exist in the ideal assignment given but exist
-        // in the replicaMap. This is because such replicas are new additions that do not need to be
-        // rebalanced right away.
-        retainExistingReplicas(replicaMap, logicalIdIdealAssignment);
+        // A best-effort baseline can be short even where a copy is already serving. Only
+        // IdealState defines how many copies we want; a missing baseline entry is not a drop.
+        boolean bestEffort = dataProvider.getClusterConfig().isWagedBestEffortPlacementEnabled();
+        if (!bestEffort) {
+          retainExistingReplicas(replicaMap, logicalIdIdealAssignment);
+        }
         toBeAssignedReplicas =
             findToBeAssignedReplicasByComparingWithIdealAssignment(replicaMap, activeLogicalIds,
-                logicalIdIdealAssignment, logicalIdCurrentAssignment, allocatedReplicas);
+                logicalIdIdealAssignment, logicalIdCurrentAssignment, allocatedReplicas, bestEffort);
         break;
       case EMERGENCY:
         toBeAssignedReplicas = findToBeAssignedReplicasOnDownInstances(replicaMap, activeLogicalIds,
@@ -406,28 +407,15 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Find the minimum set of replicas that need to be reassigned by comparing the current assignment
-   * with the ideal assignment.
-   * A replica needs to be reassigned or newly assigned if either of the following conditions is true:
-   * 1. The partition allocation (the instance the replica is placed on) in the ideal assignment and
-   * the current assignment are different. And the allocation in the ideal assignment is valid.
-   * So it is worthwhile to move it.
-   * 2. The partition allocation is in neither the ideal assignment nor the current assignment. Or
-   * those allocations are not valid due to offline or disabled instances.
-   * Otherwise, the rebalancer just keeps the current assignment allocation.
-   *
-   * @param replicaMap             A map contains all the replicas grouped by resource name.
-   * @param activeInstances        All the instances that are live and enabled according to the delay rebalance configuration.
-   * @param idealAssignment        The ideal assignment.
-   * @param currentAssignment      The current assignment that was generated in the previous rebalance.
-   * @param allocatedReplicas      A map of <Instance -> replicas> to return the allocated replicas grouped by the target instance name.
-   * @return The replicas that need to be reassigned.
+   * Keep placements shared by the baseline and the current assignment. With a complete
+   * baseline, a missing active target can mean its host is temporarily down. Best effort
+   * must instead recheck current-only placements against the hard constraints.
    */
   private static Set<AssignableReplica> findToBeAssignedReplicasByComparingWithIdealAssignment(
       Map<String, Set<AssignableReplica>> replicaMap, Set<String> activeInstances,
       Map<String, ResourceAssignment> idealAssignment,
       Map<String, ResourceAssignment> currentAssignment,
-      Map<String, Set<AssignableReplica>> allocatedReplicas) {
+      Map<String, Set<AssignableReplica>> allocatedReplicas, boolean bestEffort) {
     Set<AssignableReplica> toBeAssignedReplicas = new HashSet<>();
     // check each resource to identify the allocated replicas and to-be-assigned replicas.
     for (String resourceName : replicaMap.keySet()) {
@@ -474,27 +462,15 @@ public class ClusterModelProvider {
           // instance won't be double-processed as we loop through all replicas
           String pendingAllocation = idealAllocations.iterator().next();
           idealAllocations.remove(pendingAllocation);
-        } else if (!currentAllocations.isEmpty()) {
-          // 3. This replica exists in the current assignment but does not appear or has a valid
-          // allocation in the ideal assignment.
-          // This means either 1) that the ideal assignment actually has this replica allocated on
-          // this instance, but it does not show up because the instance is temporarily offline or
-          // disabled (note that all such instances have been filtered out in earlier part of the
-          // logic) or that the most recent version of the ideal assignment was not fetched
-          // correctly from the assignment metadata store.
-          // In either case, the solution is to keep the current assignment. So put this replica
-          // with the allocated instance into the allocatedReplicas map.
+        } else if (!bestEffort && !currentAllocations.isEmpty()) {
+          // Keep the current copy while the baseline host is unavailable.
           String allocatedInstance = currentAllocations.iterator().next();
           allocatedReplicas.computeIfAbsent(allocatedInstance, key -> new HashSet<>()).add(replica);
           // Remove the instance from the record to prevent the same location being processed again.
           currentAllocations.remove(allocatedInstance);
         } else {
-          // 4. This replica is not found in either the ideal assignment or the current assignment
-          // with a valid allocation. This implies that the replica was newly added but was never
-          // assigned in reality or was added so recently that it hasn't shown up in the ideal
-          // assignment (because it's calculation takes longer and is asynchronously calculated).
-          // In that case, we add it to toBeAssignedReplicas so that it will get assigned as a
-          // result of partialRebalance.
+          // Recheck current-only homes in best effort. A replacement can inherit a logical
+          // ID in a different zone, or an existing host can have lost its tag or capacity.
           toBeAssignedReplicas.add(replica);
         }
       }

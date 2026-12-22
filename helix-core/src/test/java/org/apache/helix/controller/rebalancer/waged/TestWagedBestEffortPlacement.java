@@ -549,6 +549,18 @@ public class TestWagedBestEffortPlacement {
         .getInstanceStateMap(p1.getPartitionName()).containsKey("z1-new"));
   }
 
+  @Test
+  public void testShortBaselineDoesNotEvictAnotherPartitionsCopy() throws Exception {
+    // The replacement in z2 cannot take partition 0. The baseline gave it z3's slot instead,
+    // but partition 1 is already serving there. A short baseline is not a request to drop it.
+    ResourceControllerDataProvider dp =
+        swapClusterData("z2-new", InstanceConstants.InstanceOperation.UNKNOWN, false);
+    ResourceAssignment baseline = assign("z2-holder:ONLINE,z3-n1:ONLINE", "z4-n1:ONLINE");
+    ResourceAssignment serving = assign("z2-holder:ONLINE", "z3-n1:ONLINE,z4-n1:ONLINE");
+    ResourceAssignment result = calc(dp, dp.getEnabledLiveInstances(), baseline, serving);
+    Assert.assertEquals(result.getRecord().getMapFields(), serving.getRecord().getMapFields());
+  }
+
   // Old and new share a logical ID. Old is in z1 with the given operation, and live if oldLive.
   private static ResourceControllerDataProvider swapClusterData(String newHost,
       InstanceConstants.InstanceOperation oldOp, boolean oldLive) {
