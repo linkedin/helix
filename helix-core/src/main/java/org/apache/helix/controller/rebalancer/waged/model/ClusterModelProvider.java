@@ -31,9 +31,11 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.apache.helix.HelixConstants;
+import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixException;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
+import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ClusterTopologyConfig;
 import org.apache.helix.model.IdealState;
@@ -161,6 +163,67 @@ public class ClusterModelProvider {
         dataProvider.getEnabledLiveInstances(), Collections.emptyMap(),
         Collections.emptyMap(), currentStateAssignment,
         ClusterModel.RebalanceScopeType.GLOBAL_BASELINE);
+  }
+
+  /**
+   * Best-effort mode only. Records the partitions each live instance holds in CURRENTSTATE (not
+   * DROPPED or ERROR) by instance name, so a tie between candidate nodes goes to the one holding
+   * the data. Then, where kept replicas of a partition share a fault zone and one of them is on an
+   * instance with the data, re-queues the others. A same-appId replacement in another fault zone
+   * inherits the old pod's replicas through the logical ID, even next to a live copy; this keeps
+   * the live copy and sends the replacement's replica through placement, where FAULT_ZONE applies.
+   */
+  public static void attachCurrentStateHoldings(ClusterModel clusterModel,
+      ResourceControllerDataProvider dataProvider, Map<String, Resource> resourceMap,
+      CurrentStateOutput currentStateOutput) {
+    ClusterContext context = clusterModel.getContext();
+    if (currentStateOutput == null || !context.isBestEffortPlacementEnabled()) {
+      return;
+    }
+    Set<String> liveInstances = dataProvider.getLiveInstances().keySet();
+    Map<String, Map<String, Set<String>>> liveData = new HashMap<>();
+    for (Resource resource : resourceMap.values()) {
+      for (Partition partition : resource.getPartitions()) {
+        currentStateOutput.getCurrentStateMap(resource.getResourceName(), partition)
+            .forEach((instanceName, state) -> {
+              if (liveInstances.contains(instanceName)
+                  && !HelixDefinedState.DROPPED.name().equals(state)
+                  && !HelixDefinedState.ERROR.name().equals(state)) {
+                liveData.computeIfAbsent(instanceName, key -> new HashMap<>())
+                    .computeIfAbsent(resource.getResourceName(), key -> new HashSet<>())
+                    .add(partition.getPartitionName());
+              }
+            });
+      }
+    }
+    context.setLiveDataByInstance(liveData);
+
+    // <resource/partition/fault zone, kept replicas there by node>. A logical ID shared by two
+    // assignable nodes is skipped: both hold the same replica, as an old and a new pod do on
+    // purpose while both are enabled during a swap.
+    Map<String, Long> nodesByLogicalId = clusterModel.getAssignableNodes().values().stream()
+        .collect(Collectors.groupingBy(AssignableNode::getLogicalId, Collectors.counting()));
+    Map<String, Map<AssignableNode, AssignableReplica>> keptByZone = new HashMap<>();
+    for (AssignableNode node : clusterModel.getAssignableNodes().values()) {
+      if (node.hasFaultZone() && nodesByLogicalId.get(node.getLogicalId()) == 1) {
+        for (AssignableReplica replica : node.getAssignedReplicas()) {
+          keptByZone.computeIfAbsent(replica.getResourceName() + "/" + replica.getPartitionName()
+              + "/" + node.getFaultZone(), key -> new HashMap<>()).put(node, replica);
+        }
+      }
+    }
+    for (Map<AssignableNode, AssignableReplica> kept : keptByZone.values()) {
+      if (kept.size() > 1 && kept.entrySet().stream().anyMatch(e -> holdsLiveData(context, e))) {
+        kept.entrySet().stream().filter(e -> !holdsLiveData(context, e))
+            .forEach(e -> clusterModel.requeue(e.getKey(), e.getValue()));
+      }
+    }
+  }
+
+  private static boolean holdsLiveData(ClusterContext context,
+      Map.Entry<AssignableNode, AssignableReplica> kept) {
+    return context.holdsLiveData(kept.getKey().getInstanceName(),
+        kept.getValue().getResourceName(), kept.getValue().getPartitionName());
   }
 
   /**

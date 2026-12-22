@@ -90,6 +90,9 @@ public class ClusterContext {
   // Logical IDs of currently enabled and live instances. Populated in best-effort mode so 1-hop
   // relocation outside the baseline never moves a replica onto a disabled or offline node.
   private Set<String> _enabledLiveLogicalIds;
+  // Partitions each live instance holds in CURRENTSTATE, as instanceName -> resourceName ->
+  // partitionNames. Set in best-effort mode only.
+  private Map<String, Map<String, Set<String>>> _liveDataByInstance = Collections.emptyMap();
   private final Map<String, String> _resourceInstanceGroupTags = new HashMap<>();
   // The replicas the totals below are summed over. Kept only when instance tag isolation is on and
   // a capacity key is short, so the deficit can be split across the groups that own them.
@@ -275,6 +278,19 @@ public class ClusterContext {
 
   public boolean isEnabledLiveLogicalId(String id) {
     return _enabledLiveLogicalIds == null || _enabledLiveLogicalIds.contains(id);
+  }
+
+  void setLiveDataByInstance(Map<String, Map<String, Set<String>>> liveDataByInstance) {
+    _liveDataByInstance = liveDataByInstance;
+  }
+
+  /**
+   * @return true if the instance, by name and not by logical ID, holds the partition in a live
+   *         CURRENTSTATE that is not DROPPED or ERROR. Always false outside best-effort mode.
+   */
+  public boolean holdsLiveData(String instanceName, String resourceName, String partitionName) {
+    return _liveDataByInstance.getOrDefault(instanceName, Collections.emptyMap())
+        .getOrDefault(resourceName, Collections.emptySet()).contains(partitionName);
   }
 
   /**

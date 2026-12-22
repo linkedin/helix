@@ -210,6 +210,17 @@ public class ClusterModel {
     }
   }
 
+  /**
+   * Moves a replica kept on {@code node} back to the replicas to be assigned.
+   */
+  void requeue(AssignableNode node, AssignableReplica replica) {
+    release(node, replica);
+    _assignableReplicaMap.computeIfAbsent(replica.getResourceName(), key -> new HashSet<>())
+        .add(replica);
+    _assignableReplicaIndex.computeIfAbsent(replica.getResourceName(), key -> new HashMap<>())
+        .putIfAbsent(replica.toString(), replica);
+  }
+
   private boolean zoneStillHoldsPartition(String zoneName, String resourceName,
       String partitionName) {
     Set<AssignableNode> zoneNodes = _nodesByFaultZone.get(zoneName);

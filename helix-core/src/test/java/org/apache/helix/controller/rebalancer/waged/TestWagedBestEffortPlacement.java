@@ -465,6 +465,15 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
     ResourceControllerDataProvider baselineData = clusterData(trapNodes.subList(0, 4), 2, 2, 1);
     baselineData.getIdealState(RES).setStateModelDefRef("MasterSlave");
     Assert.assertEquals(calc(baselineData, null, prior, null).getRecord().getMapFields(), unmoved);
+    // A baseline never hops a live copy either. Partition 0's live copy on z3-n1 is missing from
+    // the previous baseline, and its data wins the tie with z1-sp. Hopping it to z1-sp would make
+    // room for partition 1.
+    ResourceAssignment live = assign("z2-n1:ONLINE,z3-n1:ONLINE", "z1-n1:ONLINE");
+    MockAssignmentMetadataStore liveStore = new MockAssignmentMetadataStore();
+    syncPass(clusterData(trapNodes.subList(0, 4), 2, 2, 1), assign("z2-n1:ONLINE", "z1-n1:ONLINE"),
+        currentStates(live), liveStore);
+    Assert.assertEquals(liveStore.getBaseline().get(RES).getRecord().getMapFields(),
+        live.getRecord().getMapFields());
     // Partition 0's z3-n1 copy is only planned in this run, so it can still make room.
     ResourceAssignment hopped =
         calc(slotOnly, fourLive, prior, assign("z2-n1:MASTER", "z1-n1:MASTER,z4-dead:SLAVE"));
@@ -574,6 +583,72 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
   }
 
   @Test
+  public void testSameAppIdSwapKeepsTheZoneHolder() throws Exception {
+    // Partition 1 is on old (z1) and holder (z2). Old's replacement joins z2 with old's logical ID,
+    // which sorts first, so it inherits old's copy right next to holder. Holder keeps partition 1
+    // and the replacement gets nothing, while old drains (planned swap) and after old is gone
+    // (unplanned swap). A second copy would need a live copy to move, so partition 1 stays at one.
+    Partition p1 = new Partition(RES + "_1");
+    ResourceAssignment prior = assign("z3-n1:ONLINE,z4-n1:ONLINE", "z1-old:ONLINE,z2-holder:ONLINE");
+    for (boolean planned : new boolean[]{true, false}) {
+      ResourceControllerDataProvider dp = swapClusterData("z2-new", planned
+          ? InstanceConstants.InstanceOperation.EVACUATE : InstanceConstants.InstanceOperation.UNKNOWN, planned);
+      ResourceAssignment held = planned ? prior : assign("z3-n1:ONLINE,z4-n1:ONLINE", "z2-holder:ONLINE");
+      CurrentStateOutput cs = new CurrentStateOutput();
+      held.getMappedPartitions()
+          .forEach(p -> held.getReplicaMap(p).forEach((h, st) -> cs.setCurrentState(RES, p, h, st)));
+      // With an async partial rebalance, the emergency result alone serves the pass.
+      Assert.assertEquals(calculateEmergency(dp, setOf("z2-holder", "z2-new", "z3-n1", "z4-n1"), prior, cs)
+          .getReplicaMap(p1).keySet(), setOf("z2-holder"), "planned=" + planned);
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      Map<String, String> states = syncPass(dp, prior, cs, store).getInstanceStateMap(p1.getPartitionName());
+      Assert.assertEquals(states.get("z2-holder"), "ONLINE", "planned=" + planned);
+      Assert.assertFalse(states.containsKey("z2-new"), "planned=" + planned);
+      Assert.assertEquals(store.getBaseline().get(RES).getReplicaMap(p1).keySet(), setOf("z2-holder"));
+      Assert.assertEquals(store.getBestPossibleAssignment().get(RES).getReplicaMap(p1).keySet(),
+          setOf("z2-holder"));
+    }
+    // While old and new are both enabled in old's zone, they share old's copy on purpose so the new
+    // pod can bootstrap before old drains. That copy is not re-queued.
+    CurrentStateOutput cs = new CurrentStateOutput();
+    prior.getMappedPartitions()
+        .forEach(p -> prior.getReplicaMap(p).forEach((h, st) -> cs.setCurrentState(RES, p, h, st)));
+    Assert.assertTrue(syncPass(swapClusterData("z1-new", InstanceConstants.InstanceOperation.ENABLE, true),
+        prior, cs, new MockAssignmentMetadataStore()).getInstanceStateMap(p1.getPartitionName())
+        .containsKey("z1-new"));
+  }
+
+  // Old and new share a logical ID. Old is in z1 with the given operation, and live if oldLive.
+  private static ResourceControllerDataProvider swapClusterData(String newHost,
+      InstanceConstants.InstanceOperation oldOp, boolean oldLive) {
+    List<InstanceConfig> nodes = hostList("z1-old", "z2-holder", newHost, "z3-n1", "z4-n1");
+    nodes.forEach(ic -> ic.setDomain(String.format("zone=%s,host=%s,id=%s", ic.getDomainAsMap().get("zone"),
+        ic.getInstanceName(), ic.getInstanceName().matches(".*-(old|new)") ? "a-shared" : ic.getInstanceName())));
+    nodes.get(0).setInstanceOperation(oldOp);
+    Set<String> live = nodes.stream().map(InstanceConfig::getInstanceName)
+        .filter(name -> oldLive || !name.equals("z1-old")).collect(Collectors.toSet());
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 2, 1, true, live, 1);
+    dp.getClusterConfig().setTopology("/zone/host/id");
+    return dp;
+  }
+
+  // One synchronous WAGED pass from a saved baseline and BEST_POSSIBLE that both equal prior.
+  private static IdealState syncPass(ResourceControllerDataProvider dp, ResourceAssignment prior,
+      CurrentStateOutput cs, MockAssignmentMetadataStore store) throws HelixRebalanceException {
+    store.persistBaseline(Collections.singletonMap(RES, prior));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, prior));
+    WagedRebalancer rebalancer = new WagedRebalancer(store, ConstraintBasedAlgorithmFactory.getInstance(
+        dp.getClusterConfig().getGlobalRebalancePreference()), Optional.empty());
+    rebalancer.setGlobalRebalanceAsyncMode(false);
+    rebalancer.setPartialRebalanceAsyncMode(false);
+    try {
+      return rebalancer.computeNewIdealStates(dp, attachCapacity(dp, cs), cs).get(RES);
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
   public void testLiveZkSlotGate() throws Exception {
     for (boolean useClusterMax : new boolean[]{true, false}) {
       String cluster = useClusterMax ? "BestEffortClusterMax" : "BestEffortResourceMax";
@@ -674,6 +749,13 @@ public class TestWagedBestEffortPlacement extends ZkTestBase {
   }
 
   private static Set<String> setOf(String... xs) { return new HashSet<>(Arrays.asList(xs)); }
+
+  private static CurrentStateOutput currentStates(ResourceAssignment assignment) {
+    CurrentStateOutput cs = new CurrentStateOutput();
+    assignment.getMappedPartitions().forEach(p -> assignment.getReplicaMap(p)
+        .forEach((host, state) -> cs.setCurrentState(RES, p, host, state)));
+    return cs;
+  }
 
   private static List<InstanceConfig> hostList(String... names) {
     return Arrays.stream(names).map(n -> buildNodeConfig(n, n.substring(0, n.indexOf('-')), 1))

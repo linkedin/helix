@@ -552,7 +552,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
             .map(node -> new HashMap.SimpleEntry<>(node,
                 getAssignmentNormalizedScore(node, replica, clusterContext)))
             .max((e1, e2) -> compareCandidateNodes(e1.getKey(), e1.getValue(), e2.getKey(),
-                e2.getValue(), busyInstances, zoneCandidateCounts, bestEffort))
+                e2.getValue(), replica, clusterContext, busyInstances, zoneCandidateCounts,
+                bestEffort))
             .map(Map.Entry::getKey),
         "node scoring and selection"
     );
@@ -564,7 +565,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   }
 
   private static int compareCandidateNodes(AssignableNode firstNode, double firstScore,
-      AssignableNode secondNode, double secondScore, Set<String> busyLogicalIds,
+      AssignableNode secondNode, double secondScore, AssignableReplica replica,
+      ClusterContext clusterContext, Set<String> busyLogicalIds,
       Map<String, Integer> candidateCountByZone, boolean bestEffort) {
     int scoreComparison = Double.compare(firstScore, secondScore);
     if (scoreComparison == 0 && bestEffort && !candidateCountByZone.isEmpty()) {
@@ -574,6 +576,12 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       scoreComparison = Integer.compare(
           candidateCountByZone.getOrDefault(firstNode.getFaultZone(), 0),
           candidateCountByZone.getOrDefault(secondNode.getFaultZone(), 0));
+    }
+    if (scoreComparison == 0 && bestEffort) {
+      // Then prefer the instance that holds the partition's data. A same-appId replacement in
+      // another fault zone shares the old pod's logical ID, so it ties with a live copy there.
+      scoreComparison = Boolean.compare(holdsLiveData(firstNode, replica, clusterContext),
+          holdsLiveData(secondNode, replica, clusterContext));
     }
     if (scoreComparison != 0) {
       return scoreComparison;
@@ -586,6 +594,12 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       return firstIsIdle ? 1 : -1;
     }
     return -firstNode.compareTo(secondNode);
+  }
+
+  private static boolean holdsLiveData(AssignableNode node, AssignableReplica replica,
+      ClusterContext clusterContext) {
+    return clusterContext.holdsLiveData(node.getInstanceName(), replica.getResourceName(),
+        replica.getPartitionName());
   }
 
   private static List<AssignableNode> sortNodesDeterministically(List<AssignableNode> nodes) {
@@ -611,10 +625,12 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
    * is zone01-spare, and P0's copy on zone03-n1 was placed earlier in this run. Moving that copy
    * onto zone01-spare frees zone03-n1 so P1 can be placed without violating fault zones.
    *
-   * <p>Only a victim placed on {@code sourceHost} earlier in this same run, and not on that host in
-   * BEST_POSSIBLE, may move. It holds no data yet, so the hop never moves a live replica, in any
-   * scope. Outside GLOBAL_BASELINE, a victim on an enabled-live host only moves to another
-   * enabled-live node, so it is never parked on a delayed-offline or disabled host.
+   * <p>Only a victim placed on {@code sourceHost} earlier in this run may move, and only if that
+   * host has no data for it: not in the assignment the model started from (BEST_POSSIBLE, or the
+   * previous baseline in a global baseline) and not in CURRENTSTATE. So the hop never moves a
+   * live replica, in any scope. Outside GLOBAL_BASELINE, a victim on an enabled-live host only
+   * moves to another enabled-live node, so a hop never trades a copy that will come up for one
+   * parked on a down host.
    */
   private boolean tryRelocateBlockingReplica(AssignableReplica replica, List<AssignableNode> nodes,
       ClusterModel clusterModel, Set<String> busyInstances, Set<String> placedOnHostThisRun,
@@ -687,7 +703,9 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       ClusterContext clusterContext, Set<String> placedOnHostThisRun) {
     return placedOnHostThisRun.contains(host.getInstanceName() + ":" + replica)
         && !clusterContext.getBestPossibleAssignmentStateMap(replica.getResourceName(),
-            replica.getPartitionName()).containsKey(host.getLogicalId());
+            replica.getPartitionName()).containsKey(host.getLogicalId())
+        && !clusterContext.holdsLiveData(host.getInstanceName(), replica.getResourceName(),
+            replica.getPartitionName());
   }
 
   /**
@@ -796,7 +814,7 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     for (AssignableNode candidate : candidates) {
       double score = getAssignmentNormalizedScore(candidate, replica, clusterContext);
       if (bestNode == null || compareCandidateNodes(candidate, score, bestNode, bestScore,
-          busyInstances, candidateCountByZone, true) > 0) {
+          replica, clusterContext, busyInstances, candidateCountByZone, true) > 0) {
         bestNode = candidate;
         bestScore = score;
       }
