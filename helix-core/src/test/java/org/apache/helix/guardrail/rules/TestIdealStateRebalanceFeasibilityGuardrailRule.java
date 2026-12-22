@@ -346,8 +346,8 @@ public class TestIdealStateRebalanceFeasibilityGuardrailRule {
   @Test
   public void testSimulatesWithoutBestEffortPlacement() {
     // With best-effort placement on, an unplaceable new resource can return 0 mapped partitions
-    // instead of throwing CAPACITY_DEFICIT; both what-if simulations must disable best-effort so
-    // an infeasible IdealState edit is rejected all-or-nothing without mutating the caller's config.
+    // instead of throwing CAPACITY_DEFICIT, so both what-if simulations must turn it off and
+    // reject an infeasible edit all or nothing, without changing the caller's config.
     IdealState proposed = proposedWagedIdealState(OTHER_RESOURCE, 2);
     Map<String, ResourceAssignment> baselinePlaced = ImmutableMap.of(RESOURCE, resourceAssignment(
         RESOURCE, ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance0", "MASTER"))));

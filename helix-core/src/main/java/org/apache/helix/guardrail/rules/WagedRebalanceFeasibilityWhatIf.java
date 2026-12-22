@@ -249,9 +249,10 @@ final class WagedRebalanceFeasibilityWhatIf {
     }
 
     // Flag only partitions that lose placeable replicas as a result of the mutation.
-    // With tag isolation or best-effort placement on, an unplaceable partition can keep its old
-    // assignment or retain a sole current-state copy on an instance whose tag this change removes.
-    // So count only replicas on instances the resource can actually use.
+    // With tag isolation or best-effort placement on, WAGED can keep a replica it cannot re-place
+    // on the instance this change takes away, as an old assignment, a retained sole copy or a held
+    // evacuating copy. So count only replicas on instances the resource can use. A fresh placement
+    // only uses such instances, so the filter changes nothing for it.
     boolean checkUsable = simulationClusterConfig.isWagedInstanceTagIsolationEnabled()
         || simulationClusterConfig.isWagedBestEffortPlacementEnabled();
     Map<String, InstanceConfig> baselineConfigByName = null;
@@ -433,10 +434,10 @@ final class WagedRebalanceFeasibilityWhatIf {
     ClusterConfig simulationClusterConfig =
         new ClusterConfig(new ZNRecord(clusterConfig.getRecord()));
     simulationClusterConfig.setDelayRebalaceEnabled(false);
-    // Simulate all or nothing, as without instance tag isolation. With isolation on, WAGED keeps a
-    // resource it cannot place on its previous assignment instead of failing, and the checks below
-    // would read that as placed. While another clique already fails, the baseline fails too and the
-    // edit is certified, as when WAGED cannot compute the cluster without isolation.
+    // Simulate all or nothing. With instance tag isolation or best-effort placement on, WAGED keeps
+    // or shortens what it cannot place instead of failing, and the checks below could pass an edit
+    // WAGED cannot fully place. While the cluster already cannot place everything, the baseline
+    // fails too and the edit is certified.
     simulationClusterConfig.setWagedInstanceTagIsolationEnabled(false);
     simulationClusterConfig.setWagedBestEffortPlacementEnabled(false);
 

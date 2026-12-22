@@ -482,8 +482,8 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
 
   @Test
   public void testBestEffortRetainedAssignmentNamingTargetIsInfeasible() {
-    // With best-effort placement on, sole-copy retention can keep an unplaceable partition on a
-    // drained EVACUATE instance; checkUsable must stop counting that target once drained.
+    // With best-effort placement on, a drained EVACUATE instance can keep a copy it cannot hand
+    // over, so the candidate must stop counting it.
     Map<String, ResourceAssignment> retained = ImmutableMap.of(RESOURCE, resourceAssignment(
         ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance0", "MASTER"))));
     HelixDataAccessor dataAccessor = simulationAccessor();
