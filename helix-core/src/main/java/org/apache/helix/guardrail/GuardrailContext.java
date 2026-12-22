@@ -57,6 +57,7 @@ public class GuardrailContext {
   private final ClusterConfig proposedClusterConfig;
   private final MinActiveReplicaChecker minActiveReplicaChecker;
   private final boolean wagedEnableForAllResources;
+  private final Collection<String> swapInInstanceNames;
 
   private GuardrailContext(Builder builder) {
     this.clusterName = builder.clusterName;
@@ -74,6 +75,7 @@ public class GuardrailContext {
     this.proposedClusterConfig = builder.proposedClusterConfig;
     this.minActiveReplicaChecker = builder.minActiveReplicaChecker;
     this.wagedEnableForAllResources = builder.wagedEnableForAllResources;
+    this.swapInInstanceNames = builder.swapInInstanceNames;
   }
 
   public String getClusterName() {
@@ -200,6 +202,15 @@ public class GuardrailContext {
     return wagedEnableForAllResources;
   }
 
+  /**
+   * The swap-ins an instance-operation change enables in the same write as its
+   * {@link #getInstanceNames()}, so their capacity counts toward placing what those leave behind;
+   * empty when there are none.
+   */
+  public Collection<String> getSwapInInstanceNames() {
+    return swapInInstanceNames == null ? Collections.emptyList() : swapInInstanceNames;
+  }
+
   public static Builder newBuilder(String clusterName) {
     return new Builder(clusterName);
   }
@@ -220,6 +231,7 @@ public class GuardrailContext {
     private ClusterConfig proposedClusterConfig;
     private MinActiveReplicaChecker minActiveReplicaChecker;
     private boolean wagedEnableForAllResources;
+    private Collection<String> swapInInstanceNames;
 
     private Builder(String clusterName) {
       this.clusterName = clusterName;
@@ -293,6 +305,11 @@ public class GuardrailContext {
 
     public Builder wagedEnableForAllResources(boolean wagedEnableForAllResources) {
       this.wagedEnableForAllResources = wagedEnableForAllResources;
+      return this;
+    }
+
+    public Builder swapInInstanceNames(Collection<String> swapInInstanceNames) {
+      this.swapInInstanceNames = swapInInstanceNames;
       return this;
     }
 

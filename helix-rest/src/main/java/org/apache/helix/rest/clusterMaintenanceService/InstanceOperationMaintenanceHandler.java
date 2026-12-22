@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -100,6 +101,13 @@ import org.slf4j.LoggerFactory;
  * the rest. If any of them changed since the read, the commit fails and the request is read and
  * judged again. Two instances that share a logical ID cannot change their operation in the same
  * request, since each one's transition is validated against the other's current operation.
+ *
+ * <p>The exception is a swap: EVACUATE can enable each instance's swap-in in the same commit, so
+ * the drain never starts without the capacity that replaces it. The swap-in's ENABLE is judged
+ * against the EVACUATE it comes with, set by ADMIN, which clears the UNKNOWN a new instance joins
+ * with, and takes no marker. The guardrail is given the instances that drain; the caller adds their
+ * swap-ins. A pair is written together or not at all: the half that fails reports why, and the
+ * other half reports {@link Status#SWAP_PAIR_NOT_APPLIED}.
  *
  * <p>Concurrent requests are not serialized, on purpose. The commit checks only the instances in
  * the request and the cluster config, so two requests sent at once can both count the same free
@@ -183,6 +191,11 @@ public class InstanceOperationMaintenanceHandler {
      * instances ahead of it were not written. Resend it.
      */
     NOT_APPLIED,
+    /**
+     * Not written, since the other half of its swap pair was not; that half's outcome says why.
+     * Resend the pair once that is fixed.
+     */
+    SWAP_PAIR_NOT_APPLIED,
     /** Lost the race to concurrent writers on every attempt. Resend. */
     CONFLICT,
     /**
@@ -314,6 +327,21 @@ public class InstanceOperationMaintenanceHandler {
    */
   public Map<String, Outcome> apply(String clusterId, List<String> instances,
       InstanceConfig.InstanceOperation operation, long expiresAtMillis) {
+    return apply(clusterId, instances, operation, expiresAtMillis, Collections.emptyMap());
+  }
+
+  /**
+   * Like {@link #apply(String, List, InstanceConfig.InstanceOperation, long)}, and enables a
+   * swap-in in the same commit as each EVACUATE it is given for.
+   *
+   * @param swapIns by instance in {@code instances}, the swap-in to enable as it drains.
+   * @throws BadRequestException also if a swap-in is given without EVACUATE, for an instance not
+   *     in {@code instances}, or is not an instance name, is in {@code instances} or is given
+   *     twice.
+   */
+  public Map<String, Outcome> apply(String clusterId, List<String> instances,
+      InstanceConfig.InstanceOperation operation, long expiresAtMillis,
+      Map<String, String> swapIns) {
     if (operation != null && !OPERATIONS.contains(operation.getOperation())) {
       throw new BadRequestException(
           unsupportedOperation(operation.getOperation(), operation.getSource()));
@@ -323,10 +351,34 @@ public class InstanceOperationMaintenanceHandler {
     }
     for (int i = 0; i < instances.size(); i++) {
       String name = instances.get(i);
-      if (name == null || name.isEmpty() || name.contains("/") || !isZnodeName(name)) {
+      if (!isInstanceName(name)) {
         throw new BadRequestException("instances[" + i + "] is "
             + (name == null ? "null" : "\"" + clip(name, MAX_QUOTED_LENGTH) + "\"")
             + ", which is not an instance name.");
+      }
+    }
+    if (!swapIns.isEmpty() && (operation == null
+        || operation.getOperation() != InstanceConstants.InstanceOperation.EVACUATE)) {
+      throw new BadRequestException("swapInInstances needs instanceOperation EVACUATE.");
+    }
+    Map<String, String> swapOutBySwapIn = new HashMap<>();
+    for (Map.Entry<String, String> pair : swapIns.entrySet()) {
+      String swapOut = clip(String.valueOf(pair.getKey()), MAX_QUOTED_LENGTH);
+      String swapIn = pair.getValue();
+      if (!instances.contains(pair.getKey())) {
+        throw new BadRequestException("swapInInstances names \"" + swapOut + "\", which is not in "
+            + "instances.");
+      }
+      if (!isInstanceName(swapIn)) {
+        throw new BadRequestException("The swap-in of " + swapOut + " is "
+            + (swapIn == null ? "null" : "\"" + clip(swapIn, MAX_QUOTED_LENGTH) + "\"")
+            + ", which is not an instance name.");
+      }
+      String other = swapOutBySwapIn.put(swapIn, swapOut);
+      if (instances.contains(swapIn) || other != null) {
+        throw new BadRequestException("The swap-in of " + swapOut + ", " + swapIn + ", is also "
+            + (other != null ? "the swap-in of " + other : "in instances") + ". Each swap-in "
+            + "replaces one instance, and none drains in the same request.");
       }
     }
     ZNRecord clusterRecord = _accessor.get(PropertyPathBuilder.clusterConfig(clusterId), null,
@@ -372,19 +424,28 @@ public class InstanceOperationMaintenanceHandler {
     }
 
     List<String> names = new ArrayList<>(new LinkedHashSet<>(instances));
-    record(BATCH_SIZE_METRIC, names.size());
+    // Each swap-in reports right after the instance it replaces.
+    List<String> everyone = new ArrayList<>();
+    for (String name : names) {
+      everyone.add(name);
+      if (swapIns.containsKey(name)) {
+        everyone.add(swapIns.get(name));
+      }
+    }
+    record(BATCH_SIZE_METRIC, everyone.size());
     String requestId = UUID.randomUUID().toString();
     Map<String, Outcome> outcomes;
     try {
-      outcomes = commit(clusterId, names, operation, expiresAt, defaultDurationMs, requestId);
+      outcomes = commit(clusterId, names, swapIns, everyone, operation, expiresAt,
+          defaultDurationMs, requestId);
     } catch (BadRequestException e) {
       throw e;
     } catch (RuntimeException e) {
       boolean unknown = e instanceof UnknownCommitException;
       Throwable failure = unknown ? e.getCause() : e;
-      LOG.warn("Request {} failed to apply to {} in cluster {}", requestId, names, clusterId,
+      LOG.warn("Request {} failed to apply to {} in cluster {}", requestId, everyone, clusterId,
           failure);
-      outcomes = all(names, new Outcome(Status.ERROR, failureMessage(failure, unknown)));
+      outcomes = all(everyone, new Outcome(Status.ERROR, failureMessage(failure, unknown)));
     }
     LOG.info("Instance operation maintenance request {} in cluster {}, operation {}, marker "
             + "expiry {}: {} {}", requestId, clusterId,
@@ -423,12 +484,14 @@ public class InstanceOperationMaintenanceHandler {
   }
 
   private Map<String, Outcome> commit(String clusterId, List<String> instances,
+      Map<String, String> swapIns, List<String> everyone,
       InstanceConfig.InstanceOperation operation, long expiresAt, long defaultDurationMs,
       String requestId) {
     for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       Map<String, Outcome> outcomes;
       try {
-        outcomes = tryCommit(clusterId, instances, operation, expiresAt, defaultDurationMs);
+        outcomes =
+            tryCommit(clusterId, instances, swapIns, operation, expiresAt, defaultDurationMs);
       } catch (BadRequestException | UnknownCommitException e) {
         throw e;
       } catch (RuntimeException e) {
@@ -436,19 +499,27 @@ public class InstanceOperationMaintenanceHandler {
         throw attempt == 1 ? e : new UnknownCommitException(e);
       }
       if (outcomes != null) {
-        return outcomes;
+        Map<String, Outcome> ordered = new LinkedHashMap<>();
+        for (String name : everyone) {
+          ordered.put(name, outcomes.get(name));
+        }
+        return ordered;
       }
       LOG.info("Request {} in cluster {} lost a race on attempt {} of {}; re-reading.",
           requestId, clusterId, attempt, MAX_ATTEMPTS);
     }
-    return all(instances, new Outcome(Status.CONFLICT, "Concurrent writes to this cluster won all "
+    return all(everyone, new Outcome(Status.CONFLICT, "Concurrent writes to this cluster won all "
         + MAX_ATTEMPTS + " attempts. Resend the request."));
   }
 
   /** Reads, judges and commits the request once. Returns null when the commit lost a race. */
   private Map<String, Outcome> tryCommit(String clusterId, List<String> instances,
-      InstanceConfig.InstanceOperation operation, long expiresAt, long defaultDurationMs) {
-    List<String> paths = instances.stream()
+      Map<String, String> swapIns, InstanceConfig.InstanceOperation operation, long expiresAt,
+      long defaultDurationMs) {
+    // The swap-ins are read with the instances, so the commit checks the versions judged.
+    List<String> names = new ArrayList<>(instances);
+    names.addAll(swapIns.values());
+    List<String> paths = names.stream()
         .map(instance -> PropertyPathBuilder.instanceConfig(clusterId, instance))
         .collect(Collectors.toList());
     String clusterConfigPath = PropertyPathBuilder.clusterConfig(clusterId);
@@ -468,6 +539,8 @@ public class InstanceOperationMaintenanceHandler {
     int newMarkers = 0;
     Set<String> tookMarker = new HashSet<>();
     Map<String, String> changingByLogicalId = new HashMap<>();
+    // The instances whose operation changes, which the guardrail judges together.
+    List<String> changing = new ArrayList<>();
     Map<String, Outcome> outcomes = new LinkedHashMap<>();
     // Each instance's write, or its version check when held as is; sent only if it stays APPLIED.
     Map<String, Op> staged = new LinkedHashMap<>();
@@ -476,56 +549,51 @@ public class InstanceOperationMaintenanceHandler {
     for (int i = 0; i < instances.size(); i++) {
       String instance = instances.get(i);
       if (records.get(i) == null) {
-        outcomes.put(instance, new Outcome(Status.INSTANCE_NOT_FOUND,
-            "No such instance in cluster " + clusterId + ". Check the instance name, and whether "
-                + "it has been added to the cluster."));
+        outcomes.put(instance, notFound(clusterId));
         continue;
       }
       InstanceConfig config = new InstanceConfig(records.get(i));
       long before = config.getInstanceOperationMaintenanceUntilMs();
       boolean wasLive = config.isUnderInstanceOperationMaintenance(nowMs);
-      InstanceConfig.InstanceOperation held =
-          operation == null ? null : config.getInstanceOperation(operation.getSource());
-      // A legacy enable can override a held DISABLE; setting it again restores it, as the
-      // legacy setInstanceOperation path does. Setting an ADMIN operation again clears the rest.
-      boolean holds = operation == null || (held != null
-          && held.getOperation() == operation.getOperation()
-          && (held.getSource() == InstanceConstants.InstanceOperationSource.ADMIN
-              ? config.getInstanceOperationList().size() == 1
-                  && config.getInstanceOperation().getOperation() == held.getOperation()
-              : !(held.getOperation() == InstanceConstants.InstanceOperation.DISABLE
-                  && config.getInstanceEnabled())));
+      boolean holds = operation == null || holds(config, operation);
       // The same checks as the legacy setInstanceOperation path, which runs them on every call,
       // so a held operation is checked too.
-      if (operation != null) {
-        InstanceConstants.InstanceOperation current = config.getInstanceOperation().getOperation();
-        try {
-          InstanceUtil.validateInstanceOperationTransition(_accessor, clusterId, config, current,
-              operation.getOperation());
-        } catch (HelixMetaDataAccessException e) {
-          throw e;
-        } catch (HelixException e) {
-          outcomes.put(instance, new Outcome(Status.INVALID_TRANSITION,
-              invalidTransition(config, operation.getOperation(), e.getMessage())));
-          continue;
-        }
-        if (InstanceUtil.requiresTopologyValidation(current, operation.getOperation())) {
-          try {
-            config.validateTopologySettingInInstanceConfig(clusterConfig, instance);
-          } catch (IllegalArgumentException e) {
-            outcomes.put(instance, new Outcome(Status.INVALID_TRANSITION,
-                invalidTopology(operation.getOperation(), e.getMessage())));
-            continue;
+      Outcome rejected = operation == null ? null : invalidChange(clusterId, clusterConfig,
+          instance, config, operation.getOperation(), Collections.emptyMap());
+      if (rejected == null && !holds) {
+        rejected = sharesLogicalId(changingByLogicalId, config.getLogicalId(logicalIdKey));
+      }
+      if (rejected != null) {
+        outcomes.put(instance, rejected);
+        continue;
+      }
+      // A swap-in goes with its instance or not at all, so it is judged before the instance takes
+      // cap room. Its ENABLE is judged against the EVACUATE it comes with.
+      String swapIn = swapIns.get(instance);
+      int j = swapIn == null ? -1 : names.indexOf(swapIn);
+      InstanceConfig swapInConfig = null;
+      InstanceConfig.InstanceOperation enable = swapIn == null ? null : swapInEnable(instance);
+      boolean swapInHolds = false;
+      if (swapIn != null) {
+        if (records.get(j) == null) {
+          rejected = notFound(clusterId);
+        } else {
+          swapInConfig = new InstanceConfig(records.get(j));
+          swapInHolds = holds(swapInConfig, enable);
+          InstanceConfig drained = new InstanceConfig(new ZNRecord(config.getRecord()));
+          if (!holds) {
+            drained.setInstanceOperation(operation);
+          }
+          rejected = invalidChange(clusterId, clusterConfig, swapIn, swapInConfig,
+              enable.getOperation(), Collections.singletonMap(instance, drained));
+          if (rejected == null && !swapInHolds) {
+            rejected =
+                sharesLogicalId(changingByLogicalId, swapInConfig.getLogicalId(logicalIdKey));
           }
         }
-      }
-      if (!holds) {
-        String logicalId = config.getLogicalId(logicalIdKey);
-        String sibling = changingByLogicalId.get(logicalId);
-        if (sibling != null) {
-          outcomes.put(instance, new Outcome(Status.DUPLICATE_LOGICAL_ID, "Shares logical ID "
-              + logicalId + " with " + sibling + ", which this request also changes. Send it in "
-              + "a separate request."));
+        if (rejected != null) {
+          outcomes.put(instance, partner(rejected, "its swap-in " + swapIn));
+          outcomes.put(swapIn, rejected);
           continue;
         }
       }
@@ -542,6 +610,7 @@ public class InstanceOperationMaintenanceHandler {
       }
       if (!holds) {
         changingByLogicalId.put(config.getLogicalId(logicalIdKey), instance);
+        changing.add(instance);
         config.setInstanceOperation(operation);
       }
       if (expiresAt <= 0L || !wasLive) {
@@ -560,6 +629,29 @@ public class InstanceOperationMaintenanceHandler {
         // Held as is, so the commit fails if it changed since it was judged.
         staged.put(instance, Op.check(paths.get(i), stats.get(i).getVersion()));
       }
+      if (swapIn == null) {
+        continue;
+      }
+      // ENABLE clears any marker, and a swap-in takes none.
+      long swapInBefore = swapInConfig.getInstanceOperationMaintenanceUntilMs();
+      boolean swapInWasLive = swapInConfig.isUnderInstanceOperationMaintenance(nowMs);
+      if (!swapInHolds) {
+        changingByLogicalId.putIfAbsent(swapInConfig.getLogicalId(logicalIdKey), swapIn);
+        swapInConfig.setInstanceOperation(enable);
+      }
+      swapInConfig.setInstanceOperationMaintenanceUntilMs(
+          InstanceConfig.INSTANCE_OPERATION_MAINTENANCE_NOT_SET);
+      outcomes.put(swapIn, new Outcome(Status.APPLIED, "Swap-in of " + instance + ": "
+          + applied(swapInConfig, enable, swapInHolds,
+          InstanceConfig.INSTANCE_OPERATION_MAINTENANCE_NOT_SET, swapInBefore, swapInWasLive)));
+      if (!swapInHolds || swapInBefore != InstanceConfig.INSTANCE_OPERATION_MAINTENANCE_NOT_SET) {
+        written.put(j, swapInConfig.getRecord());
+        byte[] data = _zkClient.serialize(swapInConfig.getRecord(), paths.get(j));
+        writeBytes.put(swapIn, data.length);
+        staged.put(swapIn, Op.setData(paths.get(j), data, stats.get(j).getVersion()));
+      } else {
+        staged.put(swapIn, Op.check(paths.get(j), stats.get(j).getVersion()));
+      }
     }
 
     long bytes = writeBytes.values().stream().mapToLong(Integer::longValue).sum();
@@ -568,8 +660,7 @@ public class InstanceOperationMaintenanceHandler {
           + "bytes, over the %d byte limit of one commit. Send fewer instances per request.",
           writeBytes.size(), bytes, MAX_COMMIT_BYTES));
     }
-    if (!changingByLogicalId.isEmpty()) {
-      List<String> changing = new ArrayList<>(changingByLogicalId.values());
+    if (!changing.isEmpty()) {
       ValidationResult verdict = _guardrail.apply(changing);
       List<Violation> rejection = verdict.isFeasible() ? null : judged(verdict);
       if (!verdict.isFeasible() && rejection == null) {
@@ -577,8 +668,13 @@ public class InstanceOperationMaintenanceHandler {
       } else if (rejection != null) {
         LOG.warn("The guardrail rejected {} on {} in cluster {}: {}", operation.getOperation(),
             changing, clusterId, verdict.getViolations());
-        outcomes.putAll(all(changing, new Outcome(Status.GUARDRAIL_REJECTED, guardrailMessage(
-            rejection, changes(operation.getOperation(), changing.size()), advice(rejection)))));
+        long swaps = changing.stream().filter(swapIns::containsKey).count();
+        String subject = changes(operation.getOperation(), changing.size())
+            + (swaps == 0 ? "" : ", with " + plural(swaps, "swap-in") + " enabled,");
+        outcomes.putAll(all(changing, new Outcome(Status.GUARDRAIL_REJECTED,
+            guardrailMessage(rejection, subject, swaps == 0 ? advice(rejection)
+                : " Change fewer instances at once, add assignable capacity, or use swap-ins "
+                    + "that are live and in fault zones that do not hold these partitions."))));
       }
     }
     if (cap != null) {
@@ -594,6 +690,14 @@ public class InstanceOperationMaintenanceHandler {
         }
       }
     }
+    // A swap-in is written only with its instance, so it takes the status of one not written.
+    swapIns.forEach((swapOut, swapIn) -> {
+      Outcome out = outcomes.get(swapOut);
+      Outcome in = outcomes.get(swapIn);
+      if (out.getStatus() != Status.APPLIED && (in == null || in.getStatus() == Status.APPLIED)) {
+        outcomes.put(swapIn, partner(out, swapOut + ", the instance it replaces,"));
+      }
+    });
     List<Op> ops = new ArrayList<>();
     List<Op> checks = new ArrayList<>();
     staged.forEach((instance, op) -> {
@@ -619,7 +723,7 @@ public class InstanceOperationMaintenanceHandler {
     record(COMMIT_BYTES_METRIC, writeBytes.entrySet().stream()
         .filter(e -> outcomes.get(e.getKey()).getStatus() == Status.APPLIED)
         .mapToLong(Map.Entry::getValue).sum());
-    written.keySet().removeIf(i -> outcomes.get(instances.get(i)).getStatus() != Status.APPLIED);
+    written.keySet().removeIf(i -> outcomes.get(names.get(i)).getStatus() != Status.APPLIED);
     ops.addAll(checks);
     ops.add(Op.check(clusterConfigPath, clusterStat.getVersion()));
     try {
@@ -752,6 +856,80 @@ public class InstanceOperationMaintenanceHandler {
   }
 
   /**
+   * INVALID_TRANSITION when the instance cannot change to {@code target}, judging the instances
+   * that share its logical ID by their configs in {@code pendingConfigs} where they have one; else
+   * null.
+   */
+  private Outcome invalidChange(String clusterId, ClusterConfig clusterConfig, String instance,
+      InstanceConfig config, InstanceConstants.InstanceOperation target,
+      Map<String, InstanceConfig> pendingConfigs) {
+    InstanceConstants.InstanceOperation current = config.getInstanceOperation().getOperation();
+    try {
+      InstanceUtil.validateInstanceOperationTransition(_accessor, clusterId, config, current,
+          target, pendingConfigs);
+    } catch (HelixMetaDataAccessException e) {
+      throw e;
+    } catch (HelixException e) {
+      return new Outcome(Status.INVALID_TRANSITION,
+          invalidTransition(config, target, e.getMessage()));
+    }
+    if (InstanceUtil.requiresTopologyValidation(current, target)) {
+      try {
+        config.validateTopologySettingInInstanceConfig(clusterConfig, instance);
+      } catch (IllegalArgumentException e) {
+        return new Outcome(Status.INVALID_TRANSITION, invalidTopology(target, e.getMessage()));
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether the operation's source already holds it, so setting it again would change nothing. A
+   * legacy enable can override a held DISABLE; setting it again restores it, as the legacy
+   * setInstanceOperation path does. Setting an ADMIN operation again clears the rest.
+   */
+  private static boolean holds(InstanceConfig config, InstanceConfig.InstanceOperation operation) {
+    InstanceConfig.InstanceOperation held = config.getInstanceOperation(operation.getSource());
+    return held != null && held.getOperation() == operation.getOperation()
+        && (held.getSource() == InstanceConstants.InstanceOperationSource.ADMIN
+            ? config.getInstanceOperationList().size() == 1
+                && config.getInstanceOperation().getOperation() == held.getOperation()
+            : !(held.getOperation() == InstanceConstants.InstanceOperation.DISABLE
+                && config.getInstanceEnabled()));
+  }
+
+  /** DUPLICATE_LOGICAL_ID when another instance this request changes has the logical ID. */
+  private static Outcome sharesLogicalId(Map<String, String> changingByLogicalId,
+      String logicalId) {
+    String sibling = changingByLogicalId.get(logicalId);
+    return sibling == null ? null : new Outcome(Status.DUPLICATE_LOGICAL_ID, "Shares logical ID "
+        + logicalId + " with " + sibling + ", which this request also changes. Send it in a "
+        + "separate request.");
+  }
+
+  private static Outcome notFound(String clusterId) {
+    return new Outcome(Status.INSTANCE_NOT_FOUND, "No such instance in cluster " + clusterId
+        + ". Check the instance name, and whether it has been added to the cluster.");
+  }
+
+  /**
+   * ENABLE by ADMIN, which clears the UNKNOWN a new instance joins with while the instance it
+   * replaces still serves.
+   */
+  private static InstanceConfig.InstanceOperation swapInEnable(String swapOut) {
+    return new InstanceConfig.InstanceOperation.Builder()
+        .setOperation(InstanceConstants.InstanceOperation.ENABLE)
+        .setSource(InstanceConstants.InstanceOperationSource.ADMIN)
+        .setReason("Swap-in of " + swapOut).build();
+  }
+
+  /** The outcome of the other half of a swap pair, which is not written without this one. */
+  private static Outcome partner(Outcome failed, String subject) {
+    return new Outcome(Status.SWAP_PAIR_NOT_APPLIED,
+        "Not written, since " + subject + " was not: " + failed.getMessage());
+  }
+
+  /**
    * What an applied request left on the instance: whether the requested operation is the one in
    * effect, and the marker's state.
    */
@@ -802,7 +980,10 @@ public class InstanceOperationMaintenanceHandler {
     return text.substring(0, end) + "...";
   }
 
-  private static boolean isZnodeName(String name) {
+  private static boolean isInstanceName(String name) {
+    if (name == null || name.isEmpty() || name.contains("/")) {
+      return false;
+    }
     try {
       PathUtils.validatePath("/" + name);
       return true;

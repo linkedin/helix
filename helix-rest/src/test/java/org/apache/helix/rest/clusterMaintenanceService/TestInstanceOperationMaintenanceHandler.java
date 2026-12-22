@@ -598,6 +598,104 @@ public class TestInstanceOperationMaintenanceHandler {
   }
 
   @Test
+  public void testSwapInIsEnabledInTheSameCommit() {
+    shareLogicalId(0, 1);
+    // Alone, the swap-in cannot be enabled while the instance it replaces still serves.
+    assertStatuses(apply(SAFE, InstanceOperation.ENABLE, instance(1)), Status.INVALID_TRANSITION);
+    int[] before = {version(instance(0)), version(instance(1))};
+    List<Collection<String>> judged = new ArrayList<>();
+
+    Map<String, Outcome> outcomes = swap(instances -> {
+      judged.add(new ArrayList<>(instances));
+      return ValidationResult.feasible();
+    }, instance(1));
+    assertStatuses(outcomes, Status.APPLIED, Status.APPLIED);
+    Assert.assertEquals(outcomes.get(instance(1)).getMessage(),
+        "Swap-in of " + instance(0) + ": ENABLE is now set by ADMIN.");
+    Assert.assertEquals(read(0).getInstanceOperation().getOperation(), InstanceOperation.EVACUATE);
+    Assert.assertEquals(read(0).getInstanceOperationMaintenanceUntilMs(), _expiresAt);
+    // ADMIN clears the UNKNOWN it joined with, and a swap-in takes no marker.
+    Assert.assertEquals(stack(1), Collections.singletonList("ENABLE by ADMIN"));
+    Assert.assertEquals(read(1).getInstanceOperationMaintenanceUntilMs(),
+        InstanceConfig.INSTANCE_OPERATION_MAINTENANCE_NOT_SET);
+    // One commit wrote both, and the guardrail judged the drain; the caller adds its swap-in.
+    Assert.assertEquals(version(instance(0)), before[0] + 1);
+    Assert.assertEquals(version(instance(1)), before[1] + 1);
+    Assert.assertEquals(mzxid(0), mzxid(1));
+    Assert.assertEquals(judged, Collections.singletonList(Collections.singletonList(instance(0))));
+
+    outcomes = swap(SAFE, instance(1));
+    assertStatuses(outcomes, Status.APPLIED, Status.APPLIED);
+    Assert.assertEquals(outcomes.get(instance(1)).getMessage(),
+        "Swap-in of " + instance(0) + ": ENABLE was already set by ADMIN.");
+    Assert.assertEquals(version(instance(1)), before[1] + 1);
+  }
+
+  @Test
+  public void testSwapPairIsWrittenTogetherOrNotAtAll() {
+    shareLogicalId(0, 1);
+    setCap(1, -1);
+    int before = version(instance(0));
+    // A swap-in that cannot be enabled holds back its instance before it takes cap room.
+    writeOperation(1, InstanceOperation.SWAP_IN, InstanceOperationSource.USER);
+    Map<String, Outcome> outcomes = handler(SAFE).apply(CLUSTER,
+        Arrays.asList(instance(0), instance(2)), operation(InstanceOperation.EVACUATE), _expiresAt,
+        Collections.singletonMap(instance(0), instance(1)));
+    assertStatuses(outcomes, Status.SWAP_PAIR_NOT_APPLIED, Status.INVALID_TRANSITION,
+        Status.APPLIED);
+    Assert.assertEquals(outcomes.get(instance(0)).getMessage(), "Not written, since its swap-in "
+        + instance(1) + " was not: " + outcomes.get(instance(1)).getMessage());
+    // A swap-in that has not joined yet does not make its instance look missing.
+    assertStatuses(swap(SAFE, "missing"), Status.SWAP_PAIR_NOT_APPLIED,
+        Status.INSTANCE_NOT_FOUND);
+
+    // An instance not written holds back its swap-in.
+    writeOperation(1, InstanceOperation.UNKNOWN, InstanceOperationSource.USER);
+    setCap(0, -1);
+    assertStatuses(swap(SAFE, instance(1)), Status.BUDGET_EXHAUSTED,
+        Status.SWAP_PAIR_NOT_APPLIED);
+    setCap(-1, -1);
+    outcomes = swap(instances -> ValidationResult.infeasible(
+        Violation.newBuilder("RULE").partition("db_0").build()), instance(1));
+    assertStatuses(outcomes, Status.GUARDRAIL_REJECTED, Status.SWAP_PAIR_NOT_APPLIED);
+    String rejected = "Rejected by guardrail RULE: EVACUATE on the 1 instance this request "
+        + "changes, with 1 swap-in enabled, would leave partitions unable to place all their "
+        + "replicas, including db_0. Change fewer instances at once, add assignable capacity, or "
+        + "use swap-ins that are live and in fault zones that do not hold these partitions.";
+    Assert.assertEquals(outcomes.get(instance(0)).getMessage(), rejected);
+    Assert.assertEquals(outcomes.get(instance(1)).getMessage(), "Not written, since "
+        + instance(0) + ", the instance it replaces, was not: " + rejected);
+    Assert.assertEquals(version(instance(0)), before);
+    Assert.assertTrue(read(0).isAssignable());
+    Assert.assertFalse(read(1).isAssignable());
+  }
+
+  @Test
+  public void testBadSwapInRequests() {
+    InstanceOperationMaintenanceHandler handler = handler(SAFE);
+    List<String> first = Collections.singletonList(instance(0));
+    InstanceConfig.InstanceOperation evacuate = operation(InstanceOperation.EVACUATE);
+    assertBadRequest(() -> handler.apply(CLUSTER, first, operation(InstanceOperation.DISABLE),
+        _expiresAt, Collections.singletonMap(instance(0), instance(1))),
+        "swapInInstances needs instanceOperation EVACUATE.");
+    assertBadRequest(() -> handler.apply(CLUSTER, first, evacuate, _expiresAt,
+        Collections.singletonMap(instance(2), instance(1))),
+        "swapInInstances names \"" + instance(2) + "\", which is not in instances.");
+    assertBadRequest(() -> handler.apply(CLUSTER, first, evacuate, _expiresAt,
+        Collections.singletonMap(instance(0), "a/b")),
+        "The swap-in of " + instance(0) + " is \"a/b\", which is not an instance name.");
+    Map<String, String> twice = new HashMap<>();
+    twice.put(instance(0), instance(2));
+    twice.put(instance(1), instance(2));
+    assertBadRequest(() -> handler.apply(CLUSTER, Arrays.asList(instance(0), instance(1)),
+        evacuate, _expiresAt, twice));
+    assertBadRequest(() -> handler.apply(CLUSTER, Arrays.asList(instance(0), instance(1)),
+        evacuate, _expiresAt, Collections.singletonMap(instance(0), instance(1))),
+        "The swap-in of " + instance(0) + ", " + instance(1) + ", is also in instances. Each "
+            + "swap-in replaces one instance, and none drains in the same request.");
+  }
+
+  @Test
   public void testChecksMatchTheLegacyPath() {
     ClusterConfig config = _configAccessor.getClusterConfig(CLUSTER);
     config.setTopologyAwareEnabled(true);
@@ -1134,6 +1232,33 @@ public class TestInstanceOperationMaintenanceHandler {
       InstanceOperation operation, String... instances) {
     return handler(guardrail).apply(CLUSTER, Arrays.asList(instances), operation(operation),
         _expiresAt);
+  }
+
+  /** Evacuates instance 0 and enables {@code swapIn} with it. */
+  private Map<String, Outcome> swap(Function<Collection<String>, ValidationResult> guardrail,
+      String swapIn) {
+    return handler(guardrail).apply(CLUSTER, Collections.singletonList(instance(0)),
+        operation(InstanceOperation.EVACUATE), _expiresAt,
+        Collections.singletonMap(instance(0), swapIn));
+  }
+
+  /** Instances {@code out} and {@code in} share a logical ID, and {@code in} joined as UNKNOWN. */
+  private void shareLogicalId(int out, int in) {
+    ClusterConfig config = _configAccessor.getClusterConfig(CLUSTER);
+    config.setTopologyAwareEnabled(true);
+    config.setTopology("/zone/host");
+    config.setFaultZoneType("zone");
+    _configAccessor.setClusterConfig(CLUSTER, config);
+    for (int i : new int[] {out, in}) {
+      InstanceConfig instance = read(i);
+      instance.setDomain("zone=z" + i + ",host=shared");
+      _accessor.set(path(i), instance.getRecord(), AccessOption.PERSISTENT);
+    }
+    writeOperation(in, InstanceOperation.UNKNOWN, InstanceOperationSource.USER);
+  }
+
+  private long mzxid(int i) {
+    return _accessor.getStat(path(i), AccessOption.PERSISTENT).getMzxid();
   }
 
   private Map<String, Outcome> marker(long expiresAt, String... instances) {

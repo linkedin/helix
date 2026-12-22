@@ -1359,7 +1359,7 @@ public class TestInstancesAccessor extends AbstractTestClass {
       Assert.assertEquals(postBadInstanceOperationMaintenance(cluster,
           toSecond + expiresAt + ",\"expiresAtMilis\":" + expiresAt + "}"),
           "Unknown field \"expiresAtMilis\". The fields are instances, instanceOperation, "
-              + "instanceOperationSource, reason, expiresAtMillis.");
+              + "instanceOperationSource, reason, expiresAtMillis, swapInInstances.");
       Assert.assertEquals(postBadInstanceOperationMaintenance(cluster,
           toSecond + expiresAt + ",\"reason\":\"drain\"}"), "instanceOperationSource and reason "
           + "are recorded with an operation, so they need instanceOperation.");
@@ -1398,6 +1398,75 @@ public class TestInstancesAccessor extends AbstractTestClass {
       Assert.assertTrue(blocked.isAssignable());
       Assert.assertEquals(blocked.getInstanceOperationMaintenanceUntilMs(),
           InstanceConfig.INSTANCE_OPERATION_MAINTENANCE_NOT_SET);
+    } finally {
+      deleteTestCluster(cluster);
+    }
+    System.out.println("End test :" + TestHelper.getTestMethodName());
+  }
+
+  /**
+   * A swap-in enabled in the same commit as an EVACUATE adds its capacity to the guardrail's
+   * what-if. Three instances host three replicas of every partition, so draining one fits only on
+   * the swap-in.
+   */
+  @Test
+  public void testInstanceOperationMaintenanceSwapIn() throws Exception {
+    System.out.println("Start test :" + TestHelper.getTestMethodName());
+    String cluster = "TestInstanceOperationMaintenanceSwapInCluster";
+    try {
+      _gSetupTool.addCluster(cluster, true);
+      ClusterConfig clusterConfig = _configAccessor.getClusterConfig(cluster);
+      clusterConfig.setInstanceCapacityKeys(Collections.singletonList("CU"));
+      clusterConfig.setDefaultInstanceCapacityMap(Collections.singletonMap("CU", 100));
+      clusterConfig.setDefaultPartitionWeightMap(Collections.singletonMap("CU", 1));
+      _configAccessor.setClusterConfig(cluster, clusterConfig);
+      List<String> instances = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        String instance = cluster + "_localhost_" + (13220 + i);
+        _gSetupTool.addInstanceToCluster(cluster, instance);
+        instances.add(instance);
+      }
+      String first = instances.get(0);
+      String swapIn = instances.get(3);
+      setInstanceOperation(cluster, swapIn, InstanceConstants.InstanceOperation.UNKNOWN);
+      for (String instance : instances) {
+        MockParticipantManager participant = new MockParticipantManager(ZK_ADDR, cluster, instance);
+        participant.syncStart();
+        _mockParticipantManagers.add(participant);
+      }
+      _clusterControllerManagers.add(startController(cluster));
+      String resource = "TestDB_SwapIn";
+      _gSetupTool.addResourceToCluster(cluster, resource, 3, "MasterSlave",
+          IdealState.RebalanceMode.FULL_AUTO.toString(), null);
+      IdealState idealState =
+          _gSetupTool.getClusterManagementTool().getResourceIdealState(cluster, resource);
+      idealState.setRebalancerClassName(WagedRebalancer.class.getName());
+      _gSetupTool.getClusterManagementTool().setResourceIdealState(cluster, resource, idealState);
+      _gSetupTool.rebalanceStorageCluster(cluster, resource, 3);
+      try (BestPossibleExternalViewVerifier verifier =
+          new BestPossibleExternalViewVerifier.Builder(cluster).setZkAddr(ZK_ADDR).build()) {
+        Assert.assertTrue(verifier.verifyByPolling());
+      }
+      clusterConfig = _configAccessor.getClusterConfig(cluster);
+      clusterConfig.setInstanceOperationRebalanceGuardrailEnabled(true);
+      _configAccessor.setClusterConfig(cluster, clusterConfig);
+      String evacuate = "{\"instances\":[\"" + first + "\"],\"instanceOperation\":\"EVACUATE\","
+          + "\"expiresAtMillis\":" + (System.currentTimeMillis() + 600_000L);
+
+      // Alone, the drain leaves two instances for three replicas.
+      Assert.assertEquals(postInstanceOperationMaintenance(cluster, evacuate + "}").get(first)
+          .get("status").asText(), "GUARDRAIL_REJECTED");
+      JsonNode outcomes = postInstanceOperationMaintenance(cluster,
+          evacuate + ",\"swapInInstances\":{\"" + first + "\":\"" + swapIn + "\"}}");
+      Assert.assertEquals(outcomes.get(first).get("status").asText(), "APPLIED");
+      Assert.assertEquals(outcomes.get(swapIn),
+          applied("Swap-in of " + first + ": ENABLE is now set by ADMIN.", null));
+      Assert.assertEquals(_configAccessor.getInstanceConfig(cluster, first).getInstanceOperation()
+          .getOperation(), InstanceConstants.InstanceOperation.EVACUATE);
+      Assert.assertTrue(_configAccessor.getInstanceConfig(cluster, swapIn).getInstanceEnabled());
+      Assert.assertEquals(postBadInstanceOperationMaintenance(cluster,
+          evacuate + ",\"swapInInstances\":[\"" + swapIn + "\"]}"),
+          "swapInInstances must map each instance to the name of its swap-in.");
     } finally {
       deleteTestCluster(cluster);
     }

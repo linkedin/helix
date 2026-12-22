@@ -179,12 +179,14 @@ public class AbstractHelixResource extends AbstractResource {
 
   /**
    * Whether setting {@code operation} on every instance at once passes the guardrails
-   * setInstanceOperation runs, for callers that report the verdict in their own response.
+   * setInstanceOperation runs, for callers that report the verdict in their own response. The
+   * {@code swapIns} are enabled in the same write, so their capacity counts.
    */
   protected ValidationResult validateInstanceOperation(String clusterId,
-      Collection<String> instanceNames, InstanceConstants.InstanceOperation operation) {
+      Collection<String> instanceNames, InstanceConstants.InstanceOperation operation,
+      Collection<String> swapIns) {
     GuardrailContext.Builder context = instanceOperationContext(clusterId, instanceNames,
-        operation);
+        operation).swapInInstanceNames(swapIns);
     return validateAndRecord(instanceOperationGuardrails(clusterId, context, operation),
         context.build(), false, false);
   }

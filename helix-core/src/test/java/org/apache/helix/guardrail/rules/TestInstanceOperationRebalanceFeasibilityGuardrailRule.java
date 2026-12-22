@@ -336,6 +336,53 @@ public class TestInstanceOperationRebalanceFeasibilityGuardrailRule {
         .contains("on instances instance0, instance1 reduces"), result.getViolations().toString());
   }
 
+  @DataProvider(name = "inactiveSwapIns")
+  public Object[][] inactiveSwapIns() {
+    // A new instance joins UNKNOWN; a DISABLE one is assignable but still adds no active capacity.
+    return new Object[][] {{InstanceConstants.InstanceOperation.UNKNOWN},
+        {InstanceConstants.InstanceOperation.DISABLE}};
+  }
+
+  @Test(dataProvider = "inactiveSwapIns")
+  public void testSwapInEnabledInTheSameWriteAddsItsCapacity(
+      InstanceConstants.InstanceOperation swapInOperation) {
+    // The drained replica fits only on the swap-in, which joins the pool in the same write.
+    Map<String, ResourceAssignment> full = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0",
+            ImmutableMap.of(INSTANCE, "MASTER", "instance1", "SLAVE"))));
+    Map<String, ResourceAssignment> swapped = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0",
+            ImmutableMap.of("swapIn", "MASTER", "instance1", "SLAVE"))));
+    Map<String, ResourceAssignment> shortfall = ImmutableMap.of(RESOURCE, resourceAssignment(
+        ImmutableMap.of(RESOURCE + "_0", ImmutableMap.of("instance1", "MASTER"))));
+    // As in the real what-if, only a live ENABLE instance takes replicas.
+    WagedAssignmentProvider provider =
+        (cfg, instanceConfigs, liveInstances, idealStates, resourceConfigs) -> {
+          boolean drained = instanceConfigs.stream()
+              .anyMatch(ic -> INSTANCE.equals(ic.getInstanceName()) && !ic.isAssignable());
+          boolean swappedIn = instanceConfigs.stream()
+              .anyMatch(ic -> "swapIn".equals(ic.getInstanceName()) && ic.getInstanceEnabled());
+          return !drained ? full : swappedIn ? swapped : shortfall;
+        };
+    HelixDataAccessor dataAccessor = simulationAccessor();
+    InstanceConfig swapIn = instance("swapIn", swapInOperation);
+    doReturn(swapIn).when(dataAccessor).getProperty(BUILDER.instanceConfig("swapIn"));
+    doReturn(ImmutableList.of(assignableInstance(INSTANCE), assignableInstance("instance1"),
+        swapIn)).when(dataAccessor).getChildValues(BUILDER.instanceConfigs(), true);
+    doReturn(ImmutableList.of(INSTANCE, "instance1", "swapIn")).when(dataAccessor)
+        .getChildNames(BUILDER.liveInstances());
+
+    Assert.assertFalse(rule.validate(context(dataAccessor,
+        InstanceConstants.InstanceOperation.EVACUATE, provider)).isFeasible());
+    Assert.assertTrue(rule.validate(GuardrailContext.newBuilder(CLUSTER)
+        .dataAccessor(dataAccessor)
+        .instanceName(INSTANCE)
+        .proposedInstanceOperation(InstanceConstants.InstanceOperation.EVACUATE)
+        .wagedAssignmentProvider(provider)
+        .swapInInstanceNames(ImmutableList.of("swapIn"))
+        .build()).isFeasible());
+  }
+
   @Test
   public void testBatchDrainsOnlyLiveEnabledTargets() {
     // instance0 is live and ENABLE; instance3 is down. Only instance0 is drained in the what-if, so

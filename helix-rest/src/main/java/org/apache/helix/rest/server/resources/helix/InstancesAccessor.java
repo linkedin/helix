@@ -86,7 +86,8 @@ public class InstancesAccessor extends AbstractHelixResource {
   private final static Logger _logger = LoggerFactory.getLogger(InstancesAccessor.class);
 
   private static final List<String> MAINTENANCE_FIELDS = Arrays.asList("instances",
-      "instanceOperation", "instanceOperationSource", "reason", "expiresAtMillis");
+      "instanceOperation", "instanceOperationSource", "reason", "expiresAtMillis",
+      "swapInInstances");
 
   public enum InstancesProperties {
     instances,
@@ -677,6 +678,15 @@ public class InstancesAccessor extends AbstractHelixResource {
    *   "instanceOperationSource": "AUTOMATION", "reason": "...", "expiresAtMillis": 1776385800000 }
    * }</pre>
    *
+   * <p>{@code swapInInstances} replaces instances: with EVACUATE, it maps an instance in
+   * {@code instances} to the swap-in enabled in the same commit, so the drain never runs without
+   * the swap-in's capacity and the guardrail counts it. The two are written together or not at
+   * all: the half that fails reports why, and the other reports SWAP_PAIR_NOT_APPLIED.
+   * <pre>{@code
+   * { "instances": ["h1"], "instanceOperation": "EVACUATE", "expiresAtMillis": 1776385800000,
+   *   "swapInInstances": { "h1": "h1-new" } }
+   * }</pre>
+   *
    * <p>Response (HTTP 200). The APPLIED instances were written together, with
    * {@code expiresAtMillis} while a live marker remains, and the rest were not written; an ERROR or
    * CONFLICT may leave the result unknown, and resending settles it. Each instance reports its
@@ -731,14 +741,23 @@ public class InstancesAccessor extends AbstractHelixResource {
     }
     InstanceConstants.InstanceOperation proposed =
         operation == null ? null : operation.getOperation();
+    Map<String, String> swapIns = new LinkedHashMap<>();
+    JsonNode swapInNode = node.path("swapInInstances");
+    swapInNode.fields().forEachRemaining(pair -> swapIns.put(pair.getKey(),
+        pair.getValue().isTextual() ? pair.getValue().asText() : null));
+    if (!(swapInNode.isMissingNode() || swapInNode.isObject()) || swapIns.containsValue(null)) {
+      return badRequest("swapInInstances must map each instance to the name of its swap-in.");
+    }
     Map<String, InstanceOperationMaintenanceHandler.Outcome> outcomes;
     try {
+      // The handler judges the instances that take the operation; their swap-ins join the pool.
       InstanceOperationMaintenanceHandler handler = new InstanceOperationMaintenanceHandler(
           getRealmAwareZkClient(),
-          changing -> validateInstanceOperation(clusterId, changing, proposed),
+          changing -> validateInstanceOperation(clusterId, changing, proposed, changing.stream()
+              .map(swapIns::get).filter(swapIn -> swapIn != null).collect(Collectors.toList())),
           SharedMetricRegistries.getOrCreate(getNamespace()));
       outcomes = handler.apply(clusterId, instances, operation,
-          expiresAtMillis.asLong(InstanceOperationMaintenanceHandler.DEFAULT_EXPIRY));
+          expiresAtMillis.asLong(InstanceOperationMaintenanceHandler.DEFAULT_EXPIRY), swapIns);
     } catch (InstanceOperationMaintenanceHandler.BadRequestException e) {
       return badRequest(e.getMessage());
     } catch (Exception e) {

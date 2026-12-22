@@ -20,12 +20,14 @@ package org.apache.helix.util;
  */
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -54,13 +56,10 @@ public class InstanceUtil {
 
   // Validators for instance operation transitions.
   // Return Optional.empty() for success, or Optional.of(reason) for failure.
-  private static final InstanceOperationValidator ALWAYS_ALLOWED =
-      (baseDataAccessor, configAccessor, clusterName, instanceConfig) -> Optional.empty();
+  private static final InstanceOperationValidator ALWAYS_ALLOWED = matching -> Optional.empty();
   private static final InstanceOperationValidator ALL_MATCHES_ARE_UNKNOWN =
-      (baseDataAccessor, configAccessor, clusterName, instanceConfig) -> {
-        List<InstanceConfig> matchingInstances =
-            findInstancesWithMatchingLogicalId(baseDataAccessor, configAccessor, clusterName,
-                instanceConfig);
+      matching -> {
+        List<InstanceConfig> matchingInstances = matching.get();
         if (matchingInstances.isEmpty() || matchingInstances.stream().allMatch(
             instance -> instance.getInstanceOperation().getOperation()
                 .equals(InstanceConstants.InstanceOperation.UNKNOWN))) {
@@ -71,10 +70,8 @@ public class InstanceUtil {
                 + formatMatchingInstances(matchingInstances));
       };
   private static final InstanceOperationValidator ALL_MATCHES_ARE_UNKNOWN_OR_EVACUATE =
-      (baseDataAccessor, configAccessor, clusterName, instanceConfig) -> {
-        List<InstanceConfig> matchingInstances =
-            findInstancesWithMatchingLogicalId(baseDataAccessor, configAccessor, clusterName,
-                instanceConfig);
+      matching -> {
+        List<InstanceConfig> matchingInstances = matching.get();
         if (matchingInstances.isEmpty() || matchingInstances.stream().allMatch(instance ->
             instance.getInstanceOperation().getOperation()
                 .equals(InstanceConstants.InstanceOperation.UNKNOWN)
@@ -87,10 +84,8 @@ public class InstanceUtil {
                 + formatMatchingInstances(matchingInstances));
       };
   private static final InstanceOperationValidator ANY_MATCH_ENABLE_OR_DISABLE =
-      (baseDataAccessor, configAccessor, clusterName, instanceConfig) -> {
-        List<InstanceConfig> matchingInstances =
-            findInstancesWithMatchingLogicalId(baseDataAccessor, configAccessor, clusterName,
-                instanceConfig);
+      matching -> {
+        List<InstanceConfig> matchingInstances = matching.get();
         if (!matchingInstances.isEmpty() && matchingInstances.stream().anyMatch(instance ->
             instance.getInstanceOperation().getOperation()
                 .equals(InstanceConstants.InstanceOperation.ENABLE)
@@ -151,7 +146,7 @@ public class InstanceUtil {
       InstanceConstants.InstanceOperation targetOperation) {
 
     validateInstanceOperationTransition(null, configAccessor, clusterName, instanceConfig,
-        currentOperation, targetOperation);
+        currentOperation, targetOperation, Collections.emptyMap());
   }
 
   /**
@@ -170,14 +165,30 @@ public class InstanceUtil {
       InstanceConstants.InstanceOperation targetOperation) {
 
     validateInstanceOperationTransition(baseDataAccessor, null, clusterName, instanceConfig,
-        currentOperation, targetOperation);
+        currentOperation, targetOperation, Collections.emptyMap());
+  }
+
+  /**
+   * Like {@link #validateInstanceOperationTransition(BaseDataAccessor, String, InstanceConfig,
+   * InstanceConstants.InstanceOperation, InstanceConstants.InstanceOperation)}, for a transition
+   * written together with other instances' changes: an instance that shares the logical ID is
+   * judged by its config in {@code pendingConfigs}, by instance name, when it has one there.
+   */
+  public static void validateInstanceOperationTransition(
+      BaseDataAccessor<ZNRecord> baseDataAccessor, String clusterName,
+      InstanceConfig instanceConfig, InstanceConstants.InstanceOperation currentOperation,
+      InstanceConstants.InstanceOperation targetOperation,
+      Map<String, InstanceConfig> pendingConfigs) {
+    validateInstanceOperationTransition(baseDataAccessor, null, clusterName, instanceConfig,
+        currentOperation, targetOperation, pendingConfigs);
   }
 
   private static void validateInstanceOperationTransition(
       @Nullable BaseDataAccessor<ZNRecord> baseDataAccessor,
       @Nullable ConfigAccessor configAccessor, String clusterName, InstanceConfig instanceConfig,
       InstanceConstants.InstanceOperation currentOperation,
-      InstanceConstants.InstanceOperation targetOperation) {
+      InstanceConstants.InstanceOperation targetOperation,
+      Map<String, InstanceConfig> pendingConfigs) {
     ImmutableMap<InstanceConstants.InstanceOperation, InstanceOperationValidator> transitionMap =
         VALID_INSTANCE_OPERATION_TRANSITIONS.get(currentOperation);
 
@@ -193,7 +204,10 @@ public class InstanceUtil {
 
     InstanceOperationValidator validator = transitionMap.get(targetOperation);
     Optional<String> blocker = validator != null
-        ? validator.validate(baseDataAccessor, configAccessor, clusterName, instanceConfig)
+        ? validator.validate(() -> findInstancesWithMatchingLogicalId(baseDataAccessor,
+            configAccessor, clusterName, instanceConfig).stream()
+            .map(match -> pendingConfigs.getOrDefault(match.getInstanceName(), match))
+            .collect(Collectors.toList()))
         : Optional.of("No validator found for transition");
     if (blocker.isPresent()) {
       throw new HelixException(
@@ -296,7 +310,7 @@ public class InstanceUtil {
         instanceConfig,
         instanceConfig.getInstanceOperation().getOperation(),
         instanceOperation == null ? InstanceConstants.InstanceOperation.ENABLE
-            : instanceOperation.getOperation());
+            : instanceOperation.getOperation(), Collections.emptyMap());
 
     InstanceConstants.InstanceOperation targetOperation = instanceOperation == null
         ? InstanceConstants.InstanceOperation.ENABLE : instanceOperation.getOperation();
@@ -434,7 +448,7 @@ public class InstanceUtil {
    * or Optional.of(reason) if invalid.
    */
   private interface InstanceOperationValidator {
-    Optional<String> validate(@Nullable BaseDataAccessor<ZNRecord> baseDataAccessor,
-        @Nullable ConfigAccessor configAccessor, String clusterName, InstanceConfig instanceConfig);
+    /** @param matching the other instances that share the instance's logical ID */
+    Optional<String> validate(Supplier<List<InstanceConfig>> matching);
   }
 }
