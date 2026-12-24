@@ -22,6 +22,7 @@ package org.apache.helix.controller.rebalancer.waged;
 import com.google.common.collect.ImmutableList;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,11 +30,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableMap;
+import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixManager;
 import org.apache.helix.HelixRebalanceException;
 import org.apache.helix.constants.InstanceConstants;
@@ -55,6 +58,7 @@ import org.apache.helix.controller.rebalancer.waged.model.OptimalAssignment;
 import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.Resource;
 import org.apache.helix.model.ResourceAssignment;
@@ -130,6 +134,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
   private volatile LastRun _lastRun = LastRun.CLEAN;
   // Set once a partial run has finished, so a new leader does not report its default flags as health.
   private volatile boolean _servingOutcomeKnown;
+  // Deduplicates sole-copy retention WARN logs across consecutive pipeline runs while unchanged.
+  private volatile Set<String> _lastLoggedRetainedPartitions = Collections.emptySet();
 
   private static AssignmentMetadataStore constructAssignmentStore(String metadataStoreAddrs,
       String clusterName) {
@@ -490,7 +496,8 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       return algorithm;
     }
     ClusterConfig clusterConfig = clusterData.getClusterConfig();
-    boolean enabled = clusterConfig != null && clusterConfig.isWagedInstanceTagIsolationEnabled();
+    boolean enabled = clusterConfig != null && clusterConfig.isWagedInstanceTagIsolationEnabled()
+        && !clusterConfig.isWagedBestEffortPlacementEnabled();
     long generation = monitor.configureWagedInstanceTagIsolation(enabled, resources);
     if (!enabled) {
       return algorithm;
@@ -561,6 +568,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       _servingFailureCategory.set(null);
       _servingOutcomeKnown = false;
       _lastRun = LastRun.CLEAN;
+      _lastLoggedRetainedPartitions = Collections.emptySet();
     }
   }
 
@@ -570,6 +578,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     _partialRebalanceRunner.close();
     _globalRebalanceRunner.close();
     resetIsolationReporting();
+    _lastLoggedRetainedPartitions = Collections.emptySet();
     if (_assignmentMetadataStore != null) {
       _assignmentMetadataStore.close();
     }
@@ -650,6 +659,16 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     }
     _lastRun = usedFallback ? new LastRun(failure) : LastRun.CLEAN;
 
+    long heldEvacuatingCopies = 0;
+    if (clusterData.getClusterConfig() != null
+        && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+      heldEvacuatingCopies = retainCurrentReplicas(clusterData, resourceMap, currentStateOutput,
+          newIdealStates, usedFallback);
+    }
+    if (monitor != null) {
+      monitor.setWagedEvacuatingReplicasHeldGauge(heldEvacuatingCopies);
+    }
+
     // Construct the new best possible states according to the current state and target assignment.
     // Note that the new ideal state might be an intermediate state between the current state and
     // the target assignment.
@@ -673,6 +692,162 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
     LOG.info("Finish computing new ideal states for resources: {}",
         resourceMap.keySet().toString());
     return newIdealStates;
+  }
+
+  /**
+   * The state mapper treats the list size as the replica count. Keep existing copies when
+   * placement found no host, and keep a draining copy while its replacement has no slot.
+   * Only change the lists passed to the mapper, not the saved assignment.
+   */
+  private long retainCurrentReplicas(ResourceControllerDataProvider clusterData,
+      Map<String, Resource> resourceMap, CurrentStateOutput currentStateOutput,
+      Map<String, IdealState> newIdealStates, boolean usedFallback) {
+    Set<String> serving = clusterData.getEnabledLiveInstances();
+    Set<String> evacuating = clusterData.getEvacuatingInstances();
+    Map<String, String> zones =
+        evacuating.isEmpty() ? Collections.emptyMap() : liveZones(clusterData);
+    Map<String, Long> zoneCountByTag = new HashMap<>();
+    Set<String> retainedPartitions = new TreeSet<>();
+    long held = 0;
+    for (String resourceName : resourceMap.keySet()) {
+      IdealState desired = clusterData.getIdealState(resourceName);
+      IdealState idealState = newIdealStates.get(resourceName);
+      if (desired == null || (usedFallback && idealState == null)) {
+        continue;
+      }
+      if (idealState == null) {
+        // Partial rebalance can omit a resource when none of its replicas fit.
+        idealState = new IdealState(resourceName);
+        idealState.getRecord().setSimpleFields(desired.getRecord().getSimpleFields());
+        applyUserDefinedPreferenceList(clusterData.getResourceConfig(resourceName), idealState);
+        newIdealStates.put(resourceName, idealState);
+      }
+
+      // CURRENTSTATE and an older plan can still name deleted partitions. Leave their lists
+      // absent so the normal mapper drops them. Only a configured partition can be unplaced.
+      Map<String, List<String>> lists = idealState.getPreferenceLists();
+      Set<String> partitions = desired.getPartitionSet();
+      lists.keySet().retainAll(partitions);
+      int replicas = desired.getReplicaCount(serving.size());
+      boolean draining = !evacuating.isEmpty() && !ResourceConfig.ResourceConfigConstants
+          .ANY_LIVEINSTANCE.name().equalsIgnoreCase(desired.getReplicas());
+      // Do not block a drain forever waiting for more zones than the resource can use.
+      long target = 0;
+      if (draining) {
+        long eligibleZones = zoneCountByTag.computeIfAbsent(desired.getInstanceGroupTag(), tag -> {
+          Set<String> eligible = tag == null || tag.isEmpty()
+              ? serving : clusterData.getEnabledLiveInstancesWithTag(tag);
+          return eligible.stream().filter(zones::containsKey).map(zones::get).distinct().count();
+        });
+        target = Math.min(replicas, eligibleZones);
+      }
+      Map<String, Integer> priorities =
+          clusterData.getStateModelDef(desired.getStateModelDefRef()).getStatePriorityMap();
+      for (String partition : partitions) {
+        List<String> placed = lists.computeIfAbsent(partition, key -> Collections.emptyList());
+        if (replicas <= 0 || (!placed.isEmpty() && !draining)) {
+          continue;
+        }
+        // A disabled host in the delay window stays in the list but cannot serve.
+        Set<String> covered = placed.stream().filter(serving::contains).filter(zones::containsKey)
+            .map(zones::get).collect(Collectors.toSet());
+        if (!placed.isEmpty() && covered.size() >= target) {
+          continue;
+        }
+        List<String> holders = currentHolders(resourceName, new Partition(partition),
+            currentStateOutput, clusterData.getInstanceConfigMap(), priorities);
+        if (holders.isEmpty()) {
+          continue;
+        }
+        if (placed.isEmpty()) {
+          retainedPartitions.add(resourceName + "/" + partition);
+          lists.put(partition, holders);
+        } else {
+          // Leave a same-zone handoff to the normal mapper. It waits for the replacement
+          // to serve, then drops the old copy even if another zone is still short.
+          List<String> kept = new ArrayList<>(placed);
+          for (String host : holders) {
+            if (covered.size() >= target) {
+              break;
+            }
+            if (evacuating.contains(host) && !placed.contains(host)
+                && covered.add(zones.get(host))) {
+              kept.add(host);
+            }
+          }
+          lists.put(partition, kept);
+        }
+        if (draining) {
+          held += lists.get(partition).stream().filter(evacuating::contains).count();
+        }
+      }
+    }
+    logRetainedSoleCopies(clusterData.getClusterName(), retainedPartitions);
+    return held;
+  }
+
+  private static Map<String, String> liveZones(ResourceControllerDataProvider clusterData) {
+    Map<String, String> zones = new HashMap<>();
+    for (String instance : clusterData.getLiveInstances().keySet()) {
+      InstanceConfig config = clusterData.getInstanceConfigMap().get(instance);
+      if (config == null) {
+        continue;
+      }
+      try {
+        zones.put(instance,
+            AssignableNode.computeFaultZone(clusterData.getClusterConfig(), config));
+      } catch (IllegalArgumentException e) {
+        LOG.warn("Ignoring invalid topology for {} when counting WAGED fault zones.", instance, e);
+      }
+    }
+    return zones;
+  }
+
+  protected boolean shouldLogRetainedSoleCopies() {
+    return true;
+  }
+
+  private void logRetainedSoleCopies(String clusterName, Set<String> retainedPartitions) {
+    if (!shouldLogRetainedSoleCopies()) {
+      return;
+    }
+    if (retainedPartitions.isEmpty()) {
+      _lastLoggedRetainedPartitions = Collections.emptySet();
+      return;
+    }
+    if (!retainedPartitions.equals(_lastLoggedRetainedPartitions)) {
+      _lastLoggedRetainedPartitions = Collections.unmodifiableSet(retainedPartitions);
+      List<String> sample = retainedPartitions.stream().limit(10).collect(Collectors.toList());
+      LOG.warn("Best-effort WAGED placed 0 replicas for {} partition(s) in cluster {} (retaining "
+              + "current-state sole copies; do not disable WAGED_BEST_EFFORT_PLACEMENT_ENABLED "
+              + "while unplaced; sample={}).",
+          retainedPartitions.size(), clusterName, sample);
+    } else {
+      LOG.debug("Best-effort WAGED continues retaining sole copies for {} partition(s) in "
+          + "cluster {}.", retainedPartitions.size(), clusterName);
+    }
+  }
+
+  private static List<String> currentHolders(String resourceName,
+      Partition partition, CurrentStateOutput currentStateOutput,
+      Map<String, InstanceConfig> instanceConfigMap, Map<String, Integer> statePriorityMap) {
+    return currentStateOutput.getCurrentStateMap(resourceName, partition).entrySet().stream()
+        .filter(entry -> !HelixDefinedState.DROPPED.name().equals(entry.getValue())
+            && !HelixDefinedState.ERROR.name().equals(entry.getValue())
+            && isRetainableInstance(instanceConfigMap.get(entry.getKey())))
+        .sorted(Comparator.<Map.Entry<String, String>>comparingInt(
+            entry -> statePriorityMap.getOrDefault(entry.getValue(), Integer.MAX_VALUE))
+            .thenComparing(Map.Entry::getKey))
+        .map(Map.Entry::getKey)
+        .collect(Collectors.toList());
+  }
+
+  private static boolean isRetainableInstance(InstanceConfig instanceConfig) {
+    InstanceConstants.InstanceOperation operation =
+        instanceConfig == null ? null : instanceConfig.getInstanceOperation().getOperation();
+    return operation != null
+        && operation != InstanceConstants.InstanceOperation.UNKNOWN
+        && operation != InstanceConstants.InstanceOperation.SWAP_IN;
   }
 
   public WagedRebalanceStatus getConvergenceStatus() {
@@ -829,9 +1004,14 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
           WagedRebalanceUtil.calculateAssignment(clusterModel, algorithm, Collections.emptyMap());
       // keep only the resource entries requiring changes for minActiveReplica
       assignment.keySet().retainAll(clusterModel.getAssignableReplicaMap().keySet());
-      DelayedRebalanceUtil.mergeAssignments(assignment, currentResourceAssignment);
+      // A metadata store may still reference the permanent plan. Merge into a private
+      // copy of just the resources that need temporary replicas.
+      Map<String, ResourceAssignment> overlay = new HashMap<>(currentResourceAssignment);
+      assignment.keySet().forEach(resource -> overlay.computeIfPresent(resource,
+          (name, plan) -> new ResourceAssignment(plan.getRecord())));
+      DelayedRebalanceUtil.mergeAssignments(assignment, overlay);
       overwriteClean = true;
-      return currentResourceAssignment;
+      return overlay;
     } catch (HelixRebalanceException e) {
       LOG.error("Failed to compute for delayed rebalance overwrites in cluster {}", clusterData.getClusterName());
       throw e;
@@ -1215,6 +1395,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
 
   protected boolean requireRebalanceOverwrite(ResourceControllerDataProvider clusterData,
       Map<String, ResourceAssignment> bestPossibleAssignment) {
+    boolean bestEffort = clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled();
     AtomicBoolean allMinActiveReplicaMet = new AtomicBoolean(true);
     bestPossibleAssignment.values().parallelStream().forEach((resourceAssignment -> {
       String resourceName = resourceAssignment.getResourceName();
@@ -1226,14 +1407,9 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       int minActiveReplica =
           DelayedRebalanceUtil.getMinActiveReplica(currentIdealState, numReplica);
       resourceAssignment.getMappedPartitions().parallelStream().forEach(partition -> {
-        int enabledLivePlacementCounter = 0;
-        for (String instance : resourceAssignment.getReplicaMap(partition).keySet()) {
-          if (enabledLiveInstances.contains(instance)) {
-            enabledLivePlacementCounter++;
-          }
-        }
-
-        if (enabledLivePlacementCounter < Math.min(minActiveReplica, numReplica)) {
+        Set<String> homes = resourceAssignment.getReplicaMap(partition).keySet();
+        long live = homes.stream().filter(enabledLiveInstances::contains).count();
+        if (live < Math.min(minActiveReplica, numReplica) && (!bestEffort || live < homes.size())) {
           allMinActiveReplicaMet.set(false);
         }
       });

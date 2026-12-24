@@ -311,15 +311,16 @@ public class BestPossibleStateCalcStage extends AbstractBaseStage {
     // <instanceName> : <resourceName> : <partitionName>
     Map<String, Map<String, Set<String>>> swapInInstanceAssignment = new HashMap<>();
     ClusterConfig clusterConfig = cache.getClusterConfig();
-    boolean instanceTagIsolation =
-        clusterConfig != null && clusterConfig.isWagedInstanceTagIsolationEnabled();
+    boolean allowMissingWagedResource = clusterConfig != null
+        && (clusterConfig.isWagedInstanceTagIsolationEnabled()
+            || clusterConfig.isWagedBestEffortPlacementEnabled());
     resourceMap.forEach((resourceName, resource) -> {
-      if (instanceTagIsolation
+      if (allowMissingWagedResource
           && !bestPossibleStateOutput.getResourceStatesMap().containsKey(resourceName)
           && WagedValidationUtil.isWagedEnabled(cache.getIdealState(resourceName))) {
-        // Instance tag isolation leaves a skipped resource that was never assigned out of the
-        // output. It has no replica to hand over, and must not abort the pipeline for every
-        // other clique.
+        // Instance tag isolation or best-effort placement can leave a WAGED resource out of the
+        // output. There is nothing to hand over for it, and it must not abort the pipeline for
+        // every other resource.
         return;
       }
       bestPossibleStateOutput.getResourceStatesMap().get(resourceName).getStateMap()
@@ -726,30 +727,26 @@ public class BestPossibleStateCalcStage extends AbstractBaseStage {
         .getReplicas().equals("0")) {
       // getPreferenceLists() always returns an initialized map (never null) since ZNRecord
       // initializes listFields as a TreeMap. A null result would indicate a programming error.
+      boolean bestEffortWaged = cache.getClusterConfig() != null
+          && cache.getClusterConfig().isWagedBestEffortPlacementEnabled()
+          && WagedValidationUtil.isWagedEnabled(idealState);
       Map<String, List<String>> preferenceLists = idealState.getPreferenceLists();
-      if (preferenceLists == null || preferenceLists.isEmpty()) {
-        return checkEmptyPreferenceListAllowed(idealState, resource, currentStateOutput, cache);
-      }
-      int emptyListCount = 0;
-      for (List<String> preferenceList : preferenceLists.values()) {
-        if (preferenceList.isEmpty()) {
-          emptyListCount++;
+      if (preferenceLists == null || preferenceLists.values().stream().allMatch(List::isEmpty)) {
+        if (bestEffortWaged) {
+          // An empty plan is safe if no configured partition has a copy to lose. CURRENTSTATE
+          // alone can still name removed partitions, which must be allowed to drop.
+          String name = idealState.getResourceName();
+          IdealState desired = cache.getIdealState(name);
+          if (desired != null && desired.getPartitionSet().stream().allMatch(partition ->
+              currentStateOutput.getCurrentStateMap(name, new Partition(partition)).isEmpty())) {
+            return true;
+          }
         }
-      }
-      if (emptyListCount == preferenceLists.values().size()) {
-        // All per-partition lists are empty — treat the same as map-level empty.
         return checkEmptyPreferenceListAllowed(idealState, resource, currentStateOutput, cache);
       }
-      // Some but not all per-partition lists are empty. This is expected when
-      // maxPartitionsPerInstance is explicitly configured and capacity is exhausted for some nodes.
-      // The default value of maxPartitionsPerInstance is Integer.MAX_VALUE (unconstrained), so we
-      // only treat partial empty lists as valid when it has been explicitly set to a finite value.
-      if (emptyListCount > 0 && idealState.getMaxPartitionsPerInstance() != Integer.MAX_VALUE) {
-        return true;
-      }
-      // maxPartitionsPerInstance is not configured: partial empty lists indicate an inconsistent
-      // rebalance result, reject.
-      return emptyListCount == 0;
+      // Only best effort and a finite slot cap allow a partially empty assignment.
+      return bestEffortWaged || idealState.getMaxPartitionsPerInstance() != Integer.MAX_VALUE
+          || preferenceLists.values().stream().noneMatch(List::isEmpty);
     } else {
       // For non FULL_AUTO RebalanceMode, rebalancing is not controlled by Helix
       return true;

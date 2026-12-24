@@ -368,7 +368,8 @@ public class AssignableNode implements Comparable<AssignableNode> {
    * Note the WAGED rebalancer does not require full topology tree to be created. So this logic is
    * simpler than the CRUSH based rebalancer.
    */
-  private String computeFaultZone(ClusterConfig clusterConfig, InstanceConfig instanceConfig) {
+  public static String computeFaultZone(ClusterConfig clusterConfig,
+      InstanceConfig instanceConfig) {
     LinkedHashMap<String, String> instanceTopologyMap = Topology
         .computeInstanceTopologyMap(clusterConfig, instanceConfig.getInstanceName(), instanceConfig,
             true /*earlyQuitTillFaultZone*/);

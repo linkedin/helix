@@ -240,6 +240,15 @@ public interface ClusterStatusMonitorMBean extends SensorNameProvider {
    */
   long getWagedInstanceTagIsolationShareBlocksGauge();
 
+  /**
+   * Reversible gauge: evacuating replicas best-effort WAGED keeps serving because no replacement
+   * could be placed, so their drain cannot finish, for example a swap whose new instance cannot
+   * take the old one's partitions. Back to 0 once replacements are placed or the evacuation ends.
+   * Alert on {@code > 0 for Xm}.
+   * @return the number of evacuating replicas held in the latest WAGED run.
+   */
+  long getWagedEvacuatingReplicasHeldGauge();
+
   // ---- WAGED hard-constraint failure sub-breakdown (subset of WagedFailureNoCandidateNodeCounter) ----
   // When a partition cannot find any eligible node, every hard constraint that rejected at least
   // one candidate gets its counter incremented once for that partition. These sub-dimensions let

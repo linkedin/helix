@@ -48,6 +48,15 @@ public class PartitionMovementConstraint extends AbstractPartitionMovementConstr
       // baseline assignment should be used instead.
       return calculateAssignmentScore(logicalId, state, baselineAssignment);
     }
-    return calculateAssignmentScore(logicalId, state, bestPossibleAssignment);
+    double score = calculateAssignmentScore(logicalId, state, bestPossibleAssignment);
+    // Best-effort placement can shrink BestPossible below Baseline, for example after an outage
+    // past the rebalance delay. Score a Baseline-only home at half weight, so a returning replica
+    // can reclaim its old host even when EVENNESS is 0, but never outscores a replacement already
+    // in BestPossible in the same state.
+    if (score == MIN_SCORE && clusterContext.isBestEffortPlacementEnabled()
+        && bestPossibleAssignment.size() < baselineAssignment.size()) {
+      return 0.5 * calculateAssignmentScore(logicalId, state, baselineAssignment);
+    }
+    return score;
   }
 }

@@ -149,7 +149,10 @@ class GlobalRebalanceRunner implements AutoCloseable {
     Set<String> allAssignableInstances = clusterData.getAssignableInstances();
 
     if (clusterChanges.keySet().stream().anyMatch(GLOBAL_REBALANCE_REQUIRED_CHANGE_TYPES::contains)) {
-      final boolean waitForGlobalRebalance = !_asyncGlobalRebalanceEnabled;
+      // Direct callers can request async without going through ClusterConfig. Best effort
+      // must publish the new baseline before partial decides which replicas it can place.
+      final boolean runAsync = _asyncGlobalRebalanceEnabled
+          && !clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled();
       _lastAsyncFailure.set(null);
       final String clusterName = clusterData.getClusterName();
       // Calculate the Baseline assignment for global rebalance.
@@ -158,11 +161,8 @@ class GlobalRebalanceRunner implements AutoCloseable {
         final String originalThreadName = currentThread.getName();
         currentThread.setName(GLOBAL_REBALANCE_THREAD_NAME_PREFIX + clusterName);
         try {
-          // If the synchronous thread does not wait for the baseline to be calculated, the synchronous thread should
-          // be triggered again after baseline is finished.
-          // Set shouldTriggerMainPipeline to be !waitForGlobalRebalance
           doGlobalRebalance(clusterData, resourceMap, allAssignableInstances, algorithm,
-              currentStateOutput, !waitForGlobalRebalance, clusterChanges);
+              currentStateOutput, runAsync, clusterChanges);
         } catch (HelixRebalanceException e) {
           // Capture the original exception so the synchronous caller can preserve the
           // FailureCategory when re-throwing. The Type is intentionally NOT preserved on the
@@ -171,7 +171,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
           // Light the reversible baseline gauge in both modes -- the gauge reflects baseline health
           // independent of whether the failure also propagates synchronously.
           _baselineComputeStatusReporter.accept(false);
-          if (_asyncGlobalRebalanceEnabled) {
+          if (runAsync) {
             // Async mode: synchronous caller will not see this exception. Tick the aggregate
             // RebalanceFailureCounter plus the per-FailureCategory counters on both MBeans via
             // the injected (counter-only, baseline-scoped) reporter.
@@ -188,7 +188,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
         return true;
       });
       _lastBaseline = result;
-      if (waitForGlobalRebalance) {
+      if (!runAsync) {
         try {
           if (!result.get()) {
             // Preserve the original FailureCategory for downstream attribution, but
@@ -207,7 +207,8 @@ class GlobalRebalanceRunner implements AutoCloseable {
               HelixRebalanceException.FailureCategory.ASYNC_EXECUTION, e);
         }
       }
-    } else if (clusterData.getClusterConfig().isWagedInstanceTagIsolationEnabled()) {
+    } else if (clusterData.getClusterConfig().isWagedInstanceTagIsolationEnabled()
+        && !clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
       Future<Boolean> lastBaseline = _lastBaseline;
       Set<String> reported = _reportedIsolationRetries;
       // Only once that baseline is done, so this never overwrites a newer report, and only while
@@ -234,7 +235,8 @@ class GlobalRebalanceRunner implements AutoCloseable {
     _baselineCalcCounter.increment(1L);
     _baselineCalcLatency.startMeasuringLatency();
 
-    boolean isolationEnabled = clusterData.getClusterConfig().isWagedInstanceTagIsolationEnabled();
+    boolean isolationEnabled = clusterData.getClusterConfig().isWagedInstanceTagIsolationEnabled()
+        && !clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled();
     Set<String> previousRetries = _isolationResourcesToRetry.get();
     Set<String> inFlightRetries =
         isolationEnabled ? new HashSet<>(resourceMap.keySet()) : Collections.emptySet();

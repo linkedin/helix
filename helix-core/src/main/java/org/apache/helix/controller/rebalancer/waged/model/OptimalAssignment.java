@@ -69,6 +69,13 @@ public class OptimalAssignment {
         resourceAssignment.addReplicaMap(partition, partitionStateMap);
       }
     }
+    if (clusterModel.getContext().isBestEffortPlacementEnabled()) {
+      // Keep a resource that placed no replica in the output, since callers read a missing one
+      // as skipped. Isolation, the only source of skipped resources, is off in best effort.
+      for (String resourceName : clusterModel.getAssignableReplicaMap().keySet()) {
+        assignmentMap.computeIfAbsent(resourceName, ResourceAssignment::new);
+      }
+    }
     _optimalAssignment = assignmentMap;
   }
 

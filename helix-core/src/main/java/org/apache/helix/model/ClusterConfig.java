@@ -161,7 +161,7 @@ public class ClusterConfig extends HelixProperty {
     // For more details, please refer to
     // https://github.com/apache/helix/wiki/Weight-aware-Globally-Evenly-distributed-Rebalancer#rebalance-coordinator
     //
-    // Default to be true.
+    // Default true. WAGED_BEST_EFFORT_PLACEMENT_ENABLED always takes precedence.
     GLOBAL_REBALANCE_ASYNC_MODE,
 
     /**
@@ -217,6 +217,17 @@ public class ClusterConfig extends HelixProperty {
      * Default to be false, which gives the all-or-nothing global behavior.
      */
     WAGED_INSTANCE_TAG_ISOLATION_ENABLED,
+
+    /**
+     * When enabled, WAGED places what fits within each rebalance scope instead of failing the
+     * whole rebalance on a capacity deficit or a replica with no candidate node. Global runs
+     * synchronously even if {@link #GLOBAL_REBALANCE_ASYNC_MODE} is true. Partial keeps its
+     * normal timing and only places replicas represented in the baseline.
+     * Do not disable this flag or run older Helix controllers while any partition
+     * is unplaced. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}.
+     * Default false.
+     */
+    WAGED_BEST_EFFORT_PLACEMENT_ENABLED,
 
     // The target size of task thread pools for each participant. If participants specify their
     // individual pool sizes in their InstanceConfig's, this value will NOT be used; if participants
@@ -295,6 +306,7 @@ public class ClusterConfig extends HelixProperty {
   private final static int MIN_REBALANCE_PREFERENCE = 0;
   public final static boolean DEFAULT_GLOBAL_REBALANCE_ASYNC_MODE_ENABLED = true;
   public final static boolean DEFAULT_WAGED_INSTANCE_TAG_ISOLATION_ENABLED = false;
+  public final static boolean DEFAULT_WAGED_BEST_EFFORT_PLACEMENT_ENABLED = false;
   public final static boolean DEFAULT_PARTIAL_REBALANCE_ASYNC_MODE_ENABLED = true;
   private static final int GLOBAL_TARGET_TASK_THREAD_POOL_SIZE_NOT_SET = -1;
   private final static int DEFAULT_VIEW_CLUSTER_REFRESH_PERIOD = 30;
@@ -1404,8 +1416,9 @@ public class ClusterConfig extends HelixProperty {
   }
 
   public boolean isGlobalRebalanceAsyncModeEnabled() {
-    return _record.getBooleanField(ClusterConfigProperty.GLOBAL_REBALANCE_ASYNC_MODE.name(),
-        DEFAULT_GLOBAL_REBALANCE_ASYNC_MODE_ENABLED);
+    return !isWagedBestEffortPlacementEnabled()
+        && _record.getBooleanField(ClusterConfigProperty.GLOBAL_REBALANCE_ASYNC_MODE.name(),
+            DEFAULT_GLOBAL_REBALANCE_ASYNC_MODE_ENABLED);
   }
 
   /**
@@ -1427,6 +1440,20 @@ public class ClusterConfig extends HelixProperty {
     return _record
         .getBooleanField(ClusterConfigProperty.WAGED_INSTANCE_TAG_ISOLATION_ENABLED.name(),
             DEFAULT_WAGED_INSTANCE_TAG_ISOLATION_ENABLED);
+  }
+
+  /**
+   * Enable or disable WAGED best-effort placement.
+   * See {@link ClusterConfigProperty#WAGED_BEST_EFFORT_PLACEMENT_ENABLED}.
+   */
+  public void setWagedBestEffortPlacementEnabled(boolean enabled) {
+    _record.setBooleanField(
+        ClusterConfigProperty.WAGED_BEST_EFFORT_PLACEMENT_ENABLED.name(), enabled);
+  }
+
+  public boolean isWagedBestEffortPlacementEnabled() {
+    return _record.getBooleanField(ClusterConfigProperty.WAGED_BEST_EFFORT_PLACEMENT_ENABLED.name(),
+        DEFAULT_WAGED_BEST_EFFORT_PLACEMENT_ENABLED);
   }
 
   /**
