@@ -161,7 +161,7 @@ public class ClusterConfig extends HelixProperty {
     // For more details, please refer to
     // https://github.com/apache/helix/wiki/Weight-aware-Globally-Evenly-distributed-Rebalancer#rebalance-coordinator
     //
-    // Default to be true.
+    // Default true. WAGED_BEST_EFFORT_PLACEMENT_ENABLED always takes precedence.
     GLOBAL_REBALANCE_ASYNC_MODE,
 
     /**
@@ -219,14 +219,13 @@ public class ClusterConfig extends HelixProperty {
     WAGED_INSTANCE_TAG_ISOLATION_ENABLED,
 
     /**
-     * When enabled, WAGED places every replica that fits instead of failing the whole rebalance on
-     * a capacity deficit or a replica with no candidate node. A partition it cannot place anywhere
-     * keeps its healthy current copies, and while a partition is short a live EVACUATE instance
-     * keeps its copy until a replacement is up. Copies kept this way are not reserved in WAGED's
-     * model, so only capacity keys stop a new replica from bootstrapping on their host. The
-     * persisted BEST_POSSIBLE stays empty for an unplaced partition, so do not disable this flag
-     * or run older controllers while any partition is unplaced. Takes precedence over
-     * {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}. Default is false.
+     * When enabled, WAGED places what fits within each rebalance scope instead of failing the
+     * whole rebalance on a capacity deficit or a replica with no candidate node. Global runs
+     * synchronously even if {@link #GLOBAL_REBALANCE_ASYNC_MODE} is true. Partial keeps its
+     * normal timing and only places replicas represented in the baseline.
+     * Do not disable this flag or run older Helix controllers while any partition
+     * is unplaced. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}.
+     * Default false.
      */
     WAGED_BEST_EFFORT_PLACEMENT_ENABLED,
 
@@ -1417,8 +1416,9 @@ public class ClusterConfig extends HelixProperty {
   }
 
   public boolean isGlobalRebalanceAsyncModeEnabled() {
-    return _record.getBooleanField(ClusterConfigProperty.GLOBAL_REBALANCE_ASYNC_MODE.name(),
-        DEFAULT_GLOBAL_REBALANCE_ASYNC_MODE_ENABLED);
+    return !isWagedBestEffortPlacementEnabled()
+        && _record.getBooleanField(ClusterConfigProperty.GLOBAL_REBALANCE_ASYNC_MODE.name(),
+            DEFAULT_GLOBAL_REBALANCE_ASYNC_MODE_ENABLED);
   }
 
   /**

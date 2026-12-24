@@ -1004,9 +1004,14 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
           WagedRebalanceUtil.calculateAssignment(clusterModel, algorithm, Collections.emptyMap());
       // keep only the resource entries requiring changes for minActiveReplica
       assignment.keySet().retainAll(clusterModel.getAssignableReplicaMap().keySet());
-      DelayedRebalanceUtil.mergeAssignments(assignment, currentResourceAssignment);
+      // A metadata store may still reference the permanent plan. Merge into a private
+      // copy of just the resources that need temporary replicas.
+      Map<String, ResourceAssignment> overlay = new HashMap<>(currentResourceAssignment);
+      assignment.keySet().forEach(resource -> overlay.computeIfPresent(resource,
+          (name, plan) -> new ResourceAssignment(plan.getRecord())));
+      DelayedRebalanceUtil.mergeAssignments(assignment, overlay);
       overwriteClean = true;
-      return currentResourceAssignment;
+      return overlay;
     } catch (HelixRebalanceException e) {
       LOG.error("Failed to compute for delayed rebalance overwrites in cluster {}", clusterData.getClusterName());
       throw e;
@@ -1390,6 +1395,7 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
 
   protected boolean requireRebalanceOverwrite(ResourceControllerDataProvider clusterData,
       Map<String, ResourceAssignment> bestPossibleAssignment) {
+    boolean bestEffort = clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled();
     AtomicBoolean allMinActiveReplicaMet = new AtomicBoolean(true);
     bestPossibleAssignment.values().parallelStream().forEach((resourceAssignment -> {
       String resourceName = resourceAssignment.getResourceName();
@@ -1401,14 +1407,9 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
       int minActiveReplica =
           DelayedRebalanceUtil.getMinActiveReplica(currentIdealState, numReplica);
       resourceAssignment.getMappedPartitions().parallelStream().forEach(partition -> {
-        int enabledLivePlacementCounter = 0;
-        for (String instance : resourceAssignment.getReplicaMap(partition).keySet()) {
-          if (enabledLiveInstances.contains(instance)) {
-            enabledLivePlacementCounter++;
-          }
-        }
-
-        if (enabledLivePlacementCounter < Math.min(minActiveReplica, numReplica)) {
+        Set<String> homes = resourceAssignment.getReplicaMap(partition).keySet();
+        long live = homes.stream().filter(enabledLiveInstances::contains).count();
+        if (live < Math.min(minActiveReplica, numReplica) && (!bestEffort || live < homes.size())) {
           allMinActiveReplicaMet.set(false);
         }
       });

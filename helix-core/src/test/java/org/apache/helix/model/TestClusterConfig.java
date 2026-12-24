@@ -397,6 +397,11 @@ public class TestClusterConfig {
     Assert.assertEquals(testConfig.getRecord()
         .getBooleanField(ClusterConfig.ClusterConfigProperty.GLOBAL_REBALANCE_ASYNC_MODE.name(),
             false), true);
+
+    testConfig.setWagedBestEffortPlacementEnabled(true);
+    Assert.assertFalse(testConfig.isGlobalRebalanceAsyncModeEnabled());
+    testConfig.setWagedBestEffortPlacementEnabled(false);
+    Assert.assertTrue(testConfig.isGlobalRebalanceAsyncModeEnabled());
   }
 
   @Test

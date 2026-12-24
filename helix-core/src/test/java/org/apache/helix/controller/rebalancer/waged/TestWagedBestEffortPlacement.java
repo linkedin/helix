@@ -33,6 +33,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import com.google.common.collect.ImmutableMap;
@@ -44,7 +46,9 @@ import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil;
 import org.apache.helix.controller.rebalancer.waged.constraints.ConstraintBasedAlgorithmFactory;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterModel;
+import org.apache.helix.controller.rebalancer.waged.model.ClusterModel.RebalanceScopeType;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterModelProvider;
+import org.apache.helix.controller.rebalancer.waged.model.OptimalAssignment;
 import org.apache.helix.controller.stages.AttributeName;
 import org.apache.helix.controller.stages.BestPossibleStateCalcStage;
 import org.apache.helix.controller.stages.BestPossibleStateOutput;
@@ -68,6 +72,153 @@ import org.testng.annotations.Test;
 public class TestWagedBestEffortPlacement {
   private static final String RES = "TestResource";
   private static final String KEY = "PARTITION_COUNT";
+
+  @Test
+  public void testBestEffortCannotRunPastAFailedGlobal() throws Exception {
+    ResourceControllerDataProvider dp = clusterData(hostList("z1-a", "z2-b", "z3-c"), 1, 3, 2);
+    RebalanceAlgorithm failGlobal = model -> {
+      Assert.assertEquals(model.getRebalanceScopeType(), RebalanceScopeType.GLOBAL_BASELINE);
+      throw new HelixRebalanceException("failed baseline",
+          HelixRebalanceException.Type.FAILED_TO_CALCULATE,
+          HelixRebalanceException.FailureCategory.NO_CANDIDATE_NODE);
+    };
+    WagedRebalancer reb = new WagedRebalancer(new MockAssignmentMetadataStore(), failGlobal,
+        Optional.empty());
+    try {
+      reb.setGlobalRebalanceAsyncMode(true);
+      CurrentStateOutput current = new CurrentStateOutput();
+      reb.computeBestPossibleAssignment(dp, attachCapacity(dp, current), dp.getEnabledLiveInstances(),
+          current, failGlobal);
+      Assert.fail("Best effort must wait for the global result");
+    } catch (HelixRebalanceException failure) {
+      Assert.assertEquals(failure.getFailureCategory(),
+          HelixRebalanceException.FailureCategory.NO_CANDIDATE_NODE);
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
+  public void testOnlyGlobalExpandsAShortBaseline() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d");
+    ResourceAssignment shortPlan = assign("z1-a:ONLINE,z2-b:ONLINE");
+    Partition partition = new Partition(RES + "_0");
+    for (boolean bestEffort : new boolean[]{false, true}) {
+      ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 3, 2, bestEffort, null, 1);
+      Set<String> live = dp.getEnabledLiveInstances();
+      Assert.assertEquals(calc(dp, live, shortPlan, shortPlan).getReplicaMap(partition),
+          shortPlan.getReplicaMap(partition));
+      ResourceAssignment full = calc(dp, null, shortPlan, null);
+      Assert.assertEquals(full.getReplicaMap(partition).size(), 3);
+      Assert.assertEquals(calc(dp, live, full, shortPlan).getReplicaMap(partition).size(), 3);
+
+      // A replacement already covers the unavailable baseline host. No placement is needed.
+      ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE");
+      ResourceAssignment replacement = assign("z1-a:ONLINE,z2-b:ONLINE,z4-d:ONLINE");
+      ClusterModel partial = ClusterModelProvider.generateClusterModelForPartialRebalance(dp,
+          attachCapacity(dp, currentStates(replacement)), setOf("z1-a", "z2-b", "z4-d"),
+          Collections.singletonMap(RES, baseline), Collections.singletonMap(RES, replacement));
+      Assert.assertTrue(partial.getAssignableReplicaMap().isEmpty());
+    }
+  }
+
+  @Test
+  public void testEmergencyRepairsOnlyTheLostAssignment() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f", "z7-g");
+    ResourceAssignment plan = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE", "z4-d:ONLINE,z5-e:ONLINE");
+    Set<String> live = setOf("z1-a", "z2-b", "z4-d", "z5-e", "z6-f", "z7-g");
+    CurrentStateOutput current =
+        currentStates(assign("z1-a:ONLINE,z2-b:ONLINE", "z4-d:ONLINE,z5-e:ONLINE"));
+    for (boolean bestEffort : new boolean[]{false, true}) {
+      ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, bestEffort, live, 1);
+      ResourceAssignment after = calculateEmergency(dp, live, plan, current);
+      Partition lost = new Partition(RES + "_0");
+      Partition shortBefore = new Partition(RES + "_1");
+      Assert.assertEquals(after.getReplicaMap(lost).size(), 3);
+      Assert.assertFalse(after.getReplicaMap(lost).containsKey("z3-c"));
+      Assert.assertEquals(after.getReplicaMap(shortBefore), plan.getReplicaMap(shortBefore));
+    }
+  }
+
+  @Test
+  public void testStockScopeOrderAndTemporaryMinimum() throws Exception {
+    // P0 has two hosts inside the delay. P1 has one past it.
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f",
+        "z7-g", "z8-h", "z9-i");
+    ResourceAssignment plan = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE",
+        "z4-d:ONLINE,z5-e:ONLINE,z6-f:ONLINE");
+    Set<String> live = setOf("z1-a", "z4-d", "z5-e", "z7-g", "z8-h", "z9-i");
+    Set<String> active = new HashSet<>(live);
+    active.addAll(setOf("z2-b", "z3-c"));
+    CurrentStateOutput cs = currentStates(assign("z1-a:ONLINE", "z4-d:ONLINE,z5-e:ONLINE"));
+    Partition delayed = new Partition(RES + "_0");
+    Partition expired = new Partition(RES + "_1");
+    for (boolean bestEffort : new boolean[]{false, true}) {
+      for (boolean async : new boolean[]{false, true}) {
+        ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, bestEffort, live, 1);
+        MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+        store.persistBaseline(Collections.singletonMap(RES, plan));
+        store.persistBestPossibleAssignment(Collections.singletonMap(RES, plan));
+        RebalanceAlgorithm actual = ConstraintBasedAlgorithmFactory.getInstance(
+            dp.getClusterConfig().getGlobalRebalancePreference());
+        List<ClusterModel> calls = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch done = new CountDownLatch(4);
+        RebalanceAlgorithm observed = model -> {
+          OptimalAssignment result = actual.calculate(model);
+          calls.add(model);
+          done.countDown();
+          return result;
+        };
+        WagedRebalancer reb = new WagedRebalancer(store, observed, Optional.empty());
+        try {
+          reb.setGlobalRebalanceAsyncMode(bestEffort);
+          reb.setPartialRebalanceAsyncMode(async);
+          ResourceAssignment overlay = reb.computeBestPossibleAssignment(dp, attachCapacity(dp, cs),
+              active, cs, observed).get(RES);
+          Assert.assertTrue(done.await(10, TimeUnit.SECONDS));
+          List<RebalanceScopeType> scopes = calls.stream().map(ClusterModel::getRebalanceScopeType)
+              .collect(Collectors.toList());
+          Assert.assertEquals(scopes, Arrays.asList(RebalanceScopeType.GLOBAL_BASELINE,
+              RebalanceScopeType.EMERGENCY,
+              async ? RebalanceScopeType.DELAYED_REBALANCE_OVERWRITES : RebalanceScopeType.PARTIAL,
+              async ? RebalanceScopeType.PARTIAL : RebalanceScopeType.DELAYED_REBALANCE_OVERWRITES));
+          Assert.assertEquals(calls.get(1).getAssignableReplicaMap().get(RES).stream()
+              .map(r -> r.getPartitionName()).collect(Collectors.toList()), Arrays.asList(RES + "_1"));
+          Assert.assertEquals(calls.get(async ? 2 : 3).getAssignableReplicaMap().get(RES).stream()
+              .map(r -> r.getPartitionName()).collect(Collectors.toList()), Arrays.asList(RES + "_0"));
+          Assert.assertTrue(calls.get(async ? 3 : 2).getAssignableReplicaMap().isEmpty());
+          Assert.assertEquals(overlay.getReplicaMap(delayed).keySet().stream()
+              .filter(live::contains).count(), 2L);
+          ResourceAssignment saved = store.getBestPossibleAssignment().get(RES);
+          Assert.assertEquals(saved.getReplicaMap(delayed), plan.getReplicaMap(delayed));
+          Assert.assertEquals(saved.getReplicaMap(expired).size(), 3);
+          Assert.assertFalse(saved.getReplicaMap(expired).containsKey("z6-f"));
+        } finally {
+          reb.close();
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testDelayedOverwriteOnlyCoversRecordedHomes() throws Exception {
+    // P0 is still starting. Only P1 has a recorded home inside the delay window.
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f");
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true,
+        setOf("z1-a", "z2-b", "z3-c", "z4-d"), 1);
+    ResourceAssignment starting = assign("z1-a:ONLINE", "z2-b:ONLINE");
+    CurrentStateOutput cs = currentStates(starting);
+    Set<String> active = dp.getAssignableInstances();
+    Assert.assertEquals(calculateEmergency(dp, active, starting, cs).getRecord().getMapFields(),
+        starting.getRecord().getMapFields());
+
+    ResourceAssignment delayed = assign("z1-a:ONLINE", "z2-b:ONLINE,z5-e:ONLINE");
+    ResourceAssignment overlay = calculateEmergency(dp, active, delayed, cs);
+    Assert.assertEquals(overlay.getReplicaMap(new Partition(RES + "_0")),
+        starting.getReplicaMap(new Partition(RES + "_0")));
+    Assert.assertEquals(overlay.getReplicaMap(new Partition(RES + "_1")).keySet().stream()
+        .filter(dp.getEnabledLiveInstances()::contains).count(), 2L);
+  }
 
   @Test
   public void testColdStartTrapZeroSpareRemovalAndSkewScaleUp() throws Exception {
@@ -399,6 +550,49 @@ public class TestWagedBestEffortPlacement {
   private static IdealState anyLiveInstance(IdealState idealState) {
     idealState.setReplicas(ResourceConfig.ResourceConfigConstants.ANY_LIVEINSTANCE.name());
     return idealState;
+  }
+
+  private static Set<String> setOf(String... xs) { return new HashSet<>(Arrays.asList(xs)); }
+
+  private static CurrentStateOutput currentStates(ResourceAssignment assignment,
+      Message... pending) {
+    CurrentStateOutput cs = new CurrentStateOutput();
+    assignment.getMappedPartitions().forEach(p -> assignment.getReplicaMap(p)
+        .forEach((host, state) -> cs.setCurrentState(RES, p, host, state)));
+    for (Message message : pending) {
+      cs.setPendingMessage(RES, new Partition(message.getPartitionName()), message.getTgtName(),
+          message);
+    }
+    return cs;
+  }
+
+  private static List<InstanceConfig> hostList(String... names) {
+    return Arrays.stream(names).map(n -> buildNodeConfig(n, n.substring(0, n.indexOf('-')), 1))
+        .collect(Collectors.toList());
+  }
+
+  private static ResourceAssignment assign(String... partSpecs) {
+    ResourceAssignment ra = new ResourceAssignment(RES);
+    IntStream.range(0, partSpecs.length).forEach(i -> ra.addReplicaMap(new Partition(RES + "_" + i),
+        Arrays.stream(partSpecs[i].split(",")).collect(Collectors.toMap(
+            s -> s.substring(0, s.indexOf(':')), s -> s.substring(s.indexOf(':') + 1)))));
+    return ra;
+  }
+
+  private static ResourceAssignment calculateEmergency(ResourceControllerDataProvider dp, Set<String> active,
+      ResourceAssignment priorBestPossible, CurrentStateOutput cs) throws HelixRebalanceException {
+    CurrentStateOutput cur = cs == null ? new CurrentStateOutput() : cs;
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, priorBestPossible));
+    RebalanceAlgorithm alg =
+        ConstraintBasedAlgorithmFactory.getInstance(dp.getClusterConfig().getGlobalRebalancePreference());
+    WagedRebalancer reb = new WagedRebalancer(store, alg, Optional.empty());
+    reb.setPartialRebalanceAsyncMode(true);
+    try {
+      return reb.emergencyRebalance(dp, attachCapacity(dp, cur), active, cur, alg).get(RES);
+    } finally {
+      reb.close();
+    }
   }
 
   private static void assertZoneEditTieBreakOutcome() throws Exception {
