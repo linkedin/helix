@@ -223,6 +223,9 @@ public class ClusterConfig extends HelixProperty {
      * whole rebalance on a capacity deficit or a replica with no candidate node. Global runs
      * synchronously even if {@link #GLOBAL_REBALANCE_ASYNC_MODE} is true. Partial keeps its
      * normal timing and only places replicas represented in the baseline.
+     * A short plan protects existing copies in the outgoing preference list, including a live
+     * EVACUATE copy waiting for a replacement. On single-slot hosts an unsent placement may
+     * wait for the next partial result if the available slots or baseline changed.
      * Do not disable this flag or run older Helix controllers while any partition
      * is unplaced. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}.
      * Default false.

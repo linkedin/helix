@@ -29,9 +29,12 @@ import java.util.Set;
 
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.constraint.MonitoredAbnormalResolver;
+import org.apache.helix.controller.rebalancer.util.WagedValidationUtil;
+import org.apache.helix.controller.rebalancer.waged.model.AssignableNode;
 import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.Message;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.StateModelDefinition;
@@ -209,11 +212,49 @@ public class MaintenanceRebalancer extends SemiAutoRebalancer<ResourceController
               currentStateOutput, liveInstances, disabledInstancesForPartition)) {
         instancesToKeepOffline = disabledInstancesForPartition;
       }
+      if (clusterConfig != null && clusterConfig.isWagedBestEffortPlacementEnabled()
+          && clusterConfig.isTopologyAwareEnabled() && WagedValidationUtil.isWagedEnabled(idealState)
+          && preferenceList != null && currentStates.containsValue(stateModelDef.getInitialState())) {
+        instancesToKeepOffline = holdConflictingReturns(cache, stateModelDef, preferenceList,
+            currentStates, currentStateOutput.getPendingStateMap(idealState.getResourceName(), partition),
+            instancesToKeepOffline);
+      }
     }
     // Reuse disabled-replica mapping so drained replicas do not consume active-state slots.
     return super.computeBestPossibleStateForPartition(liveInstances, stateModelDef, preferenceList,
         currentStateOutput, instancesToKeepOffline, idealState, clusterConfig, partition,
         monitoredResolver, cache);
+  }
+
+  // Maintenance bypasses WAGED. A temporary MIN copy and its original can both
+  // report OFFLINE in the same zone. Preserve serving and pending copies first.
+  private static Set<String> holdConflictingReturns(ResourceControllerDataProvider cache,
+      StateModelDefinition model, List<String> preference, Map<String, String> current,
+      Map<String, String> pending, Set<String> disabled) {
+    Set<String> held = new HashSet<>(disabled);
+    Set<String> occupied = new HashSet<>();
+    Map<String, InstanceConfig> configs = cache.getInstanceConfigMap();
+    String initial = model.getInitialState();
+    Set<String> committed = new HashSet<>(current.keySet());
+    committed.removeIf(host -> !model.isUpwardStateTransition(initial, current.get(host)));
+    pending.forEach((host, state) -> {
+      if (model.isUpwardStateTransition(initial, state)) {
+        committed.add(host);
+      }
+    });
+    for (String host : committed) {
+      if (configs.containsKey(host)) {
+        occupied.add(AssignableNode.computeFaultZone(cache.getClusterConfig(), configs.get(host)));
+      }
+    }
+    for (String host : preference) {
+      if (initial.equals(current.get(host)) && !committed.contains(host) && !held.contains(host)
+          && (!configs.containsKey(host)
+              || !occupied.add(AssignableNode.computeFaultZone(cache.getClusterConfig(), configs.get(host))))) {
+        held.add(host);
+      }
+    }
+    return held;
   }
 
   private boolean hasEnoughReplicaHolders(ResourceControllerDataProvider cache,

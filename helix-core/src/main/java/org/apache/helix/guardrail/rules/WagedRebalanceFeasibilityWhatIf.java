@@ -249,14 +249,16 @@ final class WagedRebalanceFeasibilityWhatIf {
     }
 
     // Flag only partitions that lose placeable replicas as a result of the mutation.
-    // With tag isolation on, a clique that cannot be placed keeps its old assignment, which can
-    // still name the instance this change takes away. So count only replicas on instances the
-    // resource can use. A new assignment only uses such instances anyway.
-    boolean instanceTagIsolation = simulationClusterConfig.isWagedInstanceTagIsolationEnabled();
+    // With tag isolation or best-effort placement on, WAGED can keep a replica it cannot re-place
+    // on the instance this change takes away, as an old assignment, a retained sole copy or a held
+    // evacuating copy. So count only replicas on instances the resource can use. A fresh placement
+    // only uses such instances, so the filter changes nothing for it.
+    boolean checkUsable = simulationClusterConfig.isWagedInstanceTagIsolationEnabled()
+        || simulationClusterConfig.isWagedBestEffortPlacementEnabled();
     Map<String, InstanceConfig> baselineConfigByName = null;
     Map<String, InstanceConfig> candidateConfigByName = null;
     Map<String, IdealState> idealStateByName = null;
-    if (instanceTagIsolation) {
+    if (checkUsable) {
       baselineConfigByName = indexByInstanceName(baselineInstanceConfigs);
       candidateConfigByName = indexByInstanceName(candidateInstanceConfigs);
       idealStateByName = new HashMap<>();
@@ -275,7 +277,7 @@ final class WagedRebalanceFeasibilityWhatIf {
       }
       ResourceAssignment candidateAssignment = candidate.get(resourceName);
       String groupTag = null;
-      if (instanceTagIsolation) {
+      if (checkUsable) {
         // The ideal state owns the placement tag, as for WAGED itself. WAGED treats an empty tag
         // as no tag, so the resource can use every instance.
         IdealState idealState = idealStateByName.get(resourceName);
@@ -286,7 +288,7 @@ final class WagedRebalanceFeasibilityWhatIf {
       for (Partition partition : partitions) {
         int baselineReplicas;
         int candidateReplicas;
-        if (instanceTagIsolation) {
+        if (checkUsable) {
           baselineReplicas = countUsableReplicas(baselineAssignment.getReplicaMap(partition),
               baselineConfigByName, groupTag);
           candidateReplicas = candidateAssignment == null ? 0
@@ -432,11 +434,12 @@ final class WagedRebalanceFeasibilityWhatIf {
     ClusterConfig simulationClusterConfig =
         new ClusterConfig(new ZNRecord(clusterConfig.getRecord()));
     simulationClusterConfig.setDelayRebalaceEnabled(false);
-    // Simulate all or nothing, as without instance tag isolation. With isolation on, WAGED keeps a
-    // resource it cannot place on its previous assignment instead of failing, and the checks below
-    // would read that as placed. While another clique already fails, the baseline fails too and the
-    // edit is certified, as when WAGED cannot compute the cluster without isolation.
+    // Simulate all or nothing. With instance tag isolation or best-effort placement on, WAGED keeps
+    // or shortens what it cannot place instead of failing, and the checks below could pass an edit
+    // WAGED cannot fully place. While the cluster already cannot place everything, the baseline
+    // fails too and the edit is certified.
     simulationClusterConfig.setWagedInstanceTagIsolationEnabled(false);
+    simulationClusterConfig.setWagedBestEffortPlacementEnabled(false);
 
     String subject = "the proposed ideal-state edit to resource " + targetResource;
 

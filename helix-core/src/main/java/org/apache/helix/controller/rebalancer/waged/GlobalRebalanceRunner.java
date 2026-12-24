@@ -283,7 +283,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
     Map<String, ResourceAssignment> currentBaseline =
         _assignmentManager.getBaselineAssignment(_assignmentMetadataStore, currentStateOutput, resourceMap.keySet());
     ClusterModel clusterModel = generateBaselineModel(clusterData, resourceMap,
-        allAssignableInstances, clusterChanges, currentBaseline);
+        allAssignableInstances, clusterChanges, currentBaseline, currentStateOutput);
     int evaluatedReplicas = 0;
     if (isolationEnabled) {
       evaluatedReplicas = countReplicas(clusterModel);
@@ -309,7 +309,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
         try {
           ClusterModel narrowerModel = generateBaselineModel(clusterData, resourceMap,
               allAssignableInstances, withRetries(requestedChanges, settledRetries),
-              currentBaseline);
+              currentBaseline, currentStateOutput);
           if (countReplicas(narrowerModel) < evaluatedReplicas && !Collections.disjoint(
               narrowerModel.getAssignableReplicaMap().keySet(), nextRetries)) {
             nextRetries.clear();
@@ -332,7 +332,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
       // the requested changes alone and retry those resources in the next baseline. That only
       // helps if the retries widened what was calculated.
       ClusterModel requestedModel = generateBaselineModel(clusterData, resourceMap,
-          allAssignableInstances, requestedChanges, currentBaseline);
+          allAssignableInstances, requestedChanges, currentBaseline, currentStateOutput);
       if (countReplicas(requestedModel) == evaluatedReplicas) {
         throw ex;
       }
@@ -378,15 +378,20 @@ class GlobalRebalanceRunner implements AutoCloseable {
   private static ClusterModel generateBaselineModel(ResourceControllerDataProvider clusterData,
       Map<String, Resource> resourceMap, Set<String> allAssignableInstances,
       Map<HelixConstants.ChangeType, Set<String>> clusterChanges,
-      Map<String, ResourceAssignment> currentBaseline) throws HelixRebalanceException {
+      Map<String, ResourceAssignment> currentBaseline, CurrentStateOutput currentStateOutput)
+      throws HelixRebalanceException {
+    ClusterModel clusterModel;
     try {
-      return ClusterModelProvider.generateClusterModelForBaseline(clusterData, resourceMap,
+      clusterModel = ClusterModelProvider.generateClusterModelForBaseline(clusterData, resourceMap,
           allAssignableInstances, clusterChanges, currentBaseline);
     } catch (Exception ex) {
       throw new HelixRebalanceException("Failed to generate cluster model for global rebalance.",
           HelixRebalanceException.Type.INVALID_CLUSTER_STATUS,
           HelixRebalanceException.FailureCategory.INVALID_CLUSTER_CONFIG, ex);
     }
+    ClusterModelProvider.attachCurrentStateHoldings(clusterModel, clusterData, resourceMap,
+        currentStateOutput);
+    return clusterModel;
   }
 
   private static Map<HelixConstants.ChangeType, Set<String>> withRetries(

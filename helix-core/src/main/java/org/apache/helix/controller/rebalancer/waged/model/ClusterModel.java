@@ -40,14 +40,13 @@ public class ClusterModel {
    * executors).
    */
   public enum RebalanceScopeType {
-    // Cover the difference between the current assignment and the Baseline assignment only.
+    // Reconcile BEST_POSSIBLE within the baseline's replica count for each state.
     PARTIAL,
-    // Cover all replicas that need relocation based on the cluster changes.
+    // Compute BASELINE for replicas affected by cluster changes.
     GLOBAL_BASELINE,
-    // Cover only replicas that are assigned to downed instances.
+    // Replace only recorded assignments whose hosts are no longer active.
     EMERGENCY,
-    // A temporary overwrite for partition replicas on a downed instance still within the delayed
-    // window but missing minActiveReplicas.
+    // Temporarily cover the live MIN gap during the delay. Never update either saved plan.
     DELAYED_REBALANCE_OVERWRITES
   }
 
@@ -60,6 +59,7 @@ public class ClusterModel {
   private final Map<String, AssignableNode> _assignableNodeMap;
   private final Set<String> _assignableNodeLogicalIds;
   private final Map<String, Set<String>> _assignableLogicalIdsByInstanceTag;
+  private final Map<String, Set<AssignableNode>> _nodesByFaultZone;
   // The rebalance scope that produced this model. Used to route per-run reversible metrics to a
   // single owning phase. Never null.
   private final RebalanceScopeType _rebalanceScopeType;
@@ -92,13 +92,17 @@ public class ClusterModel {
         assignableNodes.parallelStream().map(AssignableNode::getLogicalId)
             .collect(Collectors.toSet());
 
-    // Index all the instances by their instance tags
+    // Index all the instances by their instance tags and fault zones
     _assignableLogicalIdsByInstanceTag = new HashMap<>();
+    _nodesByFaultZone = new HashMap<>();
     assignableNodes.forEach(node -> {
       node.getInstanceTags().forEach(tag -> {
         _assignableLogicalIdsByInstanceTag.computeIfAbsent(tag, key -> new HashSet<>())
             .add(node.getLogicalId());
       });
+      if (node.hasFaultZone()) {
+        _nodesByFaultZone.computeIfAbsent(node.getFaultZone(), key -> new HashSet<>()).add(node);
+      }
     });
   }
 
@@ -172,6 +176,43 @@ public class ClusterModel {
 
     node.release(replica);
     _clusterContext.removePartitionFromFaultZone(node.getFaultZone(), resourceName, partitionName);
+  }
+
+  /**
+   * Assigns this replica object to {@code node}, for single-hop relocation. Adds the fault zone
+   * marker only if the zone lacks it, since release keeps it while another node in the zone
+   * holds the partition.
+   */
+  public void assign(AssignableNode node, AssignableReplica replica) {
+    locateAssignableNode(node.getInstanceName());
+    node.assign(replica);
+    if (node.hasFaultZone() && !_clusterContext
+        .getPartitionsForResourceAndFaultZone(replica.getResourceName(), node.getFaultZone())
+        .contains(replica.getPartitionName())) {
+      _clusterContext.addPartitionToFaultZone(node.getFaultZone(), replica.getResourceName(),
+          replica.getPartitionName());
+    }
+  }
+
+  /**
+   * Release the replica but keep the zone marker if another node there holds the partition.
+   */
+  public void release(AssignableNode node, AssignableReplica replica) {
+    locateAssignableNode(node.getInstanceName());
+    node.release(replica);
+    if (node.hasFaultZone() && !zoneStillHoldsPartition(node.getFaultZone(),
+        replica.getResourceName(), replica.getPartitionName())) {
+      _clusterContext.removePartitionFromFaultZone(node.getFaultZone(), replica.getResourceName(),
+          replica.getPartitionName());
+    }
+  }
+
+  private boolean zoneStillHoldsPartition(String zoneName, String resourceName,
+      String partitionName) {
+    Set<AssignableNode> zoneNodes = _nodesByFaultZone.get(zoneName);
+    return zoneNodes != null && zoneNodes.size() > 1 && zoneNodes.stream()
+        .anyMatch(peerNode -> peerNode.getAssignedPartitionsByResource(resourceName)
+            .contains(partitionName));
   }
 
   private AssignableNode locateAssignableNode(String instanceName) {
