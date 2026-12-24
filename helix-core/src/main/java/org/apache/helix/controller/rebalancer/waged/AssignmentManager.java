@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
@@ -33,12 +34,17 @@ import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixRebalanceException;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
+import org.apache.helix.controller.rebalancer.util.WagedRebalanceUtil;
+import org.apache.helix.controller.rebalancer.util.WagedValidationUtil;
 import org.apache.helix.controller.rebalancer.waged.model.AssignableNode;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterContext;
 import org.apache.helix.controller.rebalancer.waged.model.ClusterModel;
 import org.apache.helix.controller.stages.CurrentStateOutput;
+import org.apache.helix.model.BuiltInStateModelDefinitions;
+import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ClusterTopologyConfig;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.monitoring.metrics.model.LatencyMetric;
@@ -85,6 +91,7 @@ class AssignmentManager {
       pending = store.getPendingPartial();
     }
     if (pending == null) {
+      result.values().forEach(plan -> recoverRotatedHomes(data, current, resources, plan));
       return result;
     }
     Set<String> live = data.getEnabledLiveInstances();
@@ -158,6 +165,74 @@ class AssignmentManager {
     return result;
   }
 
+  // A host can fail before the optional reset breaks a closed rotation. Recover the
+  // input to emergency from the last mapped states only if the same slots are involved
+  // and the participants corroborate those states, not the saved preference lists.
+  private static void recoverRotatedHomes(ResourceControllerDataProvider data,
+      CurrentStateOutput current, Set<String> resources, ResourceAssignment plan) {
+    ClusterConfig config = data.getClusterConfig();
+    String resource = plan.getResourceName();
+    IdealState ideal = data.getIdealState(resource);
+    boolean singleSlot = config.getMaxPartitionsPerInstance() == 1;
+    if ((!config.isPersistBestPossibleAssignment() && !config.isPersistIntermediateAssignment())
+        || ideal == null || !ideal.isEnabled()
+        || (!singleSlot && ideal.getMaxPartitionsPerInstance() != 1)
+        || !BuiltInStateModelDefinitions.OnlineOffline.name().equals(ideal.getStateModelDefRef())
+        || plan.getRecord().getMapFields().equals(ideal.getRecord().getMapFields())
+        || config.getGlobalRebalancePreference().getOrDefault(
+            ClusterConfig.GlobalRebalancePreferenceKey.FORCE_BASELINE_CONVERGE, 0) > 0) {
+      return;
+    }
+    boolean recovering = false;
+    boolean conflict = false;
+    Set<String> disabled = data.getDisabledInstances();
+    Set<String> planned = new HashSet<>();
+    Set<String> published = new HashSet<>();
+    Set<String> unreported = new HashSet<>();
+    for (Partition part : plan.getMappedPartitions()) {
+      String name = part.getPartitionName();
+      Map<String, String> targets = plan.getReplicaMap(part);
+      Map<String, String> last = ideal.getInstanceStateMap(name);
+      if (targets.equals(last)) {
+        continue;
+      }
+      Map<String, String> reported = current.getCurrentStateMap(resource, part);
+      if (last == null || last.size() != targets.size() || plan.getRecord().getListField(name) != null
+          || !current.getPendingMessageMap(resource, part).isEmpty()
+          || !last.keySet().containsAll(reported.keySet())
+          || !targets.values().stream().allMatch("ONLINE"::equals)
+          || !last.values().stream().allMatch("ONLINE"::equals)) {
+        return;
+      }
+      planned.addAll(targets.keySet());
+      Set<String> zones = new HashSet<>();
+      for (String host : last.keySet()) {
+        InstanceConfig instance = data.getAssignableInstanceConfigMap().get(host);
+        String state = reported.get(host);
+        if (instance == null || !published.add(host)
+            || (state != null && !"ONLINE".equals(state) && !"OFFLINE".equals(state))
+            || (config.isTopologyAwareEnabled()
+                && !zones.add(AssignableNode.computeFaultZone(config, instance)))
+            || (!disabled.contains(host) && !canKeep(data, ideal, name, host))) {
+          return;
+        }
+        if (state == null) {
+          unreported.add(host);
+        }
+        if (!targets.containsKey(host)) {
+          conflict |= state != null;
+          recovering |= disabled.contains(host) || !"ONLINE".equals(state);
+        }
+      }
+    }
+    if (recovering && conflict && planned.equals(published)
+        && Collections.disjoint(unreported, occupiedSlots(current,
+            singleSlot ? resources : Collections.singleton(resource)))) {
+      plan.getRecord().getMapFields().replaceAll(
+          (name, ignored) -> new HashMap<>(ideal.getInstanceStateMap(name)));
+    }
+  }
+
   private static Set<String> occupiedSlots(CurrentStateOutput current, Set<String> resources) {
     Set<String> busy = new HashSet<>();
     for (String resource : resources) {
@@ -165,6 +240,118 @@ class AssignmentManager {
       current.getPendingMessageMap(resource).values().forEach(messages -> busy.addAll(messages.keySet()));
     }
     return busy;
+  }
+
+  // A stale plan can claim an empty spare while another host still serves the copy.
+  // Withdraw unsent claims only. Partial owns filling the gaps within the baseline.
+  static void discardStaleMoves(AssignmentMetadataStore store, ResourceControllerDataProvider data,
+      CurrentStateOutput current, Map<String, ResourceAssignment> assignments) {
+    ClusterConfig config = data.getClusterConfig();
+    if (store == null || !config.isWagedBestEffortPlacementEnabled()
+        || config.getGlobalRebalancePreference().getOrDefault(
+            ClusterConfig.GlobalRebalancePreferenceKey.FORCE_BASELINE_CONVERGE, 0) > 0) {
+      return;
+    }
+    boolean persisted = config.isPersistBestPossibleAssignment()
+        || config.isPersistIntermediateAssignment();
+    boolean clusterLimit = config.getMaxPartitionsPerInstance() == 1;
+    Set<String> occupied = null;
+    Set<String> live = data.getEnabledLiveInstances();
+    Map<String, InstanceConfig> instances = data.getInstanceConfigMap();
+    for (ResourceAssignment plan : assignments.values()) {
+      String resource = plan.getResourceName();
+      IdealState ideal = data.getIdealState(resource);
+      ResourceAssignment baseline = store.getCachedBaseline(resource);
+      if (baseline == null
+          || !BuiltInStateModelDefinitions.OnlineOffline.name().equals(ideal.getStateModelDefRef())
+          || (!clusterLimit && ideal.getMaxPartitionsPerInstance() != 1)) {
+        continue;
+      }
+      if (!clusterLimit) {
+        occupied = null;
+      }
+      Set<String> disputed = new HashSet<>();
+      for (Partition part : current.getCurrentStateMap(resource).keySet()) {
+        String name = part.getPartitionName();
+        Map<String, String> targets = plan.getReplicaMap(part);
+        Map<String, String> reported = current.getCurrentStateMap(resource, part);
+        if (targets.keySet().containsAll(reported.keySet())
+            || !current.getPendingMessageMap(resource, part).isEmpty()) {
+          continue;
+        }
+        // A persisted preference list is WAGED output, not proof a transfer took place.
+        // Without that history only reconsider a placement already at odds with the baseline.
+        List<String> prior = persisted ? ideal.getPreferenceList(name) : null;
+        if ((prior == null || prior.isEmpty()) && targets.equals(baseline.getReplicaMap(part))) {
+          continue;
+        }
+        Set<String> unsent = targets.keySet().stream()
+            .filter(h -> live.contains(h) && !reported.containsKey(h)
+                && !isReturningHome(data, plan, part, h))
+            .collect(Collectors.toSet());
+        if (unsent.isEmpty()) {
+          continue;
+        }
+        if (occupied == null) {
+          occupied = occupiedSlots(current, clusterLimit ? assignments.keySet() : Collections.singleton(resource));
+        }
+        if (occupied.containsAll(unsent)) {
+          continue; // A closed rotation with no usable target belongs to the optional reset.
+        }
+        // A temporary copy in a delayed home's zone cannot cover a different vacancy.
+        Set<String> reservedZones = targets.keySet().stream().filter(h -> !unsent.contains(h))
+            .map(instances::get).filter(Objects::nonNull)
+            .map(ic -> AssignableNode.computeFaultZone(config, ic)).collect(Collectors.toSet());
+        for (String host : reported.keySet()) {
+          if (!targets.containsKey(host) && live.contains(host)
+              && ("ONLINE".equals(reported.get(host)) || "OFFLINE".equals(reported.get(host)))
+              && !reservedZones.contains(AssignableNode.computeFaultZone(config, instances.get(host)))
+              && canKeep(data, ideal, name, host)) {
+            disputed.add(host);
+            disputed.addAll(unsent);
+          }
+        }
+      }
+      if (disputed.isEmpty()) {
+        continue;
+      }
+      // Another partition of the same resource may have reserved the live holder.
+      for (Partition part : plan.getMappedPartitions()) {
+        Map<String, String> targets = plan.getReplicaMap(part);
+        if (Collections.disjoint(targets.keySet(), disputed)) {
+          continue;
+        }
+        Map<String, String> kept = new HashMap<>(targets);
+        if (kept.keySet().removeIf(host -> disputed.contains(host)
+            && current.getCurrentState(resource, part, host) == null
+            && current.getPendingMessage(resource, part, host) == null
+            && !isReturningHome(data, plan, part, host))) {
+          plan.addReplicaMap(part, kept);
+        }
+      }
+    }
+  }
+
+  private static boolean isReturningHome(ResourceControllerDataProvider data, ResourceAssignment plan,
+      Partition partition, String host) {
+    List<String> homes = plan.getRecord().getListField(partition.getPartitionName());
+    return homes != null && homes.contains(data.getInstanceConfigMap().get(host).getLogicalId(
+        ClusterTopologyConfig.createFromClusterConfig(data.getClusterConfig()).getEndNodeType()));
+  }
+
+  private static boolean canKeep(ResourceControllerDataProvider data, IdealState ideal,
+      String partition, String host) {
+    String resource = ideal.getResourceName();
+    String tag = ideal.getInstanceGroupTag();
+    InstanceConfig instance = data.getInstanceConfigMap().get(host);
+    if (data.getDisabledInstancesForPartition(resource, partition).contains(host)
+        || (tag != null && !tag.isEmpty() && !instance.containsTag(tag))) {
+      return false;
+    }
+    ClusterConfig config = data.getClusterConfig();
+    Map<String, Integer> capacity = WagedValidationUtil.validateAndGetInstanceCapacity(config, instance);
+    return WagedRebalanceUtil.fetchCapacityUsage(partition, data.getResourceConfig(resource), config)
+        .entrySet().stream().allMatch(e -> capacity.get(e.getKey()) >= e.getValue());
   }
 
   // Older short plans have no disk hints. If the baseline agrees with every surviving

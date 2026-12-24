@@ -41,6 +41,7 @@ public class MockAssignmentMetadataStore extends AssignmentMetadataStore {
 
   public void persistBaseline(Map<String, ResourceAssignment> globalBaseline) {
     _globalBaseline = globalBaseline;
+    _baselineVersion++;
   }
 
   public Map<String, ResourceAssignment> getBestPossibleAssignment() {

@@ -55,6 +55,7 @@ public class AssignmentMetadataStore {
   protected volatile Map<String, ResourceAssignment> _bestPossibleAssignment;
   protected volatile int _bestPossibleVersion = 0;
   protected volatile int _lastPersistedBestPossibleVersion = 0;
+  protected volatile int _baselineVersion = 0;
   private PendingPartial _pendingPartial;
 
   AssignmentMetadataStore(String metadataStoreAddrs, String clusterName) {
@@ -172,6 +173,7 @@ public class AssignmentMetadataStore {
     persistAssignmentToMetadataStore(baselineCopy, _baselinePath, BASELINE_KEY);
     // Publish the whole snapshot. A partial worker can still be reading the previous one.
     _globalBaseline = baselineCopy;
+    _baselineVersion++;
   }
 
   /**
@@ -248,6 +250,40 @@ public class AssignmentMetadataStore {
     return _bestPossibleVersion;
   }
 
+  public int getBaselineVersion() {
+    return _baselineVersion;
+  }
+
+  /**
+   * Writes the given partitions (resource -> partition -> instance state map) into the baseline and
+   * the best possible assignment, in one step against the async baseline and partial runners,
+   * unless either was written since the given versions were read.
+   * @return true if it wrote anything
+   */
+  public synchronized boolean overwritePartitionsIfUnchanged(
+      Map<String, Map<Partition, Map<String, String>>> baselinePartitions,
+      Map<String, Map<Partition, Map<String, String>>> bestPossiblePartitions,
+      int baselineVersion, int bestPossibleVersion) {
+    // A partial worker may have updated the cache before the caller read the version.
+    // A reset must not persist that proposal before the next pass validates its slots.
+    if (baselineVersion != _baselineVersion || bestPossibleVersion != _bestPossibleVersion
+        || getPendingPartial() != null) {
+      return false;
+    }
+    Map<String, ResourceAssignment> baseline = withPartitions(getBaseline(), baselinePartitions);
+    Map<String, ResourceAssignment> bestPossible =
+        withPartitions(getBestPossibleAssignment(), bestPossiblePartitions);
+    boolean baselineChanged = isBaselineChanged(baseline);
+    boolean bestPossibleChanged = isBestPossibleChanged(bestPossible);
+    if (baselineChanged) {
+      persistBaseline(baseline);
+    }
+    if (bestPossibleChanged) {
+      persistBestPossibleAssignment(bestPossible);
+    }
+    return baselineChanged || bestPossibleChanged;
+  }
+
   static Map<String, ResourceAssignment> withPartitions(
       Map<String, ResourceAssignment> assignments,
       Map<String, Map<Partition, Map<String, String>>> partitions) {
@@ -270,6 +306,7 @@ public class AssignmentMetadataStore {
   protected synchronized void reset() {
     // Reject outstanding writes from the previous leadership term, including workers
     // that have read their inputs but have not published a result yet.
+    _baselineVersion++;
     _bestPossibleVersion++;
     _lastPersistedBestPossibleVersion = _bestPossibleVersion;
     _pendingPartial = null;

@@ -234,6 +234,23 @@ public class ClusterConfig extends HelixProperty {
      */
     WAGED_BEST_EFFORT_PLACEMENT_ENABLED,
 
+    /**
+     * Opt-in. Nothing in the cluster can move when every target state equals the current state,
+     * no state transition is pending, no replica is in ERROR, no swap or evacuation is running, no
+     * instance is UNKNOWN, every host involved is live and enabled, and every host the mapping
+     * would try next for a missing copy is full with what it holds right now. If a WAGED
+     * resource's saved plan still differs from where its replicas are at that point, no transition
+     * will ever close the gap, typically a full cluster whose plan became a permutation of reality.
+     * WAGED then resets those partitions in its BEST_POSSIBLE and BASELINE to the current state,
+     * which moves no data and needs no controller leader switch. A throttle, or a free host the
+     * mapping would try, never triggers it. A partition is reset once until a host joins or
+     * leaves, the baseline is recalculated, or the controller leader changes, so a rebalance that
+     * undoes the reset cannot turn it into a loop. WagedStuckPlanReseedPartitionCounter counts the
+     * partitions reset, and WagedStuckPlanReseedHeldOffGauge reads 1 while a swap, an evacuation
+     * or an UNKNOWN instance holds the reset off. Default is false.
+     */
+    WAGED_STUCK_PLAN_RESEED_ENABLED,
+
     // The target size of task thread pools for each participant. If participants specify their
     // individual pool sizes in their InstanceConfig's, this value will NOT be used; if participants
     // don't specify their individual pool sizes, this value will be used for all participants; if
@@ -1459,6 +1476,15 @@ public class ClusterConfig extends HelixProperty {
   public boolean isWagedBestEffortPlacementEnabled() {
     return _record.getBooleanField(ClusterConfigProperty.WAGED_BEST_EFFORT_PLACEMENT_ENABLED.name(),
         DEFAULT_WAGED_BEST_EFFORT_PLACEMENT_ENABLED);
+  }
+
+  public void setWagedStuckPlanReseedEnabled(boolean enabled) {
+    _record.setBooleanField(ClusterConfigProperty.WAGED_STUCK_PLAN_RESEED_ENABLED.name(), enabled);
+  }
+
+  public boolean isWagedStuckPlanReseedEnabled() {
+    return _record.getBooleanField(ClusterConfigProperty.WAGED_STUCK_PLAN_RESEED_ENABLED.name(),
+        false);
   }
 
   /**

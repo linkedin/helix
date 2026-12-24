@@ -162,6 +162,10 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   // Evacuating replicas best-effort WAGED holds because no replacement could be placed yet. Set on
   // every WAGED run.
   private volatile long _wagedEvacuatingReplicasHeld = 0L;
+  // The WAGED stuck-plan reset: partitions it rewrote, and whether an instance operation holds it
+  // off right now.
+  private final AtomicLong _wagedStuckPlanReseedPartitionCount = new AtomicLong(0L);
+  private volatile boolean _wagedStuckPlanReseedHeldOff = false;
 
   // Cluster-wide estimated max capacity utilization for WAGED resources (see
   // ClusterStatusMonitorMBean#getEstimatedMaxClusterCapacityUsageGauge). Refreshed every pipeline
@@ -1220,6 +1224,8 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
       _wagedBaselineComputeFailing = false;
       _wagedRebalanceOverwriteFailing = false;
       _wagedEvacuatingReplicasHeld = 0L;
+      _wagedStuckPlanReseedPartitionCount.set(0L);
+      _wagedStuckPlanReseedHeldOff = false;
       resetWagedInstanceTagIsolation();
       // Zero the DEFAULT controller-event pipeline backlog gauge on leadership change, for the
       // same reason as the counters above: the ClusterStatusMonitor instance is reused across
@@ -1734,6 +1740,16 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
     _wagedRebalanceOverwriteFailing = failing;
   }
 
+  /** Adds the partitions one WAGED stuck-plan reset rewrote. */
+  public void countWagedStuckPlanReseedPartitions(int partitions) {
+    _wagedStuckPlanReseedPartitionCount.addAndGet(partitions);
+  }
+
+  /** Sets whether an instance operation holds the WAGED stuck-plan reset off. */
+  public void updateWagedStuckPlanReseedHeldOff(boolean heldOff) {
+    _wagedStuckPlanReseedHeldOff = heldOff;
+  }
+
   /**
    * Starts a pipeline's instance tag isolation reporting. Drops the reports of resources that are
    * gone, and every report when the flag flips.
@@ -1984,6 +2000,16 @@ public class ClusterStatusMonitor implements ClusterStatusMonitorMBean {
   @Override
   public long getWagedRebalanceOverwriteFailingGauge() {
     return _wagedRebalanceOverwriteFailing ? 1L : 0L;
+  }
+
+  @Override
+  public long getWagedStuckPlanReseedPartitionCounter() {
+    return _wagedStuckPlanReseedPartitionCount.get();
+  }
+
+  @Override
+  public long getWagedStuckPlanReseedHeldOffGauge() {
+    return _wagedStuckPlanReseedHeldOff ? 1L : 0L;
   }
 
   @Override
