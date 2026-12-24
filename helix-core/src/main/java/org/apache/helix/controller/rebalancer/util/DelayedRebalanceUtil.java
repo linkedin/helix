@@ -473,13 +473,16 @@ public class DelayedRebalanceUtil {
 
     for (String partitionName : partitions) {
       // count current active replicas of the partition
-      Map<String, Integer> activeStateReplicaCount = stateInstanceMap.getOrDefault(partitionName, Collections.emptyMap())
-          .entrySet()
-          .stream()
+      Map<String, Set<String>> homes = stateInstanceMap.getOrDefault(partitionName, Collections.emptyMap());
+      Map<String, Integer> activeStateReplicaCount = homes.entrySet().stream()
           .collect(Collectors.toMap(Map.Entry::getKey,
               e -> (int) e.getValue().stream().filter(liveEnabledInstances::contains).count()));
       int activeReplicas = activeStateReplicaCount.values().stream().reduce(Integer::sum).orElse(0);
       int minActiveReplica = getMinActiveReplica(clusterData, resourceName);
+      if (clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+        // A short plan can also be missing permanent placements. Only cover delayed homes.
+        minActiveReplica = Math.min(minActiveReplica, homes.values().stream().mapToInt(Set::size).sum());
+      }
       int replicaGapCount = minActiveReplica - activeReplicas;
       if (replicaGapCount <= 0) {
         // delayed rebalance overwrites isn't required, early stop and move on to next partition

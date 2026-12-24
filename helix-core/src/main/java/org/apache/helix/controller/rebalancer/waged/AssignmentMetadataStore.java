@@ -23,7 +23,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.apache.helix.BucketDataAccessor;
 import org.apache.helix.HelixException;
@@ -56,6 +56,7 @@ public class AssignmentMetadataStore {
   protected volatile int _bestPossibleVersion = 0;
   protected volatile int _lastPersistedBestPossibleVersion = 0;
   protected volatile int _baselineVersion = 0;
+  private PendingPartial _pendingPartial;
 
   AssignmentMetadataStore(String metadataStoreAddrs, String clusterName) {
     this(new ZkBucketDataAccessor(metadataStoreAddrs), clusterName);
@@ -90,16 +91,22 @@ public class AssignmentMetadataStore {
   }
 
   public Map<String, ResourceAssignment> getBaseline() {
-    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_globalBaseline == null) {
-      // double-checked locking
-      synchronized (this) {
-        if (_globalBaseline == null) {
-          _globalBaseline = fetchAssignmentOrDefault(_baselinePath);
-        }
-      }
+    Map<String, ResourceAssignment> snapshot = _globalBaseline;
+    if (snapshot != null) {
+      return snapshot;
     }
-    return _globalBaseline;
+    synchronized (this) {
+      if (_globalBaseline == null) {
+        _globalBaseline = fetchAssignmentOrDefault(_baselinePath);
+      }
+      return _globalBaseline;
+    }
+  }
+
+  // A disk reservation is optional. Never load the baseline from storage for one.
+  ResourceAssignment getCachedBaseline(String resource) {
+    Map<String, ResourceAssignment> baseline = _globalBaseline;
+    return baseline == null ? null : baseline.get(resource);
   }
 
   /**
@@ -113,16 +120,16 @@ public class AssignmentMetadataStore {
   }
 
   public Map<String, ResourceAssignment> getBestPossibleAssignment() {
-    // Return the in-memory baseline. If null, read from ZK. This is to minimize reads from ZK
-    if (_bestPossibleAssignment == null) {
-      // double-checked locking
-      synchronized (this) {
-        if (_bestPossibleAssignment == null) {
-          _bestPossibleAssignment = fetchAssignmentOrDefault(_bestPossiblePath);
-        }
-      }
+    Map<String, ResourceAssignment> snapshot = _bestPossibleAssignment;
+    if (snapshot != null) {
+      return snapshot;
     }
-    return _bestPossibleAssignment;
+    synchronized (this) {
+      if (_bestPossibleAssignment == null) {
+        _bestPossibleAssignment = fetchAssignmentOrDefault(_bestPossiblePath);
+      }
+      return _bestPossibleAssignment;
+    }
   }
 
   private Map<String, ResourceAssignment> fetchAssignmentOrDefault(String path) {
@@ -164,9 +171,8 @@ public class AssignmentMetadataStore {
             entry -> new ResourceAssignment(entry.getValue().getRecord())));
     // write to metadata store
     persistAssignmentToMetadataStore(baselineCopy, _baselinePath, BASELINE_KEY);
-    // write to memory
-    getBaseline().clear();
-    getBaseline().putAll(baselineCopy);
+    // Publish the whole snapshot. A partial worker can still be reading the previous one.
+    _globalBaseline = baselineCopy;
     _baselineVersion++;
   }
 
@@ -182,11 +188,10 @@ public class AssignmentMetadataStore {
             entry -> new ResourceAssignment(entry.getValue().getRecord())));
     // write to metadata store
     persistAssignmentToMetadataStore(bestPossibleAssignmentCopy, _bestPossiblePath, BEST_POSSIBLE_KEY);
-    // write to memory
-    getBestPossibleAssignment().clear();
-    getBestPossibleAssignment().putAll(bestPossibleAssignmentCopy);
+    _bestPossibleAssignment = bestPossibleAssignmentCopy;
     _bestPossibleVersion++;
     _lastPersistedBestPossibleVersion = _bestPossibleVersion;
+    _pendingPartial = null;
   }
 
   /**
@@ -200,13 +205,45 @@ public class AssignmentMetadataStore {
       Map<String, ResourceAssignment> bestPossibleAssignment, int newVersion) {
     // Check if the version is stale by this point
     if (newVersion > _bestPossibleVersion) {
-      getBestPossibleAssignment().clear();
-      getBestPossibleAssignment().putAll(bestPossibleAssignment);
+      _bestPossibleAssignment = new HashMap<>(bestPossibleAssignment);
       _bestPossibleVersion = newVersion;
       return true;
     }
 
     return false;
+  }
+
+  // Keep the input with its cache version, not with the worker that computed it.
+  // A new rebalancer can take over the same cache before the first dispatch.
+  static final class PendingPartial {
+    final int version;
+    final Set<String> live;
+    final Map<String, ResourceAssignment> baseline;
+    final Map<String, ResourceAssignment> input;
+
+    PendingPartial(int version, Set<String> live, Map<String, ResourceAssignment> baseline,
+        Map<String, ResourceAssignment> input) {
+      this.version = version;
+      this.live = live;
+      this.baseline = baseline;
+      this.input = input;
+    }
+  }
+
+  synchronized boolean cachePartial(Map<String, ResourceAssignment> assignment, PendingPartial pending) {
+    if (!asyncUpdateBestPossibleAssignmentCache(assignment, pending.version)) {
+      return false;
+    }
+    _pendingPartial = pending;
+    return true;
+  }
+
+  // Reading a proposal does not commit it. A failed write must leave it subject
+  // to the same checks on the next pass.
+  synchronized PendingPartial getPendingPartial() {
+    PendingPartial pending = _pendingPartial;
+    return pending != null && pending.version == _bestPossibleVersion
+        && !hasPersistedLatestBestPossibleAssignment() ? pending : null;
   }
 
   public int getBestPossibleVersion() {
@@ -227,7 +264,10 @@ public class AssignmentMetadataStore {
       Map<String, Map<Partition, Map<String, String>>> baselinePartitions,
       Map<String, Map<Partition, Map<String, String>>> bestPossiblePartitions,
       int baselineVersion, int bestPossibleVersion) {
-    if (baselineVersion != _baselineVersion || bestPossibleVersion != _bestPossibleVersion) {
+    // A partial worker may have updated the cache before the caller read the version.
+    // A reset must not persist that proposal before the next pass validates its slots.
+    if (baselineVersion != _baselineVersion || bestPossibleVersion != _bestPossibleVersion
+        || getPendingPartial() != null) {
       return false;
     }
     Map<String, ResourceAssignment> baseline = withPartitions(getBaseline(), baselinePartitions);
@@ -244,7 +284,7 @@ public class AssignmentMetadataStore {
     return baselineChanged || bestPossibleChanged;
   }
 
-  private static Map<String, ResourceAssignment> withPartitions(
+  static Map<String, ResourceAssignment> withPartitions(
       Map<String, ResourceAssignment> assignments,
       Map<String, Map<Partition, Map<String, String>>> partitions) {
     Map<String, ResourceAssignment> result = new HashMap<>(assignments);
@@ -259,21 +299,19 @@ public class AssignmentMetadataStore {
   }
 
   public synchronized void clearAssignmentMetadata() {
-    persistAssignmentToMetadataStore(Collections.emptyMap(), _baselinePath, BASELINE_KEY);
-    persistAssignmentToMetadataStore(Collections.emptyMap(), _bestPossiblePath, BEST_POSSIBLE_KEY);
-    getBaseline().clear();
-    getBestPossibleAssignment().clear();
+    persistBaseline(Collections.emptyMap());
+    persistBestPossibleAssignment(Collections.emptyMap());
   }
 
   protected synchronized void reset() {
-    if (_bestPossibleAssignment != null) {
-      _bestPossibleAssignment.clear();
-      _bestPossibleAssignment = null;
-    }
-    if (_globalBaseline != null) {
-      _globalBaseline.clear();
-      _globalBaseline = null;
-    }
+    // Reject outstanding writes from the previous leadership term, including workers
+    // that have read their inputs but have not published a result yet.
+    _baselineVersion++;
+    _bestPossibleVersion++;
+    _lastPersistedBestPossibleVersion = _bestPossibleVersion;
+    _pendingPartial = null;
+    _bestPossibleAssignment = null;
+    _globalBaseline = null;
   }
 
   protected void finalize() {

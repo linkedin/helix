@@ -33,6 +33,10 @@ class NodeMaxPartitionLimitConstraint extends HardConstraint {
   @Override
   boolean isAssignmentValid(AssignableNode node, AssignableReplica replica,
       ClusterContext clusterContext) {
+    if (clusterContext.isBestEffortPlacementEnabled()
+        && clusterContext.slotHeldByOtherPartition(node, replica)) {
+      return false;
+    }
     boolean exceedMaxPartitionLimit =
         node.getMaxPartition() < 0 || node.getAssignedReplicaCount() < node.getMaxPartition();
 
