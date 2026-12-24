@@ -733,12 +733,17 @@ public class BestPossibleStateCalcStage extends AbstractBaseStage {
       Map<String, List<String>> preferenceLists = idealState.getPreferenceLists();
       if (preferenceLists == null || preferenceLists.values().stream().allMatch(List::isEmpty)) {
         if (bestEffortWaged) {
-          // An empty plan is safe if no configured partition has a copy to lose. CURRENTSTATE
-          // alone can still name removed partitions, which must be allowed to drop.
+          // The first pass after a full outage can hold every returning disk OFFLINE
+          // until partial runs. An empty list must never authorize dropping a copy.
           String name = idealState.getResourceName();
           IdealState desired = cache.getIdealState(name);
-          if (desired != null && desired.getPartitionSet().stream().allMatch(partition ->
-              currentStateOutput.getCurrentStateMap(name, new Partition(partition)).isEmpty())) {
+          if (desired != null && desired.getPartitionSet().stream().allMatch(partition -> {
+            Map<String, String> current =
+                currentStateOutput.getCurrentStateMap(name, new Partition(partition));
+            return current.isEmpty() || (current.equals(idealState.getInstanceStateMap(partition))
+                && current.values().stream().allMatch(
+                    cache.getStateModelDef(desired.getStateModelDefRef()).getInitialState()::equals));
+          })) {
             return true;
           }
         }

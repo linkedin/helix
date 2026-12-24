@@ -103,8 +103,7 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Partial rebalance recovers missing baseline replicas. In best-effort mode it also tries
-   * configured replicas that the baseline could not place.
+   * Partial rebalance reconciles the previous Best Possible assignment with the baseline.
    * @param dataProvider           The controller's data cache.
    * @param resourceMap            The full list of the resources to be rebalanced. Note that any
    *                               resources that are not in this list will be removed from the
@@ -166,15 +165,14 @@ public class ClusterModelProvider {
 
   /**
    * Best-effort mode only. Records the partitions each live instance holds in CURRENTSTATE (not
-   * DROPPED or ERROR), by instance name. Placement uses it to break equal scores toward the
-   * instance with the data.
+   * DROPPED or ERROR), by instance name. A bootstrap already in flight is not a hop
+   * candidate, even before the participant reports a current state.
    *
    * <p>It also fixes a swap clash. The model keeps replicas by logical ID and never checks kept
    * replicas against FAULT_ZONE, so a new pod that keeps the old pod's appId but joins another
    * fault zone inherits the old pod's replicas even where that zone already has a live copy.
    * Where kept replicas of a partition share a zone and one of them is on an instance with the
-   * data, the others are re-queued, so placement applies FAULT_ZONE to them and the live copy
-   * stays.
+   * data, discard the conflicting inherited targets without adding work to this scope.
    */
   public static void attachCurrentStateHoldings(ClusterModel clusterModel,
       ResourceControllerDataProvider dataProvider, Map<String, Resource> resourceMap,
@@ -185,30 +183,33 @@ public class ClusterModelProvider {
     }
     Set<String> liveInstances = dataProvider.getLiveInstances().keySet();
     Map<String, Map<String, Set<String>>> liveData = new HashMap<>();
+    boolean serving =
+        clusterModel.getRebalanceScopeType() != ClusterModel.RebalanceScopeType.GLOBAL_BASELINE;
     for (Resource resource : resourceMap.values()) {
+      String name = resource.getResourceName();
       for (Partition partition : resource.getPartitions()) {
-        currentStateOutput.getCurrentStateMap(resource.getResourceName(), partition)
-            .forEach((instanceName, state) -> {
-              if (liveInstances.contains(instanceName)
-                  && !HelixDefinedState.DROPPED.name().equals(state)
-                  && !HelixDefinedState.ERROR.name().equals(state)) {
-                liveData.computeIfAbsent(instanceName, key -> new HashMap<>())
-                    .computeIfAbsent(resource.getResourceName(), key -> new HashSet<>())
-                    .add(partition.getPartitionName());
-              }
-            });
+        currentStateOutput.getCurrentStateMap(name, partition).forEach((host, state) -> {
+          if (liveInstances.contains(host)) {
+            recordHolding(liveData, host, name, partition, state);
+          }
+        });
+        currentStateOutput.getPendingMessageMap(name, partition).forEach((host, message) -> {
+          if (liveInstances.contains(host)) {
+            recordHolding(liveData, host, name, partition, message.getToState());
+          }
+        });
       }
     }
-    context.setLiveDataByInstance(liveData);
+    context.setLiveDataByInstance(liveData, serving);
+    if (clusterModel.getAssignableNodes().values().stream()
+        .noneMatch(node -> node.getAssignedReplicaCount() > 0)) {
+      return;
+    }
 
-    // <resource/partition/fault zone, kept replicas there by node>. Skip a logical ID that two
-    // assignable nodes share: during a swap with both pods enabled they hold the same replica on
-    // purpose, so the new pod can take it over.
-    Map<String, Long> nodeCountByLogicalId = clusterModel.getAssignableNodes().values().stream()
-        .collect(Collectors.groupingBy(AssignableNode::getLogicalId, Collectors.counting()));
+    // The two sides of a swap may overlap in their own zone, not in another holder's zone.
     Map<String, Map<AssignableNode, AssignableReplica>> keptByZone = new HashMap<>();
     for (AssignableNode node : clusterModel.getAssignableNodes().values()) {
-      if (node.hasFaultZone() && nodeCountByLogicalId.get(node.getLogicalId()) == 1) {
+      if (node.hasFaultZone()) {
         for (AssignableReplica replica : node.getAssignedReplicas()) {
           keptByZone.computeIfAbsent(replica.getResourceName() + "/" + replica.getPartitionName()
               + "/" + node.getFaultZone(), key -> new HashMap<>()).put(node, replica);
@@ -216,11 +217,27 @@ public class ClusterModelProvider {
       }
     }
     for (Map<AssignableNode, AssignableReplica> kept : keptByZone.values()) {
-      if (kept.size() > 1 && kept.entrySet().stream()
-          .anyMatch(e -> context.holdsLiveData(e.getKey(), e.getValue()))) {
-        kept.entrySet().stream().filter(e -> !context.holdsLiveData(e.getKey(), e.getValue()))
-            .forEach(e -> clusterModel.requeue(e.getKey(), e.getValue()));
+      if (kept.size() < 2) {
+        continue;
       }
+      Set<String> holders = kept.entrySet().stream()
+          .filter(e -> context.holdsLiveData(e.getKey(), e.getValue()))
+          .map(e -> e.getKey().getLogicalId()).collect(Collectors.toSet());
+      if (!holders.isEmpty()) {
+        kept.entrySet().stream().filter(e -> !holders.contains(e.getKey().getLogicalId()))
+            .forEach(e -> clusterModel.release(e.getKey(), e.getValue()));
+      }
+    }
+  }
+
+  private static void recordHolding(Map<String, Map<String, Set<String>>> holdings,
+      String host, String resource, Partition partition, String state) {
+    // An error or a pending drop is not a usable copy, but its slot is not free.
+    Set<String> occupied = holdings.computeIfAbsent(host, key -> new HashMap<>())
+        .computeIfAbsent(resource, key -> new HashSet<>());
+    if (!HelixDefinedState.DROPPED.name().equals(state)
+        && !HelixDefinedState.ERROR.name().equals(state)) {
+      occupied.add(partition.getPartitionName());
     }
   }
 
@@ -284,7 +301,8 @@ public class ClusterModelProvider {
     Map<String, Set<AssignableReplica>> replicaMap =
         getAllAssignableReplicas(dataProvider, resourceMap, assignableNodes);
 
-    // Check if the replicas need to be reassigned.
+    // Both placement modes use these selectors. Best effort can leave work unplaced,
+    // but it cannot add replicas to a scope.
     Map<String, Set<AssignableReplica>> allocatedReplicas =
         new HashMap<>(); // <instanceName, replica set>
     Set<AssignableReplica> toBeAssignedReplicas;
@@ -296,15 +314,11 @@ public class ClusterModelProvider {
             allocatedReplicas);
         break;
       case PARTIAL:
-        // A best-effort baseline can be short even where a copy is already serving. Only
-        // IdealState defines how many copies we want; a missing baseline entry is not a drop.
-        boolean bestEffort = dataProvider.getClusterConfig().isWagedBestEffortPlacementEnabled();
-        if (!bestEffort) {
-          retainExistingReplicas(replicaMap, logicalIdIdealAssignment);
-        }
+        // New replicas must first appear in the baseline, even when global runs asynchronously.
+        retainExistingReplicas(replicaMap, logicalIdIdealAssignment);
         toBeAssignedReplicas =
             findToBeAssignedReplicasByComparingWithIdealAssignment(replicaMap, activeLogicalIds,
-                logicalIdIdealAssignment, logicalIdCurrentAssignment, allocatedReplicas, bestEffort);
+                logicalIdIdealAssignment, logicalIdCurrentAssignment, allocatedReplicas);
         break;
       case EMERGENCY:
         toBeAssignedReplicas = findToBeAssignedReplicasOnDownInstances(replicaMap, activeLogicalIds,
@@ -333,9 +347,8 @@ public class ClusterModelProvider {
     context.setAssignmentForFaultZoneMap(mapAssignmentToFaultZone(assignableNodes));
     if (context.isBestEffortPlacementEnabled()) {
       context.setEnabledLiveLogicalIds(dataProvider.getEnabledLiveInstances().stream()
-          .map(instanceName -> assignableInstanceConfigMap
-              .getOrDefault(instanceName, new InstanceConfig(instanceName))
-              .getLogicalId(clusterTopologyConfig.getEndNodeType()))
+          .map(assignableInstanceConfigMap::get).filter(Objects::nonNull)
+          .map(config -> config.getLogicalId(clusterTopologyConfig.getEndNodeType()))
           .collect(Collectors.toSet()));
     }
 
@@ -353,6 +366,11 @@ public class ClusterModelProvider {
           String resourceName = entry.getKey();
           ResourceAssignment instanceNameResourceAssignment = entry.getValue();
           ResourceAssignment logicalIdResourceAssignment = new ResourceAssignment(resourceName);
+          if (dataProvider.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+            // Missing homes are already logical IDs, not instance names.
+            logicalIdResourceAssignment.getRecord().getListFields()
+                .putAll(instanceNameResourceAssignment.getRecord().getListFields());
+          }
 
           StateModelDefinition stateModelDefinition = dataProvider.getStateModelDef(
               dataProvider.getIdealState(resourceName).getStateModelDefRef());
@@ -407,15 +425,13 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Keep placements shared by the baseline and the current assignment. With a complete
-   * baseline, a missing active target can mean its host is temporarily down. Best effort
-   * must instead recheck current-only placements against the hard constraints.
+   * Keep matching placements and active replacements for unavailable baseline hosts.
    */
   private static Set<AssignableReplica> findToBeAssignedReplicasByComparingWithIdealAssignment(
       Map<String, Set<AssignableReplica>> replicaMap, Set<String> activeInstances,
       Map<String, ResourceAssignment> idealAssignment,
       Map<String, ResourceAssignment> currentAssignment,
-      Map<String, Set<AssignableReplica>> allocatedReplicas, boolean bestEffort) {
+      Map<String, Set<AssignableReplica>> allocatedReplicas) {
     Set<AssignableReplica> toBeAssignedReplicas = new HashSet<>();
     // check each resource to identify the allocated replicas and to-be-assigned replicas.
     for (String resourceName : replicaMap.keySet()) {
@@ -462,15 +478,14 @@ public class ClusterModelProvider {
           // instance won't be double-processed as we loop through all replicas
           String pendingAllocation = idealAllocations.iterator().next();
           idealAllocations.remove(pendingAllocation);
-        } else if (!bestEffort && !currentAllocations.isEmpty()) {
+        } else if (!currentAllocations.isEmpty()) {
           // Keep the current copy while the baseline host is unavailable.
           String allocatedInstance = currentAllocations.iterator().next();
           allocatedReplicas.computeIfAbsent(allocatedInstance, key -> new HashSet<>()).add(replica);
           // Remove the instance from the record to prevent the same location being processed again.
           currentAllocations.remove(allocatedInstance);
         } else {
-          // Recheck current-only homes in best effort. A replacement can inherit a logical
-          // ID in a different zone, or an existing host can have lost its tag or capacity.
+          // Neither assignment has an active home for this baseline replica.
           toBeAssignedReplicas.add(replica);
         }
       }

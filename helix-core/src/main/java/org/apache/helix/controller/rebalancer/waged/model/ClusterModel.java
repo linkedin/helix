@@ -40,14 +40,13 @@ public class ClusterModel {
    * executors).
    */
   public enum RebalanceScopeType {
-    // Cover the difference between the current assignment and the Baseline assignment only.
+    // Reconcile BEST_POSSIBLE within the baseline's replica count for each state.
     PARTIAL,
-    // Cover all replicas that need relocation based on the cluster changes.
+    // Compute BASELINE for replicas affected by cluster changes.
     GLOBAL_BASELINE,
-    // Cover only replicas that are assigned to downed instances.
+    // Replace only recorded assignments whose hosts are no longer active.
     EMERGENCY,
-    // A temporary overwrite for partition replicas on a downed instance still within the delayed
-    // window but missing minActiveReplicas.
+    // Temporarily cover the live MIN gap during the delay. Never update either saved plan.
     DELAYED_REBALANCE_OVERWRITES
   }
 
@@ -196,8 +195,7 @@ public class ClusterModel {
   }
 
   /**
-   * Releases this replica object from {@code node}, for single-hop relocation and requeue. Keeps
-   * the fault zone marker while another node in the zone still holds the partition.
+   * Release the replica but keep the zone marker if another node there holds the partition.
    */
   public void release(AssignableNode node, AssignableReplica replica) {
     locateAssignableNode(node.getInstanceName());
@@ -207,17 +205,6 @@ public class ClusterModel {
       _clusterContext.removePartitionFromFaultZone(node.getFaultZone(), replica.getResourceName(),
           replica.getPartitionName());
     }
-  }
-
-  /**
-   * Moves a replica kept on {@code node} back to the replicas to be assigned.
-   */
-  void requeue(AssignableNode node, AssignableReplica replica) {
-    release(node, replica);
-    _assignableReplicaMap.computeIfAbsent(replica.getResourceName(), key -> new HashSet<>())
-        .add(replica);
-    _assignableReplicaIndex.computeIfAbsent(replica.getResourceName(), key -> new HashMap<>())
-        .putIfAbsent(replica.toString(), replica);
   }
 
   private boolean zoneStillHoldsPartition(String zoneName, String resourceName,
