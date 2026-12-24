@@ -22,10 +22,10 @@ package org.apache.helix.controller.rebalancer.waged;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.apache.helix.HelixRebalanceException;
@@ -80,7 +80,8 @@ class PartialRebalanceRunner implements AutoCloseable {
   private final LatencyMetric _partialRebalanceLatency;
 
   private boolean _asyncPartialRebalanceEnabled;
-  private Future<Boolean> _asyncPartialRebalanceResult;
+  private CompletableFuture<Boolean> _asyncPartialRebalanceResult;
+  private volatile boolean _retryOnCompletion;
   // Captures the original exception thrown inside the executor task so we can preserve its
   // FailureCategory when re-throwing on the synchronous path. Reset before each submit.
   private final AtomicReference<HelixRebalanceException> _lastAsyncFailure = new AtomicReference<>();
@@ -111,24 +112,42 @@ class PartialRebalanceRunner implements AutoCloseable {
   }
 
   public void partialRebalance(ResourceControllerDataProvider clusterData, Map<String, Resource> resourceMap,
-      Set<String> activeNodes, final CurrentStateOutput currentStateOutput, RebalanceAlgorithm algorithm)
-      throws HelixRebalanceException {
+      Set<String> activeNodes, final CurrentStateOutput currentStateOutput, RebalanceAlgorithm algorithm,
+      Map<String, Set<String>> borrowedSlots) throws HelixRebalanceException {
     // If partial rebalance is async and the previous result is not completed yet,
     // do not start another partial rebalance.
     if (_asyncPartialRebalanceEnabled && _asyncPartialRebalanceResult != null
         && !_asyncPartialRebalanceResult.isDone()) {
+      // The in-flight pass may be a no-op on an older baseline. Coalesce missed
+      // requests into one fresh pipeline after the worker is actually done.
+      if (!_retryOnCompletion && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+        _retryOnCompletion = true;
+        String cluster = clusterData.getClusterName();
+        _asyncPartialRebalanceResult.whenComplete((done, error) -> {
+          if (!_bestPossibleCalculateExecutor.isShutdown()) {
+            RebalanceUtil.scheduleOnDemandPipeline(cluster, 0L, false);
+          }
+        });
+      }
       return;
     }
 
+    _retryOnCompletion = false;
     _lastAsyncFailure.set(null);
     final String clusterName = clusterData.getClusterName();
-    _asyncPartialRebalanceResult = _bestPossibleCalculateExecutor.submit(() -> {
+    int version = _assignmentMetadataStore == null
+        ? -1 : _assignmentMetadataStore.getBestPossibleVersion() + 1;
+    // Active nodes include offline hosts in the delay window, even before their first session.
+    Set<String> live = _asyncPartialRebalanceEnabled
+        && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()
+        ? clusterData.getEnabledLiveInstances() : null;
+    _asyncPartialRebalanceResult = CompletableFuture.supplyAsync(() -> {
       final Thread currentThread = Thread.currentThread();
       final String originalThreadName = currentThread.getName();
       currentThread.setName(PARTIAL_REBALANCE_THREAD_NAME_PREFIX + clusterName);
       try {
-        doPartialRebalance(clusterData, resourceMap, activeNodes, algorithm,
-            currentStateOutput);
+        doPartialRebalance(clusterData, resourceMap, activeNodes, algorithm, currentStateOutput,
+            live, version, borrowedSlots);
       } catch (HelixRebalanceException e) {
         // Capture the original exception so the synchronous caller can preserve the
         // FailureCategory when re-throwing. The Type is intentionally NOT preserved on the
@@ -149,7 +168,7 @@ class PartialRebalanceRunner implements AutoCloseable {
       // Partial (serving) computation succeeded -- reset the reversible serving rollup gauges.
       _partialRebalanceSuccessReporter.run();
       return true;
-    });
+    }, _bestPossibleCalculateExecutor);
     if (!_asyncPartialRebalanceEnabled) {
       try {
         if (!_asyncPartialRebalanceResult.get()) {
@@ -177,18 +196,12 @@ class PartialRebalanceRunner implements AutoCloseable {
    * If persisted, trigger the pipeline so that main thread logic can run again.
    */
   private void doPartialRebalance(ResourceControllerDataProvider clusterData, Map<String, Resource> resourceMap,
-      Set<String> activeNodes, RebalanceAlgorithm algorithm, CurrentStateOutput currentStateOutput)
+      Set<String> activeNodes, RebalanceAlgorithm algorithm, CurrentStateOutput currentStateOutput,
+      Set<String> live, int newBestPossibleAssignmentVersion, Map<String, Set<String>> borrowedSlots)
       throws HelixRebalanceException {
     LOG.info("Start calculating the new best possible assignment.");
     _partialRebalanceCounter.increment(1L);
     _partialRebalanceLatency.startMeasuringLatency();
-
-    int newBestPossibleAssignmentVersion = -1;
-    if (_assignmentMetadataStore != null) {
-      newBestPossibleAssignmentVersion = _assignmentMetadataStore.getBestPossibleVersion() + 1;
-    } else {
-      LOG.debug("Assignment Metadata Store is null. Skip getting best possible assignment version.");
-    }
 
     // Read the baseline from metadata store
     Map<String, ResourceAssignment> currentBaseline =
@@ -208,6 +221,9 @@ class PartialRebalanceRunner implements AutoCloseable {
           HelixRebalanceException.Type.INVALID_CLUSTER_STATUS,
           HelixRebalanceException.FailureCategory.INVALID_CLUSTER_CONFIG, ex);
     }
+    ClusterModelProvider.attachCurrentStateHoldings(clusterModel, clusterData, resourceMap,
+        currentStateOutput);
+    clusterModel.getContext().reserveTemporarySlots(borrowedSlots);
     Map<String, ResourceAssignment> newAssignment = WagedRebalanceUtil
         .calculateAssignment(clusterModel, algorithm, currentBestPossibleAssignment);
 
@@ -228,15 +244,21 @@ class PartialRebalanceRunner implements AutoCloseable {
       // This will not persist the new Best Possible Assignment into ZK. It will only update the in-memory cache.
       // If this is done successfully, the new Best Possible Assignment will be persisted into ZK the next time that
       // the pipeline is triggered. We schedule the pipeline to run below.
-      bestPossibleUpdateSuccessful = _assignmentMetadataStore.asyncUpdateBestPossibleAssignmentCache(newAssignment,
-          newBestPossibleAssignmentVersion);
+      if (live != null) {
+        bestPossibleUpdateSuccessful = _assignmentMetadataStore.cachePartial(newAssignment,
+            new AssignmentMetadataStore.PendingPartial(newBestPossibleAssignmentVersion,
+                live, currentBaseline, currentBestPossibleAssignment));
+      } else {
+        bestPossibleUpdateSuccessful = _assignmentMetadataStore.asyncUpdateBestPossibleAssignmentCache(
+            newAssignment, newBestPossibleAssignmentVersion);
+      }
     } else {
       LOG.debug("Assignment Metadata Store is null. Skip persisting the baseline assignment.");
     }
     _partialRebalanceLatency.endMeasuringLatency();
     LOG.info("Finish calculating the new best possible assignment.");
 
-    if (bestPossibleUpdateSuccessful) {
+    if (bestPossibleUpdateSuccessful && !_retryOnCompletion) {
       LOG.info("Schedule a new rebalance after the new best possible calculation has finished.");
       RebalanceUtil.scheduleOnDemandPipeline(clusterData.getClusterName(), 0L, false);
     }

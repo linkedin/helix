@@ -31,9 +31,11 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.apache.helix.HelixConstants;
+import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixException;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
+import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.ClusterTopologyConfig;
 import org.apache.helix.model.IdealState;
@@ -101,9 +103,7 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Generate a new Cluster Model object according to the current cluster status for partial
-   * rebalance. The rebalance scope is configured for recovering the missing replicas that are in
-   * the Baseline assignment but not in the current Best possible assignment only.
+   * Partial rebalance reconciles the previous Best Possible assignment with the baseline.
    * @param dataProvider           The controller's data cache.
    * @param resourceMap            The full list of the resources to be rebalanced. Note that any
    *                               resources that are not in this list will be removed from the
@@ -161,6 +161,84 @@ public class ClusterModelProvider {
         dataProvider.getEnabledLiveInstances(), Collections.emptyMap(),
         Collections.emptyMap(), currentStateAssignment,
         ClusterModel.RebalanceScopeType.GLOBAL_BASELINE);
+  }
+
+  /**
+   * Best-effort mode only. Records the partitions each live instance holds in CURRENTSTATE (not
+   * DROPPED or ERROR), by instance name. A bootstrap already in flight is not a hop
+   * candidate, even before the participant reports a current state.
+   *
+   * <p>It also fixes a swap clash. The model keeps replicas by logical ID and never checks kept
+   * replicas against FAULT_ZONE, so a new pod that keeps the old pod's appId but joins another
+   * fault zone inherits the old pod's replicas even where that zone already has a live copy.
+   * Where kept replicas of a partition share a zone and one of them is on an instance with the
+   * data, discard the conflicting inherited targets without adding work to this scope.
+   */
+  public static void attachCurrentStateHoldings(ClusterModel clusterModel,
+      ResourceControllerDataProvider dataProvider, Map<String, Resource> resourceMap,
+      CurrentStateOutput currentStateOutput) {
+    ClusterContext context = clusterModel.getContext();
+    if (currentStateOutput == null || !context.isBestEffortPlacementEnabled()) {
+      return;
+    }
+    Set<String> liveInstances = dataProvider.getLiveInstances().keySet();
+    Map<String, Map<String, Set<String>>> liveData = new HashMap<>();
+    boolean serving =
+        clusterModel.getRebalanceScopeType() != ClusterModel.RebalanceScopeType.GLOBAL_BASELINE;
+    for (Resource resource : resourceMap.values()) {
+      String name = resource.getResourceName();
+      for (Partition partition : resource.getPartitions()) {
+        currentStateOutput.getCurrentStateMap(name, partition).forEach((host, state) -> {
+          if (liveInstances.contains(host)) {
+            recordHolding(liveData, host, name, partition, state);
+          }
+        });
+        currentStateOutput.getPendingMessageMap(name, partition).forEach((host, message) -> {
+          if (liveInstances.contains(host)) {
+            recordHolding(liveData, host, name, partition, message.getToState());
+          }
+        });
+      }
+    }
+    context.setLiveDataByInstance(liveData, serving);
+    if (clusterModel.getAssignableNodes().values().stream()
+        .noneMatch(node -> node.getAssignedReplicaCount() > 0)) {
+      return;
+    }
+
+    // The two sides of a swap may overlap in their own zone, not in another holder's zone.
+    Map<String, Map<AssignableNode, AssignableReplica>> keptByZone = new HashMap<>();
+    for (AssignableNode node : clusterModel.getAssignableNodes().values()) {
+      if (node.hasFaultZone()) {
+        for (AssignableReplica replica : node.getAssignedReplicas()) {
+          keptByZone.computeIfAbsent(replica.getResourceName() + "/" + replica.getPartitionName()
+              + "/" + node.getFaultZone(), key -> new HashMap<>()).put(node, replica);
+        }
+      }
+    }
+    for (Map<AssignableNode, AssignableReplica> kept : keptByZone.values()) {
+      if (kept.size() < 2) {
+        continue;
+      }
+      Set<String> holders = kept.entrySet().stream()
+          .filter(e -> context.holdsLiveData(e.getKey(), e.getValue()))
+          .map(e -> e.getKey().getLogicalId()).collect(Collectors.toSet());
+      if (!holders.isEmpty()) {
+        kept.entrySet().stream().filter(e -> !holders.contains(e.getKey().getLogicalId()))
+            .forEach(e -> clusterModel.release(e.getKey(), e.getValue()));
+      }
+    }
+  }
+
+  private static void recordHolding(Map<String, Map<String, Set<String>>> holdings,
+      String host, String resource, Partition partition, String state) {
+    // An error or a pending drop is not a usable copy, but its slot is not free.
+    Set<String> occupied = holdings.computeIfAbsent(host, key -> new HashMap<>())
+        .computeIfAbsent(resource, key -> new HashSet<>());
+    if (!HelixDefinedState.DROPPED.name().equals(state)
+        && !HelixDefinedState.ERROR.name().equals(state)) {
+      occupied.add(partition.getPartitionName());
+    }
   }
 
   /**
@@ -223,7 +301,8 @@ public class ClusterModelProvider {
     Map<String, Set<AssignableReplica>> replicaMap =
         getAllAssignableReplicas(dataProvider, resourceMap, assignableNodes);
 
-    // Check if the replicas need to be reassigned.
+    // Both placement modes use these selectors. Best effort can leave work unplaced,
+    // but it cannot add replicas to a scope.
     Map<String, Set<AssignableReplica>> allocatedReplicas =
         new HashMap<>(); // <instanceName, replica set>
     Set<AssignableReplica> toBeAssignedReplicas;
@@ -235,9 +314,7 @@ public class ClusterModelProvider {
             allocatedReplicas);
         break;
       case PARTIAL:
-        // Filter to remove the replicas that do not exist in the ideal assignment given but exist
-        // in the replicaMap. This is because such replicas are new additions that do not need to be
-        // rebalanced right away.
+        // New replicas must first appear in the baseline, even when global runs asynchronously.
         retainExistingReplicas(replicaMap, logicalIdIdealAssignment);
         toBeAssignedReplicas =
             findToBeAssignedReplicasByComparingWithIdealAssignment(replicaMap, activeLogicalIds,
@@ -268,6 +345,12 @@ public class ClusterModelProvider {
 
     // Initial the cluster context with the allocated assignments.
     context.setAssignmentForFaultZoneMap(mapAssignmentToFaultZone(assignableNodes));
+    if (context.isBestEffortPlacementEnabled()) {
+      context.setEnabledLiveLogicalIds(dataProvider.getEnabledLiveInstances().stream()
+          .map(assignableInstanceConfigMap::get).filter(Objects::nonNull)
+          .map(config -> config.getLogicalId(clusterTopologyConfig.getEndNodeType()))
+          .collect(Collectors.toSet()));
+    }
 
     return new ClusterModel(context, toBeAssignedReplicas, assignableNodes, scopeType);
   }
@@ -283,6 +366,11 @@ public class ClusterModelProvider {
           String resourceName = entry.getKey();
           ResourceAssignment instanceNameResourceAssignment = entry.getValue();
           ResourceAssignment logicalIdResourceAssignment = new ResourceAssignment(resourceName);
+          if (dataProvider.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+            // Missing homes are already logical IDs, not instance names.
+            logicalIdResourceAssignment.getRecord().getListFields()
+                .putAll(instanceNameResourceAssignment.getRecord().getListFields());
+          }
 
           StateModelDefinition stateModelDefinition = dataProvider.getStateModelDef(
               dataProvider.getIdealState(resourceName).getStateModelDefRef());
@@ -337,22 +425,7 @@ public class ClusterModelProvider {
   }
 
   /**
-   * Find the minimum set of replicas that need to be reassigned by comparing the current assignment
-   * with the ideal assignment.
-   * A replica needs to be reassigned or newly assigned if either of the following conditions is true:
-   * 1. The partition allocation (the instance the replica is placed on) in the ideal assignment and
-   * the current assignment are different. And the allocation in the ideal assignment is valid.
-   * So it is worthwhile to move it.
-   * 2. The partition allocation is in neither the ideal assignment nor the current assignment. Or
-   * those allocations are not valid due to offline or disabled instances.
-   * Otherwise, the rebalancer just keeps the current assignment allocation.
-   *
-   * @param replicaMap             A map contains all the replicas grouped by resource name.
-   * @param activeInstances        All the instances that are live and enabled according to the delay rebalance configuration.
-   * @param idealAssignment        The ideal assignment.
-   * @param currentAssignment      The current assignment that was generated in the previous rebalance.
-   * @param allocatedReplicas      A map of <Instance -> replicas> to return the allocated replicas grouped by the target instance name.
-   * @return The replicas that need to be reassigned.
+   * Keep matching placements and active replacements for unavailable baseline hosts.
    */
   private static Set<AssignableReplica> findToBeAssignedReplicasByComparingWithIdealAssignment(
       Map<String, Set<AssignableReplica>> replicaMap, Set<String> activeInstances,
@@ -406,26 +479,13 @@ public class ClusterModelProvider {
           String pendingAllocation = idealAllocations.iterator().next();
           idealAllocations.remove(pendingAllocation);
         } else if (!currentAllocations.isEmpty()) {
-          // 3. This replica exists in the current assignment but does not appear or has a valid
-          // allocation in the ideal assignment.
-          // This means either 1) that the ideal assignment actually has this replica allocated on
-          // this instance, but it does not show up because the instance is temporarily offline or
-          // disabled (note that all such instances have been filtered out in earlier part of the
-          // logic) or that the most recent version of the ideal assignment was not fetched
-          // correctly from the assignment metadata store.
-          // In either case, the solution is to keep the current assignment. So put this replica
-          // with the allocated instance into the allocatedReplicas map.
+          // Keep the current copy while the baseline host is unavailable.
           String allocatedInstance = currentAllocations.iterator().next();
           allocatedReplicas.computeIfAbsent(allocatedInstance, key -> new HashSet<>()).add(replica);
           // Remove the instance from the record to prevent the same location being processed again.
           currentAllocations.remove(allocatedInstance);
         } else {
-          // 4. This replica is not found in either the ideal assignment or the current assignment
-          // with a valid allocation. This implies that the replica was newly added but was never
-          // assigned in reality or was added so recently that it hasn't shown up in the ideal
-          // assignment (because it's calculation takes longer and is asynchronously calculated).
-          // In that case, we add it to toBeAssignedReplicas so that it will get assigned as a
-          // result of partialRebalance.
+          // Neither assignment has an active home for this baseline replica.
           toBeAssignedReplicas.add(replica);
         }
       }

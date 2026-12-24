@@ -87,6 +87,13 @@ public class ClusterContext {
   // True when WAGED_BEST_EFFORT_PLACEMENT_ENABLED is set on ClusterConfig; places all feasible
   // replicas instead of failing on capacity deficits or missing candidates. Default false.
   private final boolean _bestEffortPlacementEnabled;
+  // Logical IDs of currently enabled and live instances. Populated in best-effort mode so 1-hop
+  // relocation outside the baseline never moves a replica onto a disabled or offline node.
+  private Set<String> _enabledLiveLogicalIds;
+  // Current and in-flight copies, as instanceName -> resourceName -> partitionNames.
+  private Map<String, Map<String, Set<String>>> _liveDataByInstance = Collections.emptyMap();
+  // Logical ID -> resources with unconfirmed homes. Only serving models reserve slots.
+  private Map<String, Set<String>> _reservedHomes;
   private final Map<String, String> _resourceInstanceGroupTags = new HashMap<>();
   // The replicas the totals below are summed over. Kept only when instance tag isolation is on and
   // a capacity key is short, so the deficit can be split across the groups that own them.
@@ -255,6 +262,73 @@ public class ClusterContext {
 
   public boolean isBestEffortPlacementEnabled() {
     return _bestEffortPlacementEnabled;
+  }
+
+  void setEnabledLiveLogicalIds(Set<String> enabledLiveLogicalIds) {
+    _enabledLiveLogicalIds = enabledLiveLogicalIds;
+  }
+
+  public boolean isEnabledLiveLogicalId(String id) {
+    return _enabledLiveLogicalIds == null || _enabledLiveLogicalIds.contains(id);
+  }
+
+  void setLiveDataByInstance(Map<String, Map<String, Set<String>>> liveDataByInstance,
+      boolean respectCurrentSlots) {
+    _liveDataByInstance = liveDataByInstance;
+    if (respectCurrentSlots) {
+      _reservedHomes = new HashMap<>();
+      getBestPossibleAssignment().forEach((resource, plan) -> {
+        for (List<String> homes : plan.getRecord().getListFields().values()) {
+          for (String id : homes) {
+            _reservedHomes.computeIfAbsent(id, key -> new HashSet<>()).add(resource);
+          }
+        }
+      });
+    }
+  }
+
+  /**
+   * @return true if the node's instance, by name and not by logical ID, holds the replica's
+   *         partition or is already bootstrapping it. Always false outside best-effort mode.
+   */
+  public boolean holdsLiveData(AssignableNode node, AssignableReplica replica) {
+    return _liveDataByInstance.getOrDefault(node.getInstanceName(), Collections.emptyMap())
+        .getOrDefault(replica.getResourceName(), Collections.emptySet())
+        .contains(replica.getPartitionName());
+  }
+
+  public void reserveTemporarySlots(Map<String, Set<String>> slots) {
+    slots.forEach((id, resources) ->
+        _reservedHomes.computeIfAbsent(id, key -> new HashSet<>()).addAll(resources));
+  }
+
+  // On a single-slot host, a plan for a different partition cannot be dispatched
+  // until the old copy is gone. Two such plans can wait on each other forever.
+  public boolean slotHeldByOtherPartition(AssignableNode node, AssignableReplica replica) {
+    boolean singleSlot = node.getMaxPartition() == 1;
+    if (_reservedHomes == null
+        || (!singleSlot && replica.getResourceMaxPartitionsPerInstance() != 1)) {
+      return false;
+    }
+    String resource = replica.getResourceName();
+    // A delayed host can retain its own slot, not take a new one while offline.
+    if (!isEnabledLiveLogicalId(node.getLogicalId())) {
+      return !getBestPossibleAssignmentStateMap(resource, replica.getPartitionName())
+          .containsKey(node.getLogicalId());
+    }
+    Map<String, Set<String>> occupied = _liveDataByInstance.get(node.getInstanceName());
+    if (occupied != null) {
+      return (singleSlot || occupied.containsKey(resource)) && !holdsLiveData(node, replica);
+    }
+    Set<String> homes = _reservedHomes.get(node.getLogicalId());
+    return homes != null && (singleSlot || homes.contains(resource))
+        && !isRecoveryHome(resource, replica.getPartitionName(), node.getLogicalId());
+  }
+
+  public boolean isRecoveryHome(String resource, String partition, String id) {
+    ResourceAssignment plan = getBestPossibleAssignment().get(resource);
+    return plan != null && plan.getRecord().getListFields()
+        .getOrDefault(partition, Collections.emptyList()).contains(id);
   }
 
   /**
