@@ -295,6 +295,84 @@ public class TestWagedBestEffortPlacement {
   }
 
   @Test
+  public void testEmergencyDoesNotRedirectAnActiveTarget() throws Exception {
+    // z1-b could take P0 and free z3-a for P1, but no assigned host is inactive.
+    List<InstanceConfig> nodes = hostList("z1-a", "z1-b", "z2-a", "z3-a");
+    ResourceAssignment plan = assign("z2-a:ONLINE,z3-a:ONLINE", "z1-a:ONLINE");
+    ResourceAssignment baseline = assign("z1-b:ONLINE,z2-a:ONLINE", "z1-a:ONLINE,z3-a:ONLINE");
+    ResourceAssignment serving = assign("z2-a:ONLINE", "z1-a:ONLINE");
+    for (int replicas : new int[]{2, 3}) {
+      IdealState target = firstMapping(clusterData(nodes, 2, replicas, 2), baseline, plan,
+          currentStates(serving));
+      Assert.assertEquals(target.getRecord().getMapFields(), plan.getRecord().getMapFields());
+    }
+    CurrentStateOutput sent = currentStates(serving, pendingMessage(RES + "_0", "z3-a"));
+    IdealState target = firstMapping(clusterData(nodes, 2, 2, 2), baseline, plan, sent);
+    Assert.assertEquals(target.getRecord().getMapFields(), plan.getRecord().getMapFields());
+
+    // The same plan and empty CURRENTSTATE after a restart are not a new bootstrap.
+    nodes.get(3).setInstanceOperation(InstanceConstants.InstanceOperation.DISABLE);
+    ResourceControllerDataProvider down = clusterData(nodes, 2, 2, 1);
+    down.getClusterConfig().setDelayRebalaceEnabled(true);
+    down.getClusterConfig().setRebalanceDelayTime(3600 * 1000L);
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    syncPass(down, plan, currentStates(serving), store);
+    ResourceAssignment delayed = store.getBestPossibleAssignment().get(RES);
+    Assert.assertEquals(delayed.getRecord().getMapFields(), plan.getRecord().getMapFields());
+    nodes.get(3).setInstanceOperation(InstanceConstants.InstanceOperation.ENABLE);
+    target = firstMapping(clusterData(nodes, 2, 2, 1), baseline, delayed, currentStates(serving));
+    Assert.assertEquals(target.getRecord().getMapFields(), plan.getRecord().getMapFields());
+  }
+
+  @Test
+  public void testRestoredHomeIsNotAnUnsentBootstrap() throws Exception {
+    // z3-a has P0 on disk but no CURRENTSTATE yet. z1-b cannot take P1.
+    ResourceControllerDataProvider dp =
+        clusterData(hostList("z1-a", "z1-b", "z2-a", "z3-a"), 2, 2, 1);
+    ResourceAssignment shortPlan = assign("z2-a:ONLINE", "z1-a:ONLINE");
+    shortPlan.getRecord().setListField(RES + "_0", Collections.singletonList("z3-a"));
+    ResourceAssignment baseline = assign("z1-b:ONLINE,z2-a:ONLINE", "z1-a:ONLINE,z3-a:ONLINE");
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(Collections.singletonMap(RES, baseline));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, shortPlan));
+    WagedRebalancer reb = newSyncRebalancer(dp, store);
+    try {
+      reb.getChangeDetector().updateSnapshots(dp);
+      // Another pipeline can run before the first message is dispatched.
+      for (int pass = 0; pass < 2; pass++) {
+        IdealState target = compute(reb, dp, currentStates(shortPlan));
+        Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z3-a"), "ONLINE",
+            "pass " + pass);
+        Assert.assertEquals(target.getInstanceStateMap(RES + "_1").keySet(), setOf("z1-a"));
+      }
+      compute(reb, dp, currentStates(assign("z2-a:ONLINE,z3-a:ONLINE", "z1-a:ONLINE")));
+      Assert.assertTrue(store.getBestPossibleAssignment().get(RES).getRecord().getListFields()
+          .isEmpty());
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
+  public void testHomePriorityPreservesReplicaRoles() throws Exception {
+    ResourceControllerDataProvider dp = clusterData(hostList("z1-a", "z2-b"), 1, 2, 1);
+    dp.getIdealState(RES).setStateModelDefRef("MasterSlave");
+    ResourceAssignment plan = assign("z1-a:SLAVE,z2-b:MASTER");
+    ResourceAssignment baseline = assign("z1-a:MASTER,z2-b:SLAVE");
+    CurrentStateOutput cs = currentStates(plan);
+    Map<String, Resource> resources = attachCapacity(dp, cs);
+    Map<String, ResourceAssignment> prior = Collections.singletonMap(RES, plan);
+    ClusterModel model = ClusterModelProvider.generateClusterModelForPartialRebalance(dp, resources,
+        dp.getEnabledLiveInstances(), Collections.singletonMap(RES, baseline), prior);
+    ClusterModelProvider.attachCurrentStateHoldings(model, dp, resources, cs);
+    RebalanceAlgorithm algorithm = ConstraintBasedAlgorithmFactory
+        .getInstance(dp.getClusterConfig().getGlobalRebalancePreference());
+    ResourceAssignment result =
+        WagedRebalanceUtil.calculateAssignment(model, algorithm, prior).get(RES);
+    Assert.assertEquals(result.getRecord().getMapFields(), plan.getRecord().getMapFields());
+  }
+
+  @Test
   public void testAsyncReturnAfterDelay() throws Exception {
     // Check the first mapping. A later pass can hide a drop followed by a re-add.
     ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE");
@@ -324,6 +402,68 @@ public class TestWagedBestEffortPlacement {
   }
 
   @Test
+  public void testReturnDuringSameZoneBootstrapKeepsItsSlot() throws Exception {
+    // P0 is already bootstrapping on z1-b. Reviving z1-a duplicates the zone;
+    // planning P1 there blocks both shards until z1-a has released P0.
+    List<InstanceConfig> nodes = hostList("z1-a", "z1-b", "z2-a", "z3-a", "z4-a");
+    ResourceControllerDataProvider dp = clusterData(nodes, 2, 3, 2);
+    ResourceAssignment plan = assign("z1-b:ONLINE,z2-a:ONLINE", "z3-a:ONLINE,z4-a:ONLINE");
+    CurrentStateOutput cs = currentStates(
+        assign("z1-a:OFFLINE,z2-a:ONLINE", "z3-a:ONLINE,z4-a:ONLINE"),
+        pendingMessage(RES + "_0", "z1-b"));
+    IdealState target = firstMapping(dp, plan, plan, cs);
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z1-a"), "OFFLINE");
+    Assert.assertFalse(target.getPreferenceList(RES + "_1").contains("z1-a"));
+
+    // The replacement can be a temporary MIN copy, absent from the persisted plan.
+    ResourceAssignment delayed = assign("z1-a:ONLINE,z2-a:ONLINE", "z3-a:ONLINE,z4-a:ONLINE");
+    delayed.getRecord().setListField(RES + "_0", Collections.singletonList("z1-a"));
+    target = firstMapping(dp, delayed, delayed, cs);
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z1-a"), "OFFLINE");
+    Assert.assertTrue(target.getPreferenceList(RES + "_0").contains("z1-b"));
+
+    // Even after z1-b comes online, do not delete z1-a with only one active peer.
+    ResourceAssignment one = assign("z1-b:ONLINE");
+    dp = clusterData(hostList("z1-a", "z1-b"), 1, 3, 2);
+    target = firstMapping(dp, one, one, currentStates(assign("z1-a:OFFLINE,z1-b:ONLINE")));
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z1-a"), "OFFLINE");
+  }
+
+  @Test
+  public void testReleasedZonePeerCanCoverAnotherMinimum() throws Exception {
+    // The temporary copy replaced z1-old in its own zone. After z1-old drops the
+    // duplicate, it is the only slot that can bring the other partition back to MIN.
+    List<InstanceConfig> nodes = hostList("z1-old", "z1-new", "z2-b", "z3-c", "z4-d", "z5-e");
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true,
+        setOf("z1-old", "z1-new", "z2-b", "z3-c"), 1);
+    ResourceAssignment prior = assign("z1-old:ONLINE,z2-b:ONLINE", "z3-c:ONLINE,z4-d:ONLINE,z5-e:ONLINE");
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(Collections.singletonMap(RES, new ResourceAssignment(prior.getRecord())));
+    prior.getRecord().setListField(RES + "_0", Arrays.asList("z1-old", "z1-new"));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, prior));
+    RebalanceAlgorithm algorithm = ConstraintBasedAlgorithmFactory.getInstance(
+        dp.getClusterConfig().getGlobalRebalancePreference());
+    WagedRebalancer reb = new WagedRebalancer(store, algorithm, Optional.empty());
+    try {
+      reb.setPartialRebalanceAsyncMode(false);
+      for (boolean released : new boolean[]{false, true}) {
+        CurrentStateOutput cs = currentStates(assign("z1-new:ONLINE,z2-b:ONLINE", "z3-c:ONLINE"));
+        if (!released) {
+          cs.setCurrentState(RES, new Partition(RES + "_0"), "z1-old", "OFFLINE");
+        }
+        ResourceAssignment target = reb.emergencyRebalance(dp, attachCapacity(dp, cs),
+            dp.getAssignableInstances(), cs, algorithm).get(RES);
+        Assert.assertEquals(target.getReplicaMap(new Partition(RES + "_1")).containsKey("z1-old"), released);
+      }
+      Assert.assertEquals(store.getBestPossibleAssignment().get(RES).getRecord().getMapFields(),
+          assign("z1-new:ONLINE,z2-b:ONLINE", "z3-c:ONLINE,z4-d:ONLINE,z5-e:ONLINE")
+              .getRecord().getMapFields());
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
   public void testShortBaselineReleasesReplacedDiskAfterMinimumIsServing() throws Exception {
     ResourceControllerDataProvider dp = clusterData(hostList("z1-a", "z1-b", "z2-c"), 1, 3, 2);
     ResourceAssignment plan = assign("z1-b:ONLINE,z2-c:ONLINE");
@@ -334,6 +474,31 @@ public class TestWagedBestEffortPlacement {
       ResourceAssignment stale = assign("z1-a:ONLINE,z2-c:ONLINE,z3-d:ONLINE");
       target = mapping(dp, stale, plan, current, async);
       Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z1-a"), "DROPPED");
+    }
+  }
+
+  @Test
+  public void testCleanDiskWaitsForReplacementBeforeReuse() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z1-b", "z2-a", "z3-a");
+    ResourceAssignment saved = assign("z2-a:ONLINE,z3-a:ONLINE", "z1-a:ONLINE");
+    ResourceAssignment serving = assign("z2-a:ONLINE", "z1-a:ONLINE");
+    Set<String> live = setOf("z1-a", "z1-b", "z2-a");
+    ResourceControllerDataProvider down = buildClusterData(nodes, 2, 2, 1, true, live, 1);
+    ResourceAssignment plan = calculateEmergency(down, live, saved, currentStates(serving));
+    Assert.assertEquals(plan.getReplicaMap(new Partition(RES + "_0")).get("z1-b"), "ONLINE");
+
+    ResourceControllerDataProvider dp = clusterData(nodes, 2, 2, 1);
+    WagedRebalancer reb = newSyncRebalancer(dp);
+    try {
+      reb.getAssignmentMetadataStore().persistBestPossibleAssignment(
+          Collections.singletonMap(RES, plan));
+      CurrentStateOutput pending = currentStates(serving, pendingMessage(RES + "_0", "z1-b"));
+      Assert.assertFalse(compute(reb, dp, pending).getPreferenceList(RES + "_1").contains("z3-a"));
+      compute(reb, dp, currentStates(plan));
+      Assert.assertEquals(compute(reb, dp, currentStates(plan))
+          .getInstanceStateMap(RES + "_1").get("z3-a"), "ONLINE");
+    } finally {
+      reb.close();
     }
   }
 
@@ -367,6 +532,150 @@ public class TestWagedBestEffortPlacement {
         updated.countDown();
       }
       return changed;
+    }
+  }
+
+  @Test
+  public void testCapacityArrivesBeforeApplyingPartial() throws Exception {
+    // Only P0 can use the last pod in z1. Either the pod or its baseline may arrive last.
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z5-d", "z4-e", "z1-f");
+    ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE,z4-e:ONLINE",
+        "z3-c:ONLINE,z5-d:ONLINE,z1-f:ONLINE");
+    ResourceAssignment live = assign("z2-b:ONLINE,z3-c:ONLINE", "z1-a:ONLINE,z5-d:ONLINE");
+    for (String event : Arrays.asList("join", "registered", "baseline", "pending")) {
+      boolean pending = event.equals("pending");
+      boolean lateBaseline = event.equals("baseline");
+      ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true,
+          lateBaseline ? null : setOf("z1-a", "z2-b", "z3-c", "z5-d", "z4-e"), 1);
+      SignallingStore store = new SignallingStore();
+      store.persistBaseline(Collections.singletonMap(RES, lateBaseline
+          ? assign("z2-b:ONLINE,z3-c:ONLINE,z4-e:ONLINE", "z1-a:ONLINE,z5-d:ONLINE") : baseline));
+      store.persistBestPossibleAssignment(Collections.singletonMap(RES, live));
+      WagedRebalancer reb = newSyncRebalancer(dp, store);
+      try {
+        reb.setPartialRebalanceAsyncMode(true);
+        reb.getChangeDetector().updateSnapshots(dp);
+        if (event.equals("registered")) {
+          // The last pod counts as active for delay, but it has no session yet.
+          CurrentStateOutput current = currentStates(live);
+          reb.computeBestPossibleAssignment(dp, attachCapacity(dp, current),
+              dp.getAssignableInstances(), current, ConstraintBasedAlgorithmFactory.getInstance(
+                  dp.getClusterConfig().getGlobalRebalancePreference()));
+        } else {
+          compute(reb, dp, currentStates(live));
+        }
+        Assert.assertTrue(store.updated.await(10, TimeUnit.SECONDS));
+        Assert.assertTrue(store.getBestPossibleAssignment().get(RES)
+            .getReplicaMap(new Partition(RES + "_0")).containsKey("z4-e"));
+
+        reb.close();
+        if (lateBaseline) {
+          store.persistBaseline(Collections.singletonMap(RES, baseline));
+        }
+        ResourceControllerDataProvider all = clusterData(nodes, 2, 3, 2);
+        reb = newSyncRebalancer(all, store);
+        reb.setPartialRebalanceAsyncMode(true);
+        reb.getChangeDetector().updateSnapshots(all);
+        CurrentStateOutput cs = pending ? currentStates(live, pendingMessage(RES + "_0", "z4-e"))
+            : currentStates(live);
+        IdealState target = compute(reb, all, cs);
+        Assert.assertEquals(target.getPreferenceList(RES + "_0").contains("z4-e"), pending);
+        reb.setPartialRebalanceAsyncMode(false);
+        target = compute(reb, all, cs);
+        Assert.assertEquals(target.getPreferenceList(RES + "_0").contains("z1-f"), !pending);
+        Assert.assertEquals(target.getPreferenceList(RES + "_1").contains("z4-e"), !pending);
+      } finally {
+        reb.close();
+      }
+    }
+  }
+
+  @Test
+  public void testReturningDiskBeatsUnsentReplacement() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-old", "z4-spare");
+    nodes.forEach(node -> node.setDomain(node.getDomain() + ",id=app-" + node.getInstanceName()));
+    ResourceControllerDataProvider dp = clusterData(nodes, 1, 3, 2);
+    dp.getClusterConfig().setTopology("/zone/instance/id");
+    ResourceAssignment prior = assign("z1-a:ONLINE,z2-b:ONLINE");
+    ResourceAssignment proposed = assign("z1-a:ONLINE,z2-b:ONLINE,z4-spare:ONLINE");
+    String name = RES + "_0";
+    prior.getRecord().setListField(name, Collections.singletonList("app-z3-old"));
+    proposed.getRecord().setListField(name, Collections.singletonList("app-z3-old"));
+    for (boolean carried : new boolean[]{false, true}) {
+      CurrentStateOutput cs = currentStates(prior);
+      if (carried) {
+        cs.setCurrentState(RES, new Partition(name), "z3-old", "OFFLINE");
+      }
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      store.persistBaseline(Collections.singletonMap(RES, proposed));
+      store.persistBestPossibleAssignment(Collections.singletonMap(RES, prior));
+      store.cachePartial(Collections.singletonMap(RES, proposed),
+          new AssignmentMetadataStore.PendingPartial(store.getBestPossibleVersion() + 1,
+              setOf("z1-a", "z2-b", "z4-spare"), store.getBaseline(), store.getBestPossibleAssignment()));
+      WagedRebalancer reb = newSyncRebalancer(dp, store);
+      try {
+        reb.getChangeDetector().updateSnapshots(dp);
+        IdealState next = compute(reb, dp, cs);
+        Assert.assertEquals(next.getInstanceStateMap(name),
+            ImmutableMap.of("z1-a", "ONLINE", "z2-b", "ONLINE", "z3-old", "ONLINE"));
+      } finally {
+        reb.close();
+      }
+    }
+  }
+
+  @Test
+  public void testUnsentBaselineChoiceMustNotBlockMinimum() throws Exception {
+    // z3-c was the last free host. Now z2-d can take P0, but P1 still needs z3-c.
+    ResourceControllerDataProvider dp = buildClusterData(
+        hostList("z1-a", "z2-b", "z3-c", "z2-d", "z4-e", "z5-f"), 2, 3, 2, true,
+        setOf("z1-a", "z2-b", "z3-c", "z2-d"), 1);
+    ResourceAssignment live = assign("z1-a:ONLINE", "z2-b:ONLINE");
+    Map<String, ResourceAssignment> baseline = Collections.singletonMap(RES,
+        assign("z1-a:ONLINE,z3-c:ONLINE,z2-d:ONLINE", "z2-b:ONLINE,z4-e:ONLINE,z5-f:ONLINE"));
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(baseline);
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, live));
+    store.cachePartial(Collections.singletonMap(RES, assign("z1-a:ONLINE,z3-c:ONLINE", "z2-b:ONLINE")),
+        new AssignmentMetadataStore.PendingPartial(store.getBestPossibleVersion() + 1,
+            setOf("z1-a", "z2-b", "z3-c"), baseline, Collections.singletonMap(RES, live)));
+    WagedRebalancer reb = newSyncRebalancer(dp, store);
+    try {
+      reb.getChangeDetector().updateSnapshots(dp);
+      IdealState result = compute(reb, dp, currentStates(live));
+      Assert.assertEquals(result.getRecord().getMapFields(),
+          assign("z1-a:ONLINE,z2-d:ONLINE", "z2-b:ONLINE,z3-c:ONLINE").getRecord().getMapFields());
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
+  public void testPartialCannotClaimTheTemporaryMinSlot() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f");
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true,
+        setOf("z1-a", "z2-b", "z5-e", "z6-f"), 1);
+    ResourceAssignment prior = assign("z1-a:ONLINE,z2-b:ONLINE", "z3-c:ONLINE,z4-d:ONLINE,z5-e:ONLINE");
+    ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE,z6-f:ONLINE",
+        "z3-c:ONLINE,z4-d:ONLINE,z5-e:ONLINE");
+    SignallingStore store = new SignallingStore();
+    store.persistBaseline(Collections.singletonMap(RES, baseline));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, prior));
+    RebalanceAlgorithm algorithm = ConstraintBasedAlgorithmFactory.getInstance(
+        dp.getClusterConfig().getGlobalRebalancePreference());
+    WagedRebalancer reb = new WagedRebalancer(store, algorithm, Optional.empty());
+    try {
+      reb.setPartialRebalanceAsyncMode(true);
+      CurrentStateOutput cs = currentStates(assign("z1-a:ONLINE,z2-b:ONLINE", "z5-e:ONLINE"));
+      ResourceAssignment overlay = reb.emergencyRebalance(dp, attachCapacity(dp, cs),
+          dp.getAssignableInstances(), cs, algorithm).get(RES);
+      Assert.assertEquals(overlay.getReplicaMap(new Partition(RES + "_1")).get("z6-f"), "ONLINE");
+      // Partial records the two absent homes, but neither partition owns z6-f permanently.
+      Assert.assertTrue(store.updated.await(10, TimeUnit.SECONDS));
+      Assert.assertEquals(store.getBestPossibleAssignment().get(RES).getRecord().getMapFields(),
+          prior.getRecord().getMapFields());
+    } finally {
+      reb.close();
     }
   }
 
@@ -450,6 +759,45 @@ public class TestWagedBestEffortPlacement {
   }
 
   @Test
+  public void testTemporaryBootstrapLostBeforePendingWasObserved() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-temp");
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 1, 3, 2, true, setOf("z1-a"), 1);
+    dp.getClusterConfig().setPersistBestPossibleAssignment(true);
+    IdealState desired = dp.getIdealState(RES);
+    String part = RES + "_0";
+    desired.setPreferenceList(part, Arrays.asList("z1-a", "z2-b", "z3-c", "z4-temp"));
+    ResourceAssignment prior = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE");
+    for (String target : Arrays.asList("ONLINE", "OFFLINE")) {
+      desired.setInstanceStateMap(part, ImmutableMap.of("z1-a", "ONLINE", "z4-temp", target));
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      syncPass(dp, prior, currentStates(assign("z1-a:ONLINE")), store);
+      ResourceAssignment saved = store.getBestPossibleAssignment().get(RES);
+      Assert.assertEquals(saved.getReplicaMap(new Partition(part)), Collections.singletonMap("z1-a", "ONLINE"));
+      Assert.assertEquals(saved.getRecord().getListField(part).contains("z4-temp"), target.equals("ONLINE"));
+    }
+  }
+
+  @Test
+  public void testTemporaryMinCopyIsRememberedButNotCounted() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d");
+    nodes.get(1).setInstanceOperation(InstanceConstants.InstanceOperation.DISABLE);
+    ResourceControllerDataProvider dp = clusterData(nodes, 1, 3, 2);
+    dp.getClusterConfig().setDelayRebalaceEnabled(true);
+    dp.getClusterConfig().setRebalanceDelayTime(3600 * 1000L);
+    ResourceAssignment prior = assign("z1-a:ONLINE,z2-b:ONLINE,z4-d:ONLINE");
+    for (CurrentStateOutput cs : Arrays.asList(
+        currentStates(assign("z1-a:ONLINE,z2-b:OFFLINE,z3-c:ONLINE,z4-d:ONLINE")),
+        currentStates(assign("z1-a:ONLINE,z2-b:OFFLINE,z4-d:ONLINE"),
+            pendingMessage(RES + "_0", "z3-c")))) {
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      syncPass(dp, prior, cs, store);
+      ResourceAssignment plan = store.getBestPossibleAssignment().get(RES);
+      Assert.assertEquals(plan.getRecord().getMapFields(), prior.getRecord().getMapFields());
+      Assert.assertEquals(plan.getRecord().getListField(RES + "_0"), Arrays.asList("z2-b", "z3-c"));
+    }
+  }
+
+  @Test
   public void testCompetingMinCopiesRespectTheOnlySpare() throws Exception {
     // Both partitions have two hosts in the delay window. The only spare is
     // already bootstrapping one of them, or has restarted with that data.
@@ -467,6 +815,62 @@ public class TestWagedBestEffortPlacement {
       Assert.assertEquals(calculateEmergency(dp, dp.getAssignableInstances(), plan,
           currentStates(current)).getReplicaMap(new Partition(owner)).get("z7-g"), "ONLINE");
     }
+  }
+
+  @Test
+  public void testReturnAndAnotherExpiryInSamePass() throws Exception {
+    // The last P0 host expires as z5-e returns without a previous session record.
+    // Even though P0 is empty, the returning slot belongs to P1.
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f");
+    Set<String> live = setOf("z4-d", "z5-e");
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true, live, 1);
+    ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE",
+        "z4-d:ONLINE,z5-e:ONLINE,z6-f:ONLINE");
+    CurrentStateOutput cs = new CurrentStateOutput();
+    cs.setCurrentState(RES, new Partition(RES + "_1"), "z4-d", "ONLINE");
+    ResourceAssignment shortPlan = assign("z3-c:ONLINE", "z4-d:ONLINE");
+    IdealState target = firstMapping(dp, baseline, shortPlan, cs);
+    Assert.assertTrue(target.getPreferenceList(RES + "_0").isEmpty());
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_1").keySet(), setOf("z4-d"));
+    target = mapping(dp, baseline, shortPlan, cs, false);
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_1").keySet(), live);
+
+    // A second P1 host expires in this pass too. The baseline agrees with every
+    // surviving copy but points z5-e at P0. The saved P1 home is stronger evidence.
+    ResourceAssignment previous = assign("z1-a:ONLINE", "z4-d:ONLINE,z6-f:ONLINE");
+    previous.getRecord().setListField(RES + "_1", Collections.singletonList("z5-e"));
+    ResourceAssignment stale = assign("z1-a:ONLINE,z2-b:ONLINE,z5-e:ONLINE",
+        "z3-c:ONLINE,z4-d:ONLINE,z6-f:ONLINE");
+    target = firstMapping(dp, stale, previous, cs);
+    Assert.assertTrue(target.getPreferenceList(RES + "_0").isEmpty());
+    Assert.assertEquals(target.getInstanceStateMap(RES + "_1").keySet(), live);
+  }
+
+  @Test
+  public void testCleanReturnUsesLastPlacementNotStaleBaseline() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d");
+    nodes.forEach(n -> n.setDomain(n.getDomain() + ",id=app-" + n.getInstanceName()));
+    ResourceAssignment actual = assign("z1-a:ONLINE,z3-c:ONLINE", "z2-b:ONLINE,z4-d:ONLINE");
+    ResourceAssignment baseline = assign("z1-a:ONLINE,z2-b:ONLINE", "z3-c:ONLINE,z4-d:ONLINE");
+    Set<String> live = setOf("z4-d");
+    ResourceControllerDataProvider down = buildClusterData(nodes, 2, 2, 1, true, live, 1);
+    down.getClusterConfig().setTopology("/zone/instance/id");
+    CurrentStateOutput cs = new CurrentStateOutput();
+    Partition p1 = new Partition(RES + "_1");
+    cs.setCurrentState(RES, p1, "z4-d", "ONLINE");
+    ResourceAssignment shortPlan = calculateEmergency(down, live, actual, cs);
+    Assert.assertEquals(shortPlan.getReplicaMap(p1).keySet(), live);
+
+    // The new instance name is different, but the logical ID and the disk did not change.
+    nodes.set(1, buildNodeConfig("z2-new", "z2", 1));
+    nodes.get(1).setDomain("zone=z2,instance=z2-new,id=app-z2-b");
+    live = setOf("z4-d", "z2-new");
+    ResourceControllerDataProvider back = buildClusterData(nodes, 2, 2, 1, true, live, 1);
+    back.getClusterConfig().setTopology("/zone/instance/id");
+    IdealState target = firstMapping(back, baseline, shortPlan, cs);
+    Assert.assertEquals(target.getInstanceStateMap(p1.getPartitionName()).keySet(), setOf("z4-d"));
+    target = mapping(back, baseline, shortPlan, cs, false);
+    Assert.assertEquals(target.getInstanceStateMap(p1.getPartitionName()).keySet(), live);
   }
 
   @Test
@@ -526,6 +930,21 @@ public class TestWagedBestEffortPlacement {
       return compute(reb, dp, cs);
     } finally {
       reb.close();
+    }
+  }
+
+  @Test
+  public void testExpiryKeepsSurvivorsWhenOnlyTwoZonesRemain() throws Exception {
+    List<InstanceConfig> nodes = hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z6-f");
+    ResourceAssignment before = assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE",
+        "z4-d:ONLINE,z5-e:ONLINE,z6-f:ONLINE");
+    Partition p0 = new Partition(RES + "_0");
+    for (String lost : before.getReplicaMap(p0).keySet()) {
+      Set<String> live = new HashSet<>(before.getReplicaMap(p0).keySet());
+      live.remove(lost);
+      ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 3, 2, true, live, 1);
+      ResourceAssignment result = calculateEmergency(dp, live, before, null);
+      Assert.assertEquals(result.getReplicaMap(p0).keySet(), live);
     }
   }
 
@@ -794,6 +1213,43 @@ public class TestWagedBestEffortPlacement {
   }
 
   @Test
+  public void testShortBaselineRetriesOnlyAfterARealSlotRelease() throws Exception {
+    ResourceControllerDataProvider dp =
+        clusterData(hostList("z1-a", "z1-b", "z2-c", "z3-d"), 2, 2, 1);
+    ResourceAssignment before = assign("z2-c:ONLINE,z3-d:ONLINE", "z1-a:ONLINE");
+    ResourceAssignment replaced = assign("z2-c:ONLINE,z1-b:ONLINE", "z1-a:ONLINE");
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(Collections.singletonMap(RES, before));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, before));
+    RebalanceAlgorithm actual = ConstraintBasedAlgorithmFactory.getInstance(
+        dp.getClusterConfig().getGlobalRebalancePreference());
+    List<RebalanceScopeType> scopes = new ArrayList<>();
+    WagedRebalancer reb = new WagedRebalancer(store, model -> {
+      scopes.add(model.getRebalanceScopeType());
+      return actual.calculate(model);
+    }, Optional.empty());
+    try {
+      reb.setPartialRebalanceAsyncMode(false);
+      compute(reb, dp, currentStates(before));
+      Assert.assertEquals(store.getBaseline().get(RES).getRecord().getMapFields(),
+          before.getRecord().getMapFields());
+      // The only spare was in P1's zone. It replaced P0 on z3-d after an outage.
+      store.persistBestPossibleAssignment(Collections.singletonMap(RES, replaced));
+      CurrentStateOutput dropping = currentStates(replaced);
+      dropping.setCurrentState(RES, new Partition(RES + "_0"), "z3-d", "OFFLINE");
+      compute(reb, dp, dropping);
+      Assert.assertEquals(Collections.frequency(scopes, RebalanceScopeType.GLOBAL_BASELINE), 1);
+      for (int i = 0; i < 2; i++) {
+        IdealState next = compute(reb, dp, currentStates(replaced));
+        Assert.assertEquals(next.getInstanceStateMap(RES + "_1").get("z3-d"), "ONLINE");
+        Assert.assertEquals(Collections.frequency(scopes, RebalanceScopeType.GLOBAL_BASELINE), 2);
+      }
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
   public void testEmptyPlanDoesNotPromoteTwoReturningDisksInOneZone() throws Exception {
     // A temporary MIN copy and the original return together after every host expired.
     ResourceControllerDataProvider dp =
@@ -851,6 +1307,294 @@ public class TestWagedBestEffortPlacement {
     store.reset();
     Assert.assertFalse(store.cachePartial(old, pending));
     Assert.assertTrue(store.getBestPossibleAssignment().isEmpty());
+  }
+
+  @Test
+  public void testTemporaryDiskDoesNotDisplaceAnOriginalOnMassReturn() throws Exception {
+    ResourceControllerDataProvider dp =
+        clusterData(hostList("z1-temp", "z2-b", "z3-c", "z4-d"), 1, 3, 2);
+    ResourceAssignment baseline = assign("z2-b:ONLINE,z3-c:ONLINE,z4-d:ONLINE");
+    ResourceAssignment empty = new ResourceAssignment(RES);
+    empty.getRecord().setListField(RES + "_0", Arrays.asList("z1-temp", "z2-b", "z3-c", "z4-d"));
+    CurrentStateOutput returned =
+        currentStates(assign("z1-temp:OFFLINE,z2-b:OFFLINE,z3-c:OFFLINE,z4-d:OFFLINE"));
+    for (boolean async : new boolean[]{false, true}) {
+      IdealState target = mapping(dp, baseline, empty, returned, async);
+      Assert.assertEquals(target.getInstanceStateMap(RES + "_0").get("z1-temp"), "OFFLINE");
+      if (!async) {
+        Assert.assertEquals(new HashSet<>(target.getPreferenceList(RES + "_0")),
+            setOf("z2-b", "z3-c", "z4-d"));
+      }
+    }
+  }
+
+  @Test
+  public void testGlobalCompletesBaselineBeforePartialFillsTheGap() throws Exception {
+    // A and C recovered each other's shards. F shares A's zone. Global can redirect its
+    // tentative P1 on C to F. Partial can then fill P0 on F without moving A or C.
+    ResourceControllerDataProvider dp = clusterData(
+        hostList("z1-a", "z2-b", "z3-c", "z4-d", "z5-e", "z1-f"), 2, 3, 2);
+    ResourceAssignment old = assign("z1-a:ONLINE,z2-b:ONLINE", "z3-c:ONLINE,z4-d:ONLINE,z5-e:ONLINE");
+    ResourceAssignment live = assign("z2-b:ONLINE,z3-c:ONLINE", "z1-a:ONLINE,z4-d:ONLINE,z5-e:ONLINE");
+    MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+    store.persistBaseline(Collections.singletonMap(RES, old));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, live));
+    WagedRebalancer reb = newSyncRebalancer(dp, store);
+    try {
+      IdealState target = compute(reb, dp, currentStates(live));
+      Assert.assertEquals(store.getBaseline().get(RES).getRecord().getMapFields(),
+          assign("z1-a:ONLINE,z2-b:ONLINE,z3-c:ONLINE", "z1-f:ONLINE,z4-d:ONLINE,z5-e:ONLINE")
+              .getRecord().getMapFields());
+      Assert.assertEquals(target.getRecord().getMapFields(),
+          assign("z2-b:ONLINE,z3-c:ONLINE,z1-f:ONLINE", "z1-a:ONLINE,z4-d:ONLINE,z5-e:ONLINE")
+              .getRecord().getMapFields());
+    } finally {
+      reb.close();
+    }
+  }
+
+  @Test
+  public void testGlobalHopIsLimitedToThisCalculation() throws Exception {
+    ResourceControllerDataProvider dp =
+        clusterData(hostList("z1-a", "z1-b", "z2-a", "z3-a"), 2, 2, 1);
+    ResourceAssignment old = assign("z2-a:ONLINE,z3-a:ONLINE", "z1-a:ONLINE");
+    ResourceAssignment live = assign("z2-a:ONLINE", "z1-a:ONLINE");
+    ResourceAssignment full = assign("z2-a:ONLINE,z1-b:ONLINE", "z1-a:ONLINE,z3-a:ONLINE");
+    for (boolean rebuild : new boolean[]{true, false}) {
+      for (boolean pending : new boolean[]{false, true}) {
+        CurrentStateOutput cs = pending ? currentStates(live, pendingMessage(RES + "_0", "z3-a"))
+            : currentStates(live);
+        Map<String, Resource> resources = attachCapacity(dp, cs);
+        Map<String, ResourceAssignment> prior = Collections.singletonMap(RES, old);
+        ClusterModel model = ClusterModelProvider.generateClusterModelForBaseline(dp, resources,
+            dp.getAssignableInstances(), rebuild ? Collections.singletonMap(
+                HelixConstants.ChangeType.INSTANCE_CONFIG, setOf("z1-b")) : Collections.emptyMap(), prior);
+        ClusterModelProvider.attachCurrentStateHoldings(model, dp, resources, cs);
+        RebalanceAlgorithm algorithm = ConstraintBasedAlgorithmFactory.getInstance(
+            dp.getClusterConfig().getGlobalRebalancePreference());
+        ResourceAssignment result = WagedRebalanceUtil.calculateAssignment(model, algorithm, prior).get(RES);
+        Assert.assertEquals(result.getRecord().getMapFields(),
+            (rebuild && !pending ? full : old).getRecord().getMapFields());
+      }
+    }
+  }
+
+  @Test
+  public void testRelocationNeverMovesLiveCopiesAndScales() throws Exception {
+    Partition p0 = new Partition(RES + "_0");
+    Partition p1 = new Partition(RES + "_1");
+    // Partition 1 lost its z4 copy and the only free host, z1-sp, is in its other zone. Moving
+    // partition 0's copy off z3-n1 would make room, but a live copy never moves, in any scope.
+    List<InstanceConfig> trapNodes = hostList("z1-n1", "z1-sp", "z2-n1", "z3-n1", "z4-dead");
+    ResourceAssignment prior = assign("z2-n1:MASTER,z3-n1:SLAVE", "z1-n1:MASTER,z4-dead:SLAVE");
+    Set<String> fourLive = setOf("z1-n1", "z1-sp", "z2-n1", "z3-n1");
+    ResourceControllerDataProvider slotOnly = buildClusterData(trapNodes, 2, 2, 1, true, fourLive, 1);
+    slotOnly.getIdealState(RES).setStateModelDefRef("MasterSlave");
+    slotOnly.getClusterConfig().setInstanceCapacityKeys(Collections.emptyList());
+    slotOnly.getClusterConfig().setDefaultInstanceCapacityMap(Collections.emptyMap());
+    slotOnly.getClusterConfig().setDefaultPartitionWeightMap(Collections.emptyMap());
+    trapNodes.forEach(ic -> ic.setInstanceCapacityMap(Collections.emptyMap()));
+    Map<String, Map<String, String>> unmoved =
+        assign("z2-n1:MASTER,z3-n1:SLAVE", "z1-n1:MASTER").getRecord().getMapFields();
+    Assert.assertEquals(calculateEmergency(slotOnly, fourLive, prior, null).getRecord().getMapFields(), unmoved);
+    Assert.assertEquals(calc(slotOnly, fourLive, prior, prior).getRecord().getMapFields(), unmoved);
+    ResourceControllerDataProvider baselineData = clusterData(trapNodes.subList(0, 4), 2, 2, 1);
+    baselineData.getIdealState(RES).setStateModelDefRef("MasterSlave");
+    Assert.assertEquals(calc(baselineData, null, prior, null).getRecord().getMapFields(), unmoved);
+    // A baseline never hops a live copy either. Partition 0's live copy on z3-n1 is missing from
+    // the previous baseline, and its data wins the tie with z1-sp. Hopping it to z1-sp would make
+    // room for partition 1.
+    ResourceAssignment live = assign("z2-n1:ONLINE,z3-n1:ONLINE", "z1-n1:ONLINE");
+    MockAssignmentMetadataStore liveStore = new MockAssignmentMetadataStore();
+    syncPass(clusterData(trapNodes.subList(0, 4), 2, 2, 1), assign("z2-n1:ONLINE", "z1-n1:ONLINE"),
+        currentStates(live), liveStore);
+    Assert.assertEquals(liveStore.getBaseline().get(RES).getRecord().getMapFields(),
+        live.getRecord().getMapFields());
+    // Partition 0's z3-n1 copy is only planned in this run, so it can still make room.
+    ResourceAssignment hopped =
+        calc(slotOnly, fourLive, prior, assign("z2-n1:MASTER", "z1-n1:MASTER,z4-dead:SLAVE"));
+    Assert.assertEquals(hopped.getReplicaMap(p0), ImmutableMap.of("z2-n1", "MASTER", "z1-sp", "SLAVE"));
+    Assert.assertEquals(hopped.getReplicaMap(p1), ImmutableMap.of("z1-n1", "MASTER", "z3-n1", "SLAVE"));
+
+    assertZoneEditMovesNoLiveCopy();
+    List<InstanceConfig> cliqueNodes = IntStream.range(0, 600).mapToObj(i -> buildNodeConfig(
+        String.format("zone%02d-n%03d", (i % 20) + 1, i), String.format("zone%02d", (i % 20) + 1), 1,
+        i < 100 ? "tagFull" : "tagSpare")).collect(Collectors.toList());
+    ResourceControllerDataProvider cliqueData = clusterData(cliqueNodes, 100, 3, 2);
+    cliqueData.getIdealState(RES).setInstanceGroupTag("tagFull");
+    long startMs = System.currentTimeMillis();
+    ResourceAssignment cliqueOut = calc(cliqueData, null, null, null);
+    Assert.assertTrue(System.currentTimeMillis() - startMs < 30000L);
+    Assert.assertEquals(cliqueOut.getMappedPartitions().stream().mapToInt(p -> cliqueOut.getReplicaMap(p).size()).sum(),
+        100);
+  }
+
+  private static void assertZoneEditMovesNoLiveCopy() throws Exception {
+    for (boolean threeLevel : new boolean[]{false, true}) {
+      Map<ClusterConfig.GlobalRebalancePreferenceKey, Integer> pref = ImmutableMap.of(
+          ClusterConfig.GlobalRebalancePreferenceKey.EVENNESS, 1,
+          ClusterConfig.GlobalRebalancePreferenceKey.LESS_MOVEMENT, 1,
+          ClusterConfig.GlobalRebalancePreferenceKey.FORCE_BASELINE_CONVERGE, 0);
+      Map<String, String> before = new LinkedHashMap<>(assign(
+          "n0:zone01,n1:zone04,n2:zone02,n3:zone02,n4:zone03,n5:zone04").getReplicaMap(new Partition(RES + "_0")));
+      Map<String, String> after = new LinkedHashMap<>(before);
+      after.put("n1", "zone01");
+      ResourceAssignment seed = assign("n0:ONLINE,n1:ONLINE,n2:ONLINE", "n3:ONLINE,n4:ONLINE,n5:ONLINE");
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      store.persistBaseline(Collections.singletonMap(RES, seed));
+      store.persistBestPossibleAssignment(Collections.singletonMap(RES, seed));
+      WagedRebalancer reb =
+          new WagedRebalancer(store, ConstraintBasedAlgorithmFactory.getInstance(pref), Optional.empty());
+      reb.setGlobalRebalanceAsyncMode(false);
+      reb.setPartialRebalanceAsyncMode(false);
+      CurrentStateOutput cur = currentStates(seed);
+      try {
+        for (int step = 0; step < 14; step++) {
+          Map<String, String> activeZones = step == 0 ? before : after;
+          List<InstanceConfig> nodes = activeZones.entrySet().stream().map(e -> {
+            InstanceConfig ic = buildNodeConfig(e.getKey(), e.getValue(), 1);
+            if (threeLevel) { ic.setDomain("zone=" + e.getValue() + ",host=" + e.getKey() + ",id=l-" + e.getKey()); }
+            return ic;
+          }).collect(Collectors.toList());
+          ResourceControllerDataProvider dp = clusterData(nodes, 2, 3, 2);
+          if (threeLevel) { dp.getClusterConfig().setTopology("/zone/host/id"); }
+          dp.getClusterConfig().setGlobalRebalancePreference(pref);
+          IdealState out = reb.computeNewIdealStates(dp, attachCapacity(dp, cur), cur).get(RES);
+          CurrentStateOutput next = new CurrentStateOutput();
+          Set<String> usedHosts = new HashSet<>();
+          for (int i = 0; i < 2; i++) {
+            Partition p = new Partition(RES + "_" + i);
+            Map<String, String> desired = Optional.ofNullable(out.getInstanceStateMap(p.getPartitionName()))
+                .orElse(Collections.emptyMap());
+            Map<String, String> current = cur.getCurrentStateMap(RES, p);
+            Set<String> hosts = new TreeSet<>(current.keySet());
+            hosts.addAll(desired.keySet());
+            Set<String> onlineZones = new HashSet<>();
+            for (String h : hosts) {
+              String cst = current.get(h);
+              String des = desired.getOrDefault(h, "DROPPED");
+              String nst = "ONLINE".equals(des) ? "ONLINE" : "OFFLINE".equals(des) ? (cst == null ? null : "OFFLINE")
+                  : ("ONLINE".equals(cst) ? "OFFLINE" : null);
+              if (nst != null) {
+                next.setCurrentState(RES, p, h, nst);
+                Assert.assertTrue(usedHosts.add(h) && (!"ONLINE".equals(nst) || step == 0
+                    || onlineZones.add(activeZones.get(h))));
+              }
+            }
+          }
+          cur = next;
+        }
+        // n1 joins zone01, which partition 0 already uses, so that copy is dropped. A third copy
+        // would need a live copy of partition 1 to move, so partition 0 stays at two.
+        for (int i = 0; i < 2; i++) {
+          Assert.assertEquals(cur.getCurrentStateMap(RES, new Partition(RES + "_" + i)).entrySet().stream()
+              .filter(e -> "ONLINE".equals(e.getValue())).map(e -> after.get(e.getKey())).distinct().count(),
+              i == 0 ? 2L : 3L);
+        }
+      } finally { reb.close(); }
+    }
+  }
+
+  @Test
+  public void testSameAppIdSwapKeepsTheZoneHolder() throws Exception {
+    // Partition 1 is on old (z1) and holder (z2). Old's replacement joins z2 with old's logical ID,
+    // which sorts first, so it inherits old's copy right next to holder. Holder keeps partition 1
+    // and the replacement gets nothing, while old drains (planned swap) and after old is gone
+    // (unplanned swap). A second copy would need a live copy to move, so partition 1 stays at one.
+    Partition p1 = new Partition(RES + "_1");
+    ResourceAssignment prior = assign("z3-n1:ONLINE,z4-n1:ONLINE", "z1-old:ONLINE,z2-holder:ONLINE");
+    for (boolean planned : new boolean[]{true, false}) {
+      ResourceControllerDataProvider dp = swapClusterData("z2-new", planned
+          ? InstanceConstants.InstanceOperation.EVACUATE : InstanceConstants.InstanceOperation.UNKNOWN, planned);
+      CurrentStateOutput cs =
+          currentStates(planned ? prior : assign("z3-n1:ONLINE,z4-n1:ONLINE", "z2-holder:ONLINE"));
+      // With async partial rebalance on, the pipeline serves the emergency result until partial
+      // rebalance finishes, so it must keep the holder on its own.
+      Assert.assertEquals(calculateEmergency(dp, setOf("z2-holder", "z2-new", "z3-n1", "z4-n1"), prior, cs)
+          .getReplicaMap(p1).keySet(), setOf("z2-holder"), "planned=" + planned);
+      MockAssignmentMetadataStore store = new MockAssignmentMetadataStore();
+      Map<String, String> states = syncPass(dp, prior, cs, store).getInstanceStateMap(p1.getPartitionName());
+      Assert.assertEquals(states.get("z2-holder"), "ONLINE", "planned=" + planned);
+      Assert.assertFalse(states.containsKey("z2-new"), "planned=" + planned);
+      Assert.assertEquals(store.getBaseline().get(RES).getReplicaMap(p1).keySet(), setOf("z2-holder"));
+      Assert.assertEquals(store.getBestPossibleAssignment().get(RES).getReplicaMap(p1).keySet(),
+          setOf("z2-holder"));
+    }
+    // While old and new are both enabled in old's zone, they share old's copy on purpose so the new
+    // pod can bootstrap before old drains. That copy is not re-queued.
+    Assert.assertTrue(syncPass(swapClusterData("z1-new", InstanceConstants.InstanceOperation.ENABLE, true),
+        prior, currentStates(prior), new MockAssignmentMetadataStore())
+        .getInstanceStateMap(p1.getPartitionName()).containsKey("z1-new"));
+    // The same overlap in another holder's zone is not a handoff with that holder.
+    Assert.assertEquals(syncPass(swapClusterData("z2-new", InstanceConstants.InstanceOperation.ENABLE, true),
+        prior, currentStates(prior), new MockAssignmentMetadataStore())
+        .getInstanceStateMap(p1.getPartitionName()), prior.getReplicaMap(p1));
+  }
+
+  @Test
+  public void testShortBaselineDoesNotEvictAnotherPartitionsCopy() throws Exception {
+    // The replacement in z2 cannot take partition 0. The baseline gave it z3's slot instead,
+    // but partition 1 is already serving there. A short baseline is not a request to drop it.
+    ResourceControllerDataProvider dp =
+        swapClusterData("z2-new", InstanceConstants.InstanceOperation.UNKNOWN, false);
+    ResourceAssignment baseline = assign("z2-holder:ONLINE,z3-n1:ONLINE", "z4-n1:ONLINE");
+    ResourceAssignment serving = assign("z2-holder:ONLINE", "z3-n1:ONLINE,z4-n1:ONLINE");
+    IdealState result = mapping(dp, baseline, serving, currentStates(serving), false);
+    Assert.assertEquals(result.getRecord().getMapFields(), serving.getRecord().getMapFields());
+  }
+
+  // Old and new share a logical ID. Old is in z1 with the given operation, and live if oldLive.
+  private static ResourceControllerDataProvider swapClusterData(String newHost,
+      InstanceConstants.InstanceOperation oldOp, boolean oldLive) {
+    List<InstanceConfig> nodes = hostList("z1-old", "z2-holder", newHost, "z3-n1", "z4-n1");
+    nodes.forEach(ic -> ic.setDomain(String.format("zone=%s,host=%s,id=%s", ic.getDomainAsMap().get("zone"),
+        ic.getInstanceName(), ic.getInstanceName().matches(".*-(old|new)") ? "a-shared" : ic.getInstanceName())));
+    nodes.get(0).setInstanceOperation(oldOp);
+    Set<String> live = nodes.stream().map(InstanceConfig::getInstanceName)
+        .filter(name -> oldLive || !name.equals("z1-old")).collect(Collectors.toSet());
+    ResourceControllerDataProvider dp = buildClusterData(nodes, 2, 2, 1, true, live, 1);
+    dp.getClusterConfig().setTopology("/zone/host/id");
+    return dp;
+  }
+
+  // One synchronous WAGED pass from a saved baseline and BEST_POSSIBLE that both equal prior.
+  private static IdealState syncPass(ResourceControllerDataProvider dp, ResourceAssignment prior,
+      CurrentStateOutput cs, MockAssignmentMetadataStore store) throws HelixRebalanceException {
+    store.persistBaseline(Collections.singletonMap(RES, prior));
+    store.persistBestPossibleAssignment(Collections.singletonMap(RES, prior));
+    WagedRebalancer rebalancer = newSyncRebalancer(dp, store);
+    try {
+      return rebalancer.computeNewIdealStates(dp, attachCapacity(dp, cs), cs).get(RES);
+    } finally {
+      rebalancer.close();
+    }
+  }
+
+  @Test
+  public void testSlotGateDefersBootstrapOnFullHost() {
+    // z1-a holds partition 0 and has spare weight, so only the slot gate can stop partition 1
+    // from bootstrapping there, as on a retained sole copy whose slot WAGED does not reserve. The
+    // cluster cap runs without capacity keys, which takes the no-weight path.
+    for (boolean clusterCap : new boolean[]{true, false}) {
+      for (boolean bestEffort : new boolean[]{true, false}) {
+        ResourceControllerDataProvider dp = buildClusterData(Arrays.asList(
+            buildNodeConfig("z1-a", "z1", 1000), buildNodeConfig("z2-a", "z2", 1000)), 2, 1, 1,
+            bestEffort, null, 1);
+        if (clusterCap) {
+          ClusterConfig config = dp.getClusterConfig();
+          config.setMaxPartitionsPerInstance(1);
+          config.setInstanceCapacityKeys(Collections.emptyList());
+          config.setDefaultInstanceCapacityMap(Collections.emptyMap());
+          config.setDefaultPartitionWeightMap(Collections.emptyMap());
+          dp.setIdealStates(Collections.singletonList(buildIdealState(RES, 2, 1, 1, 0, null)));
+        }
+        CurrentStateOutput cs = new CurrentStateOutput();
+        cs.setCurrentState(RES, new Partition(RES + "_0"), "z1-a", "ONLINE");
+        attachCapacity(dp, cs);
+        Assert.assertEquals(dp.checkAndReduceCapacity("z1-a", RES, RES + "_1"), !bestEffort);
+        Assert.assertTrue(dp.checkAndReduceCapacity("z2-a", RES, RES + "_1"));
+      }
+    }
   }
 
   private static Set<String> setOf(String... xs) { return new HashSet<>(Arrays.asList(xs)); }

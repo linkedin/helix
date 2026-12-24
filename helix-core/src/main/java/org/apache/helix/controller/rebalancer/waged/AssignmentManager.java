@@ -19,17 +19,23 @@ package org.apache.helix.controller.rebalancer.waged;
  * under the License.
  */
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import org.apache.helix.HelixDefinedState;
 import org.apache.helix.HelixRebalanceException;
 import org.apache.helix.controller.dataproviders.ResourceControllerDataProvider;
 import org.apache.helix.controller.rebalancer.util.DelayedRebalanceUtil;
+import org.apache.helix.controller.rebalancer.waged.model.AssignableNode;
+import org.apache.helix.controller.rebalancer.waged.model.ClusterContext;
+import org.apache.helix.controller.rebalancer.waged.model.ClusterModel;
 import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterTopologyConfig;
 import org.apache.helix.model.IdealState;
@@ -159,6 +165,134 @@ class AssignmentManager {
       current.getPendingMessageMap(resource).values().forEach(messages -> busy.addAll(messages.keySet()));
     }
     return busy;
+  }
+
+  // Older short plans have no disk hints. If the baseline agrees with every surviving
+  // placement, reserve the returning slot until partial runs. Never add a placement.
+  static void reserveReturningSlots(AssignmentMetadataStore store, ClusterModel model,
+      Map<String, ResourceAssignment> previous) {
+    ClusterContext context = model.getContext();
+    if (store == null || !context.isBestEffortPlacementEnabled()) {
+      return;
+    }
+    previous.forEach((resource, plan) -> {
+      if (!plan.getRecord().getListFields().isEmpty()) {
+        return;
+      }
+      ResourceAssignment baseline = store.getCachedBaseline(resource);
+      if (baseline == null || plan.getMappedPartitions().stream().anyMatch(partition ->
+          !baseline.getReplicaMap(partition).keySet()
+              .containsAll(plan.getReplicaMap(partition).keySet()))) {
+        return;
+      }
+      ResourceAssignment logicalPlan = context.getBestPossibleAssignment().get(resource);
+      for (Partition partition : plan.getMappedPartitions()) {
+        Map<String, String> placed = plan.getReplicaMap(partition);
+        for (String host : baseline.getReplicaMap(partition).keySet()) {
+          AssignableNode node = model.getAssignableNodes().get(host);
+          if (node != null && !placed.containsKey(host)
+              && context.isEnabledLiveLogicalId(node.getLogicalId())) {
+            logicalPlan.getRecord().getListFields()
+                .computeIfAbsent(partition.getPartitionName(), key -> new ArrayList<>())
+                .add(node.getLogicalId());
+          }
+        }
+      }
+    });
+  }
+
+  // BEST_POSSIBLE map fields contain placements only. List fields remember which
+  // logical IDs have data, even when a clean session has no CURRENTSTATE.
+  static void rememberMissingHomes(ResourceControllerDataProvider data, ClusterModel model,
+      CurrentStateOutput current, Map<String, ResourceAssignment> next) {
+    ClusterContext context = model.getContext();
+    Map<String, ResourceAssignment> previous = context.getBestPossibleAssignment();
+    if (!context.isBestEffortPlacementEnabled() || previous.isEmpty()) {
+      return;
+    }
+    Set<String> live = data.getEnabledLiveInstances();
+    if (live.size() == data.getAssignableInstances().size() && previous.values().stream()
+        .allMatch(plan -> plan.getRecord().getListFields().isEmpty())) {
+      return;
+    }
+    String idKey =
+        ClusterTopologyConfig.createFromClusterConfig(data.getClusterConfig()).getEndNodeType();
+    boolean persisted = data.getClusterConfig().isPersistBestPossibleAssignment()
+        || data.getClusterConfig().isPersistIntermediateAssignment();
+    // Only offline and disabled instances keep a claim, not evacuated or removed ones.
+    Map<String, String> offlineIds = new HashMap<>();
+    data.getAssignableInstanceConfigMap().forEach((host, config) -> {
+      if (!live.contains(host)) {
+        offlineIds.put(host, config.getLogicalId(idKey));
+      }
+    });
+    Set<String> missing = new HashSet<>(offlineIds.values());
+    Set<String> unreported = new HashSet<>(missing);
+    for (AssignableNode node : model.getAssignableNodes().values()) {
+      if (!context.hasCommitment(node)) {
+        unreported.add(node.getLogicalId());
+      }
+    }
+    previous.forEach((resource, old) -> {
+      IdealState desired = data.getIdealState(resource);
+      int replicas = desired.getReplicaCount(live.size());
+      String initial = data.getStateModelDef(desired.getStateModelDefRef()).getInitialState();
+      ResourceAssignment plan = next.get(resource);
+      for (String name : desired.getPartitionSet()) {
+        Partition partition = new Partition(name);
+        Map<String, String> placed =
+            plan == null ? Collections.emptyMap() : plan.getReplicaMap(partition);
+        // A replacement in the plan is not a replacement on disk yet.
+        if (placed.size() >= replicas && current.getPendingMessageMap(resource, partition).isEmpty()
+            && current.getCurrentStateMap(resource, partition).entrySet()
+                .containsAll(placed.entrySet())) {
+          continue;
+        }
+        // Even a home still in the plan during the delay needs its claim: on
+        // a clean restart its empty CURRENTSTATE looks like an unsent bootstrap.
+        Set<String> homes = new TreeSet<>(old.getReplicaMap(partition).keySet());
+        homes.retainAll(missing);
+        homes.addAll(old.getRecord().getListFields().getOrDefault(name, Collections.emptyList()));
+        homes.retainAll(unreported);
+        // A temporary bootstrap can lose its session before even its pending
+        // message is observed. The last published target is a disk hint only.
+        Map<String, String> last = desired.getInstanceStateMap(name);
+        if (persisted && last != null && desired.getPreferenceList(name) != null) {
+          for (String host : desired.getPreferenceList(name)) {
+            if (offlineIds.containsKey(host) && isActiveState(last.get(host), initial)) {
+              homes.add(offlineIds.get(host));
+            }
+          }
+        }
+        // A temporary MIN copy can finish and lose its session before the
+        // next pipeline sees ONLINE. Remember it from the pending message too.
+        extraCopies(current, resource, partition, placed).forEach((host, state) -> {
+          AssignableNode node = model.getAssignableNodes().get(host);
+          if (node != null && isActiveState(state, initial)) {
+            homes.add(node.getLogicalId());
+          }
+        });
+        placed.forEach((host, state) -> {
+          AssignableNode node = model.getAssignableNodes().get(host);
+          String id = node.getLogicalId();
+          if (!context.hasCommitment(node) && context.isRecoveryHome(resource, name, id)) {
+            homes.add(id);
+          }
+        });
+        if (!homes.isEmpty()) {
+          next.computeIfAbsent(resource, ResourceAssignment::new).getRecord()
+              .setListField(name, new ArrayList<>(homes));
+        }
+      }
+    });
+  }
+
+  static Map<String, String> extraCopies(CurrentStateOutput current, String resource,
+      Partition partition, Map<String, String> placed) {
+    Map<String, String> extra = new HashMap<>(current.getCurrentStateMap(resource, partition));
+    extra.putAll(current.getPendingStateMap(resource, partition));
+    extra.keySet().removeAll(placed.keySet());
+    return extra;
   }
 
   static boolean isActiveState(String state, String initial) {

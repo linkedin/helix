@@ -226,6 +226,8 @@ public class ClusterConfig extends HelixProperty {
      * A short plan protects existing copies in the outgoing preference list, including a live
      * EVACUATE copy waiting for a replacement. On single-slot hosts an unsent placement may
      * wait for the next partial result if the available slots or baseline changed.
+     * BEST_POSSIBLE map fields record placements. List fields track logical IDs until a
+     * copy returns or a replacement serves. They do not count as placements.
      * Do not disable this flag or run older Helix controllers while any partition
      * is unplaced. Takes precedence over {@link #WAGED_INSTANCE_TAG_ISOLATION_ENABLED}.
      * Default false.

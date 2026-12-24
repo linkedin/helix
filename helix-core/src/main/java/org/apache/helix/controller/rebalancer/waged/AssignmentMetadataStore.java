@@ -29,6 +29,7 @@ import org.apache.helix.BucketDataAccessor;
 import org.apache.helix.HelixException;
 import org.apache.helix.HelixProperty;
 import org.apache.helix.manager.zk.ZkBucketDataAccessor;
+import org.apache.helix.model.Partition;
 import org.apache.helix.model.ResourceAssignment;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordJacksonSerializer;
@@ -245,6 +246,20 @@ public class AssignmentMetadataStore {
 
   public int getBestPossibleVersion() {
     return _bestPossibleVersion;
+  }
+
+  static Map<String, ResourceAssignment> withPartitions(
+      Map<String, ResourceAssignment> assignments,
+      Map<String, Map<Partition, Map<String, String>>> partitions) {
+    Map<String, ResourceAssignment> result = new HashMap<>(assignments);
+    partitions.forEach((resource, stateMaps) -> {
+      ResourceAssignment old = result.get(resource);
+      ResourceAssignment updated = old == null ? new ResourceAssignment(resource)
+          : new ResourceAssignment(old.getRecord());
+      stateMaps.forEach(updated::addReplicaMap);
+      result.put(resource, updated);
+    });
+    return result;
   }
 
   public synchronized void clearAssignmentMetadata() {

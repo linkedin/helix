@@ -92,6 +92,7 @@ public class ClusterContext {
   private Set<String> _enabledLiveLogicalIds;
   // Current and in-flight copies, as instanceName -> resourceName -> partitionNames.
   private Map<String, Map<String, Set<String>>> _liveDataByInstance = Collections.emptyMap();
+  private boolean _baselineWithCurrentState;
   // Logical ID -> resources with unconfirmed homes. Only serving models reserve slots.
   private Map<String, Set<String>> _reservedHomes;
   private final Map<String, String> _resourceInstanceGroupTags = new HashMap<>();
@@ -275,6 +276,7 @@ public class ClusterContext {
   void setLiveDataByInstance(Map<String, Map<String, Set<String>>> liveDataByInstance,
       boolean respectCurrentSlots) {
     _liveDataByInstance = liveDataByInstance;
+    _baselineWithCurrentState = !respectCurrentSlots;
     if (respectCurrentSlots) {
       _reservedHomes = new HashMap<>();
       getBestPossibleAssignment().forEach((resource, plan) -> {
@@ -295,6 +297,10 @@ public class ClusterContext {
     return _liveDataByInstance.getOrDefault(node.getInstanceName(), Collections.emptyMap())
         .getOrDefault(replica.getResourceName(), Collections.emptySet())
         .contains(replica.getPartitionName());
+  }
+
+  public boolean hasCommitment(AssignableNode node) {
+    return _liveDataByInstance.containsKey(node.getInstanceName());
   }
 
   public void reserveTemporarySlots(Map<String, Set<String>> slots) {
@@ -329,6 +335,16 @@ public class ClusterContext {
     ResourceAssignment plan = getBestPossibleAssignment().get(resource);
     return plan != null && plan.getRecord().getListFields()
         .getOrDefault(partition, Collections.emptyList()).contains(id);
+  }
+
+  public boolean canRelocate(AssignableNode node, AssignableReplica replica) {
+    String resource = replica.getResourceName();
+    String partition = replica.getPartitionName();
+    String id = node.getLogicalId();
+    // Only a current-state snapshot can disprove an old baseline preference.
+    return !holdsLiveData(node, replica) && !isRecoveryHome(resource, partition, id)
+        && ((_baselineWithCurrentState && isEnabledLiveLogicalId(id))
+            || !getBestPossibleAssignmentStateMap(resource, partition).containsKey(id));
   }
 
   /**

@@ -213,9 +213,12 @@ class PartialRebalanceRunner implements AutoCloseable {
             resourceMap.keySet());
     ClusterModel clusterModel;
     try {
+      Map<String, ResourceAssignment> holders = clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()
+          ? WagedRebalancer.withZoneHolders(clusterData, currentStateOutput, currentBestPossibleAssignment, false)
+          : currentBestPossibleAssignment;
       clusterModel = ClusterModelProvider
           .generateClusterModelForPartialRebalance(clusterData, resourceMap, activeNodes,
-              currentBaseline, currentBestPossibleAssignment);
+              currentBaseline, holders);
     } catch (Exception ex) {
       throw new HelixRebalanceException("Failed to generate cluster model for partial rebalance.",
           HelixRebalanceException.Type.INVALID_CLUSTER_STATUS,
@@ -226,6 +229,8 @@ class PartialRebalanceRunner implements AutoCloseable {
     clusterModel.getContext().reserveTemporarySlots(borrowedSlots);
     Map<String, ResourceAssignment> newAssignment = WagedRebalanceUtil
         .calculateAssignment(clusterModel, algorithm, currentBestPossibleAssignment);
+    AssignmentManager.rememberMissingHomes(clusterData, clusterModel, currentStateOutput,
+        newAssignment);
 
     // Asynchronously report baseline divergence metric before persisting to metadata store,
     // just in case if persisting fails, we still have the metric.

@@ -42,6 +42,7 @@ import org.apache.helix.controller.rebalancer.waged.model.ClusterModelProvider;
 import org.apache.helix.controller.rebalancer.waged.model.OptimalAssignment;
 import org.apache.helix.controller.stages.CurrentStateOutput;
 import org.apache.helix.model.ClusterTopologyConfig;
+import org.apache.helix.model.IdealState;
 import org.apache.helix.model.Partition;
 import org.apache.helix.model.Resource;
 import org.apache.helix.model.ResourceAssignment;
@@ -108,6 +109,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
   // cannot hide it.
   private volatile Set<String> _reportedIsolationRetries;
   private volatile Future<Boolean> _lastBaseline;
+  private volatile Map<String, Set<String>> _releasedAtBaseline = Collections.emptyMap();
 
   public GlobalRebalanceRunner(AssignmentManager assignmentManager,
       AssignmentMetadataStore assignmentMetadataStore,
@@ -145,7 +147,8 @@ class GlobalRebalanceRunner implements AutoCloseable {
       final CurrentStateOutput currentStateOutput, RebalanceAlgorithm algorithm) throws HelixRebalanceException {
     _changeDetector.updateSnapshots(clusterData);
     // Get all the changed items' information. Filter for the items that have content changed.
-    final Map<HelixConstants.ChangeType, Set<String>> clusterChanges = _changeDetector.getAllChanges();
+    final Map<HelixConstants.ChangeType, Set<String>> clusterChanges = includeReleasedSlots(
+        _changeDetector.getAllChanges(), clusterData, resourceMap.keySet(), currentStateOutput);
     Set<String> allAssignableInstances = clusterData.getAssignableInstances();
 
     if (clusterChanges.keySet().stream().anyMatch(GLOBAL_REBALANCE_REQUIRED_CHANGE_TYPES::contains)) {
@@ -358,6 +361,10 @@ class GlobalRebalanceRunner implements AutoCloseable {
     } else {
       LOG.debug("Assignment Metadata Store is null. Skip persisting the baseline assignment.");
     }
+    if (clusterModel.getContext().isBestEffortPlacementEnabled()) {
+      _releasedAtBaseline = shortBaselines(clusterData, clusterModel.getAssignableNodes().size(),
+          currentStateOutput, newBaseline);
+    }
     // Every resource this baseline still skips is on the retry list, even ones it did not
     // recalculate. Not reported when a reset raced the calculation.
     if (isolationEnabled
@@ -373,6 +380,72 @@ class GlobalRebalanceRunner implements AutoCloseable {
       LOG.info("Schedule a new rebalance after the new baseline calculation has finished.");
       RebalanceUtil.scheduleOnDemandPipeline(clusterData.getClusterName(), 0L, false);
     }
+  }
+
+  // Only global can expand a short baseline. Remember the openings it already tried,
+  // so a blocked placement cannot cause a global calculation on every pipeline.
+  private static Map<String, Set<String>> shortBaselines(ResourceControllerDataProvider data,
+      int nodes, CurrentStateOutput current, Map<String, ResourceAssignment> baseline) {
+    Map<String, Set<String>> released = new HashMap<>();
+    baseline.forEach((resource, plan) -> {
+      IdealState ideal = data.getIdealState(resource);
+      if (ideal.getMaxPartitionsPerInstance() != 1
+          && data.getClusterConfig().getMaxPartitionsPerInstance() != 1) {
+        return;
+      }
+      long requested = (long) ideal.getPartitionSet().size() * ideal.getReplicaCount(nodes);
+      if (plan.getRecord().getMapFields().values().stream().mapToLong(Map::size).sum()
+          >= Math.min(nodes, requested)) {
+        return;
+      }
+      released.put(resource, releasedSlots(data, current, plan));
+    });
+    return released;
+  }
+
+  private Map<HelixConstants.ChangeType, Set<String>> includeReleasedSlots(
+      Map<HelixConstants.ChangeType, Set<String>> changes, ResourceControllerDataProvider data,
+      Set<String> resources, CurrentStateOutput current) {
+    Map<String, Set<String>> previous = _releasedAtBaseline;
+    if (previous.isEmpty() || _assignmentMetadataStore == null
+        || !data.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+      return changes;
+    }
+    Set<String> retry = new HashSet<>();
+    previous.forEach((resource, tried) -> {
+      ResourceAssignment plan = _assignmentMetadataStore.getCachedBaseline(resource);
+      if (resources.contains(resource) && plan != null
+          && !tried.containsAll(releasedSlots(data, current, plan))) {
+        retry.add(resource);
+      }
+    });
+    if (retry.isEmpty()) {
+      return changes;
+    }
+    // A live-instance event alone would not have triggered global for other resources.
+    return withRetries(Collections.disjoint(changes.keySet(), GLOBAL_REBALANCE_REQUIRED_CHANGE_TYPES)
+        ? Collections.emptyMap() : changes, retry);
+  }
+
+  private static Set<String> releasedSlots(ResourceControllerDataProvider data,
+      CurrentStateOutput current, ResourceAssignment baseline) {
+    String resource = baseline.getResourceName();
+    String initial = data.getStateModelDef(data.getIdealState(resource).getStateModelDefRef())
+        .getInitialState();
+    Set<String> live = data.getEnabledLiveInstances();
+    Set<String> released = new HashSet<>();
+    for (Partition partition : baseline.getMappedPartitions()) {
+      Set<String> homes = baseline.getReplicaMap(partition).keySet();
+      Map<String, String> states = current.getCurrentStateMap(resource, partition);
+      // A clean restart is not proof of a free slot. The old assignment must
+      // already be covered elsewhere, even after a leader change.
+      if (states.entrySet().stream().filter(e -> live.contains(e.getKey())
+          && AssignmentManager.isActiveState(e.getValue(), initial)).count() >= homes.size()) {
+        homes.stream().filter(host -> live.contains(host) && !states.containsKey(host)
+            && current.getPendingMessage(resource, partition, host) == null).forEach(released::add);
+      }
+    }
+    return released;
   }
 
   private static ClusterModel generateBaselineModel(ResourceControllerDataProvider clusterData,
@@ -419,6 +492,7 @@ class GlobalRebalanceRunner implements AutoCloseable {
   public void resetChangeDetector() {
     // Use a new set so a calculation that is still running cannot write its retry list back.
     _isolationResourcesToRetry.set(new HashSet<>());
+    _releasedAtBaseline = Collections.emptyMap();
     _changeDetector.resetSnapshots();
   }
 

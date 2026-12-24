@@ -998,6 +998,11 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
 
     Map<String, ResourceAssignment> newBestPossibleAssignment =
         computeBestPossibleAssignment(clusterData, resourceMap, activeNodes, currentStateOutput, algorithm);
+    if (_assignmentMetadataStore != null
+        && clusterData.getClusterConfig().isWagedBestEffortPlacementEnabled()) {
+      newBestPossibleAssignment =
+          withZoneHolders(clusterData, currentStateOutput, newBestPossibleAssignment, true);
+    }
     Map<String, IdealState> newIdealStates = convertResourceAssignment(clusterData, newBestPossibleAssignment);
 
     // Replace the assignment if user-defined preference list is configured.
@@ -1229,10 +1234,62 @@ public class WagedRebalancer implements StatefulRebalancer<ResourceControllerDat
           HelixRebalanceException.Type.INVALID_CLUSTER_STATUS,
           HelixRebalanceException.FailureCategory.INVALID_CLUSTER_CONFIG, ex);
     }
+    AssignmentManager.reserveReturningSlots(_assignmentMetadataStore, model, plan);
     ClusterModelProvider.attachCurrentStateHoldings(model, data, resources, current);
     Map<String, ResourceAssignment> repaired =
         WagedRebalanceUtil.calculateAssignment(model, algorithm, plan);
+    AssignmentManager.rememberMissingHomes(data, model, current, repaired);
     return repaired;
+  }
+
+  // Once a home returns, its zone may already have a temporary MIN copy. A pending
+  // copy only blocks dispatch. Partial can reconcile a serving peer in the same
+  // role, so the original slot becomes usable after its disk is released.
+  static Map<String, ResourceAssignment> withZoneHolders(ResourceControllerDataProvider data,
+      CurrentStateOutput current, Map<String, ResourceAssignment> assignment, boolean includePending) {
+    Map<String, Map<Partition, Map<String, String>>> replacements = new HashMap<>();
+    Map<String, String> zones = null;
+    for (ResourceAssignment plan : assignment.values()) {
+      String resource = plan.getResourceName();
+      for (String name : plan.getRecord().getListFields().keySet()) {
+        Partition partition = new Partition(name);
+        Map<String, String> targets = plan.getReplicaMap(partition);
+        if (targets.isEmpty()) {
+          continue;
+        }
+        Map<String, String> extra =
+            AssignmentManager.extraCopies(current, resource, partition, targets);
+        if (extra.isEmpty()) {
+          continue;
+        }
+        if (zones == null) {
+          zones = liveZones(data);
+          zones.keySet().retainAll(data.getEnabledLiveInstances());
+        }
+        String initial = data.getStateModelDef(data.getIdealState(resource).getStateModelDefRef())
+            .getInitialState();
+        for (String host : targets.keySet()) {
+          String state = current.getCurrentState(resource, partition, host);
+          if (!zones.containsKey(host) || (state != null && !initial.equals(state))
+              || current.getPendingMessage(resource, partition, host) != null) {
+            continue;
+          }
+          for (String peer : extra.keySet()) {
+            if ((includePending || current.getPendingMessage(resource, partition, peer) == null)
+                && zones.get(host).equals(zones.get(peer))
+                && targets.get(host).equals(extra.get(peer))) {
+              Map<String, String> adjusted = replacements
+                  .computeIfAbsent(resource, key -> new HashMap<>())
+                  .computeIfAbsent(partition, key -> new HashMap<>(targets));
+              adjusted.put(peer, adjusted.remove(host));
+              break;
+            }
+          }
+        }
+      }
+    }
+    return replacements.isEmpty() ? assignment
+        : AssignmentMetadataStore.withPartitions(assignment, replacements);
   }
 
   // Generate the preference lists from the state mapping based on state priority.

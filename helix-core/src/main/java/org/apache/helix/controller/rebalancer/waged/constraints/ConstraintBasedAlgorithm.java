@@ -23,8 +23,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,6 +36,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -63,6 +66,18 @@ import org.slf4j.LoggerFactory;
  */
 public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   private static final float DIV_GUARD = 0.01f;
+  // Bound single-hop relocation probes per unplaceable replica and across all unsuccessful
+  // replicas in one calculate() run so a saturated tag clique (e.g. 200 unplaceable replicas
+  // scanning 1,000 occupied hosts) stays fast instead of degrading into O(replicas * nodes).
+  private static final int MAX_RELOCATION_EVALUATIONS = 256;
+  private static final int MAX_TOTAL_UNSUCCESSFUL_RELOCATION_EVALUATIONS = 1024;
+  // Host-level hard constraints whose outcome for an incoming replica does not change when a
+  // single victim replica is released from that host (fault zone, instance tag, disabled
+  // partition, or same partition already on the host). Used to skip whole hosts before iterating
+  // over their assigned victims during single-hop relocation.
+  private static final Set<HardConstraint.Type> STATIC_HOST_CONSTRAINTS = EnumSet.of(
+      HardConstraint.Type.FAULT_ZONE, HardConstraint.Type.VALID_GROUP_TAG,
+      HardConstraint.Type.REPLICA_ACTIVATE, HardConstraint.Type.SAME_PARTITION_ON_INSTANCE);
   private static final Logger LOG = LoggerFactory.getLogger(ConstraintBasedAlgorithm.class);
   private final List<HardConstraint> _hardConstraints;
   private final Map<SoftConstraint, Float> _softConstraints;
@@ -168,31 +183,54 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     Map<String, Float> positiveEstimateClusterRemainCap =
         computeScoringCapacities(clusterModel, isolation);
 
-    List<AssignableReplicaWithScore> toBeAssignedReplicas =
-        buildOrderedReplicas(clusterModel, nodes, positiveEstimateClusterRemainCap, bestEffort);
+    List<AssignableNode> orderedNodes = bestEffort ? sortNodesDeterministically(nodes) : nodes;
+    List<AssignableReplicaWithScore> toBeAssignedReplicas = buildOrderedReplicas(clusterModel,
+        orderedNodes, positiveEstimateClusterRemainCap, bestEffort);
 
+    // When the zone count shrinks, an emergency model can have fewer replica objects
+    // than recorded homes. Give surviving holders first claim on their own slots.
+    if (bestEffort && !toBeAssignedReplicas.isEmpty()
+        && (clusterModel.getRebalanceScopeType() == ClusterModel.RebalanceScopeType.PARTIAL
+            || clusterModel.getRebalanceScopeType() == ClusterModel.RebalanceScopeType.EMERGENCY)) {
+      toBeAssignedReplicas = restoreReturningHomes(clusterModel, orderedNodes, toBeAssignedReplicas,
+          busyInstances);
+    }
+
+    // Distinct copies of the same partition and state compare equal. Only the exact
+    // objects placed below are eligible for a hop, never retained or restored copies.
+    Set<AssignableReplica> placedThisRun = bestEffort
+        ? Collections.newSetFromMap(new IdentityHashMap<>()) : Collections.emptySet();
+    Set<String> failedRelocations = bestEffort ? new HashSet<>() : Collections.emptySet();
+    AtomicInteger relocationBudget =
+        bestEffort ? new AtomicInteger(MAX_TOTAL_UNSUCCESSFUL_RELOCATION_EVALUATIONS) : null;
     int unplacedReplicas = 0;
     AssignableReplica firstUnplaced = null;
 
+    // Try a hop in priority order, before a third copy can use the only free slot
+    // that would let another partition reach its minimum.
     for (AssignableReplicaWithScore replicaWithScore : toBeAssignedReplicas) {
       AssignableReplica replica = replicaWithScore.getAssignableReplica();
       if (isolation.shouldSkip(replica)) {
         continue;
       }
-      OptimalAssignment failureSink = bestEffort ? new OptimalAssignment()
-          : isolation.failureSink(optimalAssignment);
+      OptimalAssignment failureSink = isolation.failureSink(optimalAssignment);
       Set<HardConstraint.Type> replicaBlocking = bestEffort ? new HashSet<>() : blockingTypes;
       Optional<AssignableNode> maybeBestNode = getNodeWithHighestPoints(replica, nodes,
           clusterModel.getContext(), busyInstances, failureSink, replicaBlocking);
       // Stop if the replica has no candidate node, unless isolation can skip its share block.
       if (!maybeBestNode.isPresent() || failureSink.hasAnyFailure()) {
         if (bestEffort) {
-          // Partial commit: record blocking constraint telemetry for observability, leave this
-          // replica unplaced, and keep placing all remaining feasible replicas (e.g. 20 of 21
-          // replicas continue serving cleanly when 1 single-slot host is lost at zero spares).
+          if (relocationBudget.get() > 0 && failedRelocations.add(replica.toString())
+              && tryRelocateBlockingReplica(replica, orderedNodes, clusterModel, busyInstances,
+                  placedThisRun, relocationBudget)) {
+            placedThisRun.add(replica);
+            failedRelocations.clear();
+            continue;
+          }
           blockingTypes.addAll(replicaBlocking);
-          if (_hardConstraintFailureReporter != null) {
-            replicaBlocking.forEach(_hardConstraintFailureReporter);
+          Consumer<HardConstraint.Type> reporter = _hardConstraintFailureReporter;
+          if (reporter != null) {
+            replicaBlocking.forEach(reporter);
           }
           if (firstUnplaced == null) {
             firstUnplaced = replica;
@@ -221,11 +259,15 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
         continue;
       }
       AssignableNode bestNode = maybeBestNode.get();
-      // Assign the replica and update the cluster model.
-      clusterModel
-          .assign(replica.getResourceName(), replica.getPartitionName(), replica.getReplicaState(),
-              bestNode.getInstanceName());
-      isolation.recordPlacement(replica, bestNode);
+      if (bestEffort) {
+        clusterModel.assign(bestNode, replica);
+        placedThisRun.add(replica);
+        failedRelocations.clear();
+      } else {
+        clusterModel.assign(replica.getResourceName(), replica.getPartitionName(),
+            replica.getReplicaState(), bestNode.getInstanceName());
+        isolation.recordPlacement(replica, bestNode);
+      }
     }
 
     if (unplacedReplicas > 0) {
@@ -241,6 +283,66 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     }
     optimalAssignment.updateAssignments(clusterModel);
     return optimalAssignment;
+  }
+
+  // Reclaim a returning slot before another partition can take it. The usual hard
+  // constraints still apply, including fault zone, capacity and disabled partitions.
+  private List<AssignableReplicaWithScore> restoreReturningHomes(ClusterModel model,
+      List<AssignableNode> nodes, List<AssignableReplicaWithScore> pending,
+      Set<String> busyInstances) {
+    List<AssignableNode> returning = nodes.stream()
+        .filter(node -> node.getAssignedReplicaCount() == 0).collect(Collectors.toList());
+    if (returning.isEmpty()) {
+      return pending;
+    }
+    List<AssignableReplicaWithScore> remaining = new ArrayList<>();
+    for (AssignableReplicaWithScore item : pending) {
+      AssignableReplica replica = item.getAssignableReplica();
+      AssignableNode home = returningHome(item, returning, model, busyInstances);
+      if (home == null) {
+        remaining.add(item);
+      } else {
+        model.assign(home, replica);
+      }
+    }
+    return remaining;
+  }
+
+  private AssignableNode returningHome(AssignableReplicaWithScore item, List<AssignableNode> nodes,
+      ClusterModel model, Set<String> busyInstances) {
+    ClusterContext context = model.getContext();
+    AssignableReplica replica = item.getAssignableReplica();
+    String resource = replica.getResourceName();
+    String partition = replica.getPartitionName();
+    Map<String, String> plan = context.getBestPossibleAssignmentStateMap(resource, partition);
+    Map<String, String> baseline = context.getBaselineAssignmentStateMap(resource, partition);
+    // A host expiring in this pass is still in the saved plan but no longer fills a slot.
+    long active = plan.keySet().stream().filter(model.getAssignableLogicalIds()::contains).count();
+    AssignableNode holder = null;
+    AssignableNode fallback = null;
+    for (AssignableNode node : nodes) {
+      String id = node.getLogicalId();
+      boolean vacant = item._replicaOrdinal >= active && !busyInstances.contains(id)
+          && context.isEnabledLiveLogicalId(id);
+      boolean sameRole = replica.getReplicaState().equals(plan.get(id));
+      if ((vacant || plan.containsKey(id)) && context.holdsLiveData(node, replica)
+          && isValidOnNode(node, replica, context)) {
+        // Prefer the same role, not whichever holder sorts first.
+        if (sameRole || (plan.isEmpty() && replica.getReplicaState().equals(baseline.get(id)))) {
+          return node;
+        }
+        if (holder == null) {
+          holder = node;
+        }
+        continue;
+      }
+      boolean returning = vacant && context.isRecoveryHome(resource, partition, id);
+      if (fallback == null && !context.hasCommitment(node) && (sameRole || returning)
+          && isValidOnNode(node, replica, context)) {
+        fallback = node;
+      }
+    }
+    return holder != null ? holder : fallback;
   }
 
   /**
@@ -307,7 +409,7 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
    *    homeless peers so evicted replicas cannot steal an existing resident's slot first.
    */
   private List<AssignableReplicaWithScore> buildOrderedReplicas(ClusterModel clusterModel,
-      List<AssignableNode> nodes, Map<String, Float> positiveEstimateClusterRemainCap,
+      List<AssignableNode> sortedNodes, Map<String, Float> positiveEstimateClusterRemainCap,
       boolean bestEffort) {
     if (!bestEffort) {
       return clusterModel.getAssignableReplicaMap().values().stream().flatMap(Collection::stream)
@@ -321,7 +423,7 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     // a partition that still holds 2 surviving copies orders its missing 3rd copy at ordinal 2
     // rather than competing with completely unplaced partitions at ordinal 0.
     Map<String, Integer> ordinalByPartition = new HashMap<>();
-    for (AssignableNode node : nodes) {
+    for (AssignableNode node : sortedNodes) {
       for (AssignableReplica assigned : node.getAssignedReplicas()) {
         String partitionKey = assigned.getResourceName() + ":" + assigned.getPartitionName();
         ordinalByPartition.merge(partitionKey, 1, Integer::sum);
@@ -345,7 +447,6 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     //   shrunk below Baseline claim returning Baseline-only homes on any remaining free headroom.
     ClusterContext clusterContext = clusterModel.getContext();
     boolean useBestPossibleHome = !clusterContext.getBestPossibleAssignment().isEmpty();
-    List<AssignableNode> sortedNodes = sortNodesDeterministically(nodes);
     Map<String, Map<String, Integer>> remainingCapacityByInstance = new HashMap<>();
     Map<String, Integer> remainingSlotsByInstance = new HashMap<>();
     Set<String> claimedHomeKeys = new HashSet<>();
@@ -492,7 +593,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
             .map(node -> new HashMap.SimpleEntry<>(node,
                 getAssignmentNormalizedScore(node, replica, clusterContext)))
             .max((e1, e2) -> compareCandidateNodes(e1.getKey(), e1.getValue(), e2.getKey(),
-                e2.getValue(), busyInstances, zoneCandidateCounts, bestEffort))
+                e2.getValue(), replica, clusterContext, busyInstances, zoneCandidateCounts,
+                bestEffort))
             .map(Map.Entry::getKey),
         "node scoring and selection"
     );
@@ -504,7 +606,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
   }
 
   private static int compareCandidateNodes(AssignableNode firstNode, double firstScore,
-      AssignableNode secondNode, double secondScore, Set<String> busyLogicalIds,
+      AssignableNode secondNode, double secondScore, AssignableReplica replica,
+      ClusterContext clusterContext, Set<String> busyLogicalIds,
       Map<String, Integer> candidateCountByZone, boolean bestEffort) {
     int scoreComparison = Double.compare(firstScore, secondScore);
     if (scoreComparison == 0 && bestEffort && !candidateCountByZone.isEmpty()) {
@@ -514,6 +617,12 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
       scoreComparison = Integer.compare(
           candidateCountByZone.getOrDefault(firstNode.getFaultZone(), 0),
           candidateCountByZone.getOrDefault(secondNode.getFaultZone(), 0));
+    }
+    if (scoreComparison == 0 && bestEffort) {
+      // Then prefer the instance that holds the partition's data. Movement scores go by logical
+      // ID, so a same-appId replacement scores like the old pod and can tie with a live copy.
+      scoreComparison = Boolean.compare(clusterContext.holdsLiveData(firstNode, replica),
+          clusterContext.holdsLiveData(secondNode, replica));
     }
     if (scoreComparison != 0) {
       return scoreComparison;
@@ -533,6 +642,192 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
     sorted.sort(Comparator.comparing(AssignableNode::getLogicalId)
         .thenComparing(AssignableNode::getInstanceName));
     return sorted;
+  }
+
+  /**
+   * Attempts a bounded single-hop swap when {@code replica} has no direct candidate node.
+   * Example: P1 (already in zone01) loses its zone04 copy while the only free slot in the cluster
+   * is zone01-spare, and P0's copy on zone03-n1 was placed earlier in this run. Moving that copy
+   * onto zone01-spare frees zone03-n1 so P1 can be placed without violating fault zones.
+   *
+   * <p>Only redirect a choice from this calculation. Never move live or pending copies.
+   */
+  private boolean tryRelocateBlockingReplica(AssignableReplica replica,
+      List<AssignableNode> sortedNodes, ClusterModel clusterModel, Set<String> busyInstances,
+      Set<AssignableReplica> placedThisRun, AtomicInteger relocationBudget) {
+    ClusterContext clusterContext = clusterModel.getContext();
+    Map<String, Map<String, Integer>> maxRemainingByTag =
+        computeMaxRemainingCapacityByTag(sortedNodes);
+    if (!maxRemainingByTag.containsKey(null)) {
+      return false;
+    }
+
+    boolean baseline =
+        clusterModel.getRebalanceScopeType() == ClusterModel.RebalanceScopeType.GLOBAL_BASELINE;
+    int evaluationLimit = Math.min(MAX_RELOCATION_EVALUATIONS, relocationBudget.get());
+    int evaluations = 0;
+    int resourceMaxPerInstance = replica.getResourceMaxPartitionsPerInstance();
+
+    for (AssignableNode sourceHost : sortedNodes) {
+      int hostResourceCount =
+          sourceHost.getAssignedPartitionsByResource(replica.getResourceName()).size();
+      if ((resourceMaxPerInstance >= 0 && hostResourceCount > resourceMaxPerInstance)
+          || !isStaticallyValidOnHost(sourceHost, replica, clusterContext)) {
+        continue;
+      }
+      boolean requireLiveTarget =
+          !baseline && clusterContext.isEnabledLiveLogicalId(sourceHost.getLogicalId());
+      List<AssignableReplica> victims = new ArrayList<>(sourceHost.getAssignedReplicas());
+      victims.sort(AssignableReplica::compareTo);
+
+      for (AssignableReplica victim : victims) {
+        if (!placedThisRun.contains(victim) || !clusterContext.canRelocate(sourceHost, victim)) {
+          continue;
+        }
+        String victimTag =
+            victim.hasResourceInstanceGroupTag() ? victim.getResourceInstanceGroupTag() : null;
+        Map<String, Integer> maxDestCapacity = maxRemainingByTag.get(victimTag);
+        if (maxDestCapacity == null || !canFitWithin(victim, maxDestCapacity)
+            || !canSwapOnHost(sourceHost, victim, replica, resourceMaxPerInstance,
+                hostResourceCount)) {
+          continue;
+        }
+        if (evaluations >= evaluationLimit) {
+          break;
+        }
+        evaluations++;
+
+        AssignableNode targetNode = probeSingleHopSwap(clusterModel, sourceHost, victim, replica,
+            sortedNodes, busyInstances, requireLiveTarget);
+        if (targetNode != null) {
+          clusterModel.release(sourceHost, victim);
+          clusterModel.assign(targetNode, victim);
+          clusterModel.assign(sourceHost, replica);
+          return true;
+        }
+      }
+      if (evaluations >= evaluationLimit) {
+        break;
+      }
+    }
+    relocationBudget.addAndGet(-evaluations);
+    return false;
+  }
+
+  /**
+   * Computes, for untagged resources (key {@code null}) and each configured instance tag, the
+   * maximum remaining capacity per weight key across nodes that still have at least one open
+   * partition slot. Initializes the per-tag map even when {@code INSTANCE_CAPACITY_KEYS} is empty
+   * so slot-only clusters still admit single-hop relocation.
+   */
+  private static Map<String, Map<String, Integer>> computeMaxRemainingCapacityByTag(
+      List<AssignableNode> nodes) {
+    Map<String, Map<String, Integer>> maxRemainingByTag = new HashMap<>();
+    for (AssignableNode node : nodes) {
+      if (node.getMaxPartition() >= 0 && node.getAssignedReplicaCount() >= node.getMaxPartition()) {
+        continue;
+      }
+      Map<String, Integer> untaggedMax =
+          maxRemainingByTag.computeIfAbsent(null, tag -> new HashMap<>());
+      node.getRemainingCapacity().forEach((capacityKey, freeCapacity) ->
+          untaggedMax.merge(capacityKey, freeCapacity, Math::max));
+      for (String tag : node.getInstanceTags()) {
+        Map<String, Integer> tagMax =
+            maxRemainingByTag.computeIfAbsent(tag, key -> new HashMap<>());
+        node.getRemainingCapacity().forEach((capacityKey, freeCapacity) ->
+            tagMax.merge(capacityKey, freeCapacity, Math::max));
+      }
+    }
+    return maxRemainingByTag;
+  }
+
+  /**
+   * Speculatively releases {@code victim} from {@code sourceHost} and, if {@code incoming} then
+   * passes all hard constraints on {@code sourceHost}, returns the best valid destination for
+   * {@code victim} (null if none). Always restores {@code victim} onto {@code sourceHost}.
+   */
+  private AssignableNode probeSingleHopSwap(ClusterModel clusterModel, AssignableNode sourceHost,
+      AssignableReplica victim, AssignableReplica incoming, List<AssignableNode> sortedNodes,
+      Set<String> busyInstances, boolean requireLiveTarget) {
+    ClusterContext clusterContext = clusterModel.getContext();
+    clusterModel.release(sourceHost, victim);
+    try {
+      return isValidOnNode(sourceHost, incoming, clusterContext)
+          ? selectBestCandidateSequential(victim, sortedNodes, clusterContext, busyInstances,
+              sourceHost, requireLiveTarget)
+          : null;
+    } finally {
+      clusterModel.assign(sourceHost, victim);
+    }
+  }
+
+  // Mirrors NODE_MAX_PARTITION_LIMIT and NODE_CAPACITY on the source with the victim released, so
+  // a swap that cannot fit is skipped before it spends the probe budget.
+  private static boolean canSwapOnHost(AssignableNode sourceHost, AssignableReplica victim,
+      AssignableReplica incoming, int resourceMaxPerInstance, int hostResourceCount) {
+    if (sourceHost.getMaxPartition() >= 0
+        && sourceHost.getAssignedReplicaCount() - 1 >= sourceHost.getMaxPartition()) {
+      return false;
+    }
+    if (resourceMaxPerInstance >= 0 && hostResourceCount == resourceMaxPerInstance
+        && !victim.getResourceName().equals(incoming.getResourceName())) {
+      return false;
+    }
+    Map<String, Integer> remainingCapacity = sourceHost.getRemainingCapacity();
+    Map<String, Integer> victimWeight = victim.getCapacity();
+    for (Map.Entry<String, Integer> weightEntry : incoming.getCapacity().entrySet()) {
+      Integer freeOnHost = remainingCapacity.get(weightEntry.getKey());
+      if (freeOnHost != null
+          && freeOnHost + victimWeight.getOrDefault(weightEntry.getKey(), 0)
+              < weightEntry.getValue()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private boolean isStaticallyValidOnHost(AssignableNode sourceHost, AssignableReplica replica,
+      ClusterContext clusterContext) {
+    for (HardConstraint hardConstraint : _hardConstraints) {
+      if (STATIC_HOST_CONSTRAINTS.contains(hardConstraint.getType())
+          && !hardConstraint.isAssignmentValid(sourceHost, replica, clusterContext)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Picks the best valid destination for {@code replica} on the caller thread, so speculative
+   * probes do not nest ForkJoinPool tasks. Uses the same tie-breaks as
+   * {@link #getNodeWithHighestPoints}.
+   */
+  private AssignableNode selectBestCandidateSequential(AssignableReplica replica,
+      List<AssignableNode> nodes, ClusterContext clusterContext, Set<String> busyInstances,
+      AssignableNode excludedHost, boolean requireLiveTarget) {
+    List<AssignableNode> candidates = new ArrayList<>();
+    for (AssignableNode node : nodes) {
+      if (node != excludedHost
+          && (!requireLiveTarget || clusterContext.isEnabledLiveLogicalId(node.getLogicalId()))
+          && isValidOnNode(node, replica, clusterContext)) {
+        candidates.add(node);
+      }
+    }
+    if (candidates.isEmpty()) {
+      return null;
+    }
+    Map<String, Integer> candidateCountByZone = countZones(candidates);
+    AssignableNode bestNode = null;
+    double bestScore = Double.NEGATIVE_INFINITY;
+    for (AssignableNode candidate : candidates) {
+      double score = getAssignmentNormalizedScore(candidate, replica, clusterContext);
+      if (bestNode == null || compareCandidateNodes(candidate, score, bestNode, bestScore,
+          replica, clusterContext, busyInstances, candidateCountByZone, true) > 0) {
+        bestNode = candidate;
+        bestScore = score;
+      }
+    }
+    return bestNode;
   }
 
   private static boolean canFitWithin(AssignableReplica replica,
@@ -726,10 +1021,8 @@ public class ConstraintBasedAlgorithm implements RebalanceAlgorithm {
    * @return A set of logicalIds that have at least one replica assigned in the input assignments.
    */
   private Set<String> getBusyInstances(Collection<ResourceAssignment> assignments) {
-    return assignments.stream().flatMap(
-        resourceAssignment -> resourceAssignment.getRecord().getMapFields().values().stream()
-            .flatMap(instanceStateMap -> instanceStateMap.keySet().stream())
-            .collect(Collectors.toSet()).stream()).collect(Collectors.toSet());
+    return assignments.stream().flatMap(a -> a.getRecord().getMapFields().values().stream())
+        .flatMap(placements -> placements.keySet().stream()).collect(Collectors.toSet());
   }
 
   /**
