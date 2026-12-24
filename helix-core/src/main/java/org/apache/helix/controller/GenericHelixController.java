@@ -175,6 +175,8 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
   // TODO This flag should be inside ClusterStatusMonitor. When false, no MBean registering.
   private boolean _isMonitoring = false;
   private final ClusterStatusMonitor _clusterStatusMonitor;
+  // Guarded by _clusterStatusMonitor. Unlike leadership loss, shutdown is permanent.
+  private boolean _isShutdown;
 
   /**
    * A queue for controller events and a thread that will consume it
@@ -926,7 +928,7 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     }
   }
 
-  private boolean isEventQueueEmpty(boolean taskQueue) {
+  boolean isEventQueueEmpty(boolean taskQueue) {
     if (taskQueue) {
       return _taskEventQueue == null ||  _taskEventQueue.isEmpty();
     } else {
@@ -1509,7 +1511,12 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     if (event == null || queue == null) {
       return;
     }
-    queue.put(event);
+    synchronized (_clusterStatusMonitor) {
+      if (_isShutdown) {
+        return;
+      }
+      queue.put(event);
+    }
     if (queue == _eventQueue) {
       updateControllerEventQueueSizeGauge();
     }
@@ -1545,11 +1552,16 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
       controllerIsLeader = changeContext.getManager().isLeader();
     }
 
+    // A new session can finish its leadership check while disconnect shuts down this controller.
+    synchronized (_clusterStatusMonitor) {
+      if (_isShutdown) {
+        return;
+      }
+      enableClusterStatusMonitor(controllerIsLeader);
+    }
     if (controllerIsLeader) {
-      enableClusterStatusMonitor(true);
       pushToEventQueues(ClusterEventType.ControllerChange, changeContext, Collections.emptyMap());
     } else {
-      enableClusterStatusMonitor(false);
       // The FINALIZE event that would also stop it is dropped on a session expiry, since it carries
       // the new session.
       stopInstanceGarbageCollection();
@@ -1691,6 +1703,9 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
   }
 
   public void shutdown() throws InterruptedException {
+    synchronized (_clusterStatusMonitor) {
+      _isShutdown = true;
+    }
     removeController(this);
 
     stopPeriodRebalance();
@@ -1737,9 +1752,6 @@ public class GenericHelixController implements IdealStateChangeListener, LiveIns
     enableClusterStatusMonitor(false);
 
     _rebalancerRef.closeRebalancer();
-
-    // TODO controller shouldn't be used in anyway after shutdown.
-    // Need to record shutdown and throw Exception if the controller is used again.
   }
 
   private void enableClusterStatusMonitor(boolean enable) {
